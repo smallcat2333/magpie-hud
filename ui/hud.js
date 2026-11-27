@@ -1163,6 +1163,7 @@
     if (name.startsWith('workbuddy')) return 'workbuddy-color';
     if (name === 'grok') return 'xai';
     if (name === 'gemini') return 'geminicli-color';
+    if (name === 'agycli') return 'antigravity-color';
     if (name === 'copilot') return 'githubcopilot';
     if (name === 'zcode') return 'zcode';
     return modelIcon(provider);
