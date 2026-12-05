@@ -815,10 +815,9 @@ fn clamp_slots(slots: usize) -> usize {
 }
 
 fn div_ceil(value: usize, divisor: usize) -> usize {
-    if divisor == 0 {
-        value
-    } else {
-        value / divisor + usize::from(value % divisor != 0)
+    match divisor {
+        0 => value,
+        d => value.div_ceil(d),
     }
 }
 
@@ -1434,6 +1433,7 @@ enum Value {
     Maybe(Option<f64>),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmp_request(
     ds: &Dataset,
     left_idx: u32,
@@ -1493,6 +1493,7 @@ fn singleton_cost(ds: &Dataset, idx: u32) -> Option<(f64, u64)> {
     .then_some((group.cost, group.priced))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmp_table(
     left_label: &str,
     left_time: Option<i64>,
@@ -1738,19 +1739,25 @@ mod tests {
             (1, 1, 1, 1)
         );
 
-        let priced = view_of(&store, overview.dataset_id, |req| req.filters.models = vec!["priced".into()]);
+        let priced = view_of(&store, overview.dataset_id, |req| {
+            req.filters.models = vec!["priced".into()]
+        });
         assert_eq!(priced.stats.calls, 2);
         assert_eq!(priced.stats.cost, Some(0.0), "真实零费用不能变成未知");
         assert_eq!(priced.stats.priced, 1);
 
-        let missing = view_of(&store, overview.dataset_id, |req| req.filters.efforts = vec!["low".into()]);
+        let missing = view_of(&store, overview.dataset_id, |req| {
+            req.filters.efforts = vec!["low".into()]
+        });
         assert_eq!(missing.stats.calls, 1);
         assert_eq!(
             missing.stats.cost, None,
             "没有命中费用组时保持未知，不能填零"
         );
 
-        let half = view_of(&store, overview.dataset_id, |req| req.filters.models = vec!["shared".into()]);
+        let half = view_of(&store, overview.dataset_id, |req| {
+            req.filters.models = vec!["shared".into()]
+        });
         // 两个成员都在选中集里，费用只计一次。
         assert_eq!(half.stats.cost, Some(3.0));
         assert_eq!(half.stats.priced, 2);

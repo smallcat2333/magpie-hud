@@ -28,7 +28,9 @@ pub(crate) struct CodexTitles {
 }
 
 impl CodexTitles {
-    pub fn catching_up(&self) -> bool { self.catching_up }
+    pub fn catching_up(&self) -> bool {
+        self.catching_up
+    }
 
     pub fn scan(&mut self, path: &Path) -> HashMap<String, String> {
         if self.path != path {
@@ -37,8 +39,11 @@ impl CodexTitles {
         match std::fs::metadata(path) {
             Ok(meta) if meta.is_file() => {
                 // 未变化且追平时完全不读取内容；半行由 pending 保留，等追加后继续。
-                if self.modified != meta.modified().ok() || self.created != meta.created().ok()
-                    || self.observed_len != meta.len() || self.catching_up {
+                if self.modified != meta.modified().ok()
+                    || self.created != meta.created().ok()
+                    || self.observed_len != meta.len()
+                    || self.catching_up
+                {
                     let _ = self.advance(path, &meta);
                 }
             }
@@ -51,8 +56,14 @@ impl CodexTitles {
     fn reset(&mut self, path: &Path) {
         #[cfg(test)]
         let bytes_read = self.bytes_read;
-        *self = Self { path: path.into(), ..Self::default() };
-        #[cfg(test)] { self.bytes_read = bytes_read; }
+        *self = Self {
+            path: path.into(),
+            ..Self::default()
+        };
+        #[cfg(test)]
+        {
+            self.bytes_read = bytes_read;
+        }
     }
 
     fn anchor_at(&mut self, file: &mut File, offset: u64) -> std::io::Result<Vec<u8>> {
@@ -60,7 +71,10 @@ impl CodexTitles {
         file.seek(SeekFrom::Start(offset - count))?;
         let mut anchor = vec![0; count as usize];
         file.read_exact(&mut anchor)?;
-        #[cfg(test)] { self.bytes_read += count; }
+        #[cfg(test)]
+        {
+            self.bytes_read += count;
+        }
         Ok(anchor)
     }
 
@@ -70,12 +84,17 @@ impl CodexTitles {
             || meta.len() < self.offset
             || (meta.len() <= self.observed_len && self.modified != meta.modified().ok())
             || (self.offset > 0 && self.anchor_at(&mut file, self.offset)? != self.anchor);
-        if replaced { self.reset(path); }
+        if replaced {
+            self.reset(path);
+        }
         file.seek(SeekFrom::Start(self.offset))?;
         let budget = meta.len().saturating_sub(self.offset).min(SCAN_BYTES);
         let mut bytes = Vec::with_capacity(budget as usize);
         (&mut file).take(budget).read_to_end(&mut bytes)?;
-        #[cfg(test)] { self.bytes_read += bytes.len() as u64; }
+        #[cfg(test)]
+        {
+            self.bytes_read += bytes.len() as u64;
+        }
         self.feed(&bytes);
         self.offset += bytes.len() as u64;
         self.anchor = self.anchor_at(&mut file, self.offset)?;
@@ -99,7 +118,9 @@ impl CodexTitles {
             if segment.last() == Some(&b'\n') {
                 if !self.skipping {
                     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&self.pending) {
-                        if let (Some(id), Some(name)) = (value["id"].as_str(), value["thread_name"].as_str()) {
+                        if let (Some(id), Some(name)) =
+                            (value["id"].as_str(), value["thread_name"].as_str())
+                        {
                             self.names.insert(id.into(), name.into());
                         }
                     }
@@ -118,13 +139,16 @@ mod tests {
 
     fn drain(index: &mut CodexTitles, path: &Path) -> HashMap<String, String> {
         let mut names = index.scan(path);
-        while index.catching_up() { names = index.scan(path); }
+        while index.catching_up() {
+            names = index.scan(path);
+        }
         names
     }
 
     #[test]
     fn incremental_index_handles_partial_bad_rows_rewrites_and_replacement() {
-        let directory = std::env::temp_dir().join(format!("hud-title-index-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("hud-title-index-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("session_index.jsonl");
         let first = "{\"id\":\"sample\",\"thread_name\":\"First\"}\n";
@@ -134,13 +158,20 @@ mod tests {
         index.bytes_read = 0;
         assert_eq!(index.scan(&path)["sample"], "First");
         assert_eq!(index.bytes_read, 0);
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         let partial = "{\"id\":\"sample\",\"thread_name\":\"Second";
         write!(file, "{partial}").unwrap();
         assert_eq!(index.scan(&path)["sample"], "First");
         assert!(!index.catching_up());
         assert!(index.pending.len() <= LINE_BYTES);
-        writeln!(file, "\"}}\ninvalid\n{{\"id\":\"other\",\"thread_name\":\"Other\"}}").unwrap();
+        writeln!(
+            file,
+            "\"}}\ninvalid\n{{\"id\":\"other\",\"thread_name\":\"Other\"}}"
+        )
+        .unwrap();
         index.bytes_read = 0;
         let names = index.scan(&path);
         assert_eq!(names["sample"], "Second");
@@ -160,7 +191,11 @@ mod tests {
         std::fs::write(&path, first).unwrap();
         assert_eq!(index.scan(&path)["sample"], "First");
         let replacement = directory.join("replacement");
-        std::fs::write(&replacement, "{\"id\":\"new\",\"thread_name\":\"New title\"}\n").unwrap();
+        std::fs::write(
+            &replacement,
+            "{\"id\":\"new\",\"thread_name\":\"New title\"}\n",
+        )
+        .unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::rename(&replacement, &path).unwrap();
         let replaced = index.scan(&path);
@@ -173,7 +208,8 @@ mod tests {
 
     #[test]
     fn scan_budget_bounds_long_rows_and_keeps_newest_complete_title() {
-        let directory = std::env::temp_dir().join(format!("hud-title-budget-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("hud-title-budget-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("session_index.jsonl");
         let mut file = File::create(&path).unwrap();
@@ -192,7 +228,10 @@ mod tests {
         assert!(index.catching_up());
         assert!(index.bytes_read <= SCAN_BYTES + 512);
         assert_eq!(drain(&mut index, &path)["sample"], "Last");
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         writeln!(file, "{{\"id\":\"sample\",\"thread_name\":\"\"}}").unwrap();
         drop(file);
         assert_eq!(index.scan(&path)["sample"], "");
@@ -216,24 +255,36 @@ mod tests {
         let expected = drain(&mut index, &path);
         assert_eq!(expected.len(), 1000);
         let canonical = serde_json::to_string(&serde_json::to_value(&expected).unwrap()).unwrap();
-        let fingerprint = canonical.bytes().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3));
+        let fingerprint = canonical.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
         index.bytes_read = 0;
         let mut samples = Vec::new();
         for _ in 0..3 {
             let start = Instant::now();
-            for _ in 0..5 { assert_eq!(index.scan(&path), expected); }
+            for _ in 0..5 {
+                assert_eq!(index.scan(&path), expected);
+            }
             samples.push(start.elapsed().as_secs_f64() * 1000.0 / 5.0);
         }
         samples.sort_by(f64::total_cmp);
         eprintln!("TITLE_PERF rows=100000 sessions=1000 bytes={bytes} samples_ms={samples:?} median_ms={:.3} idle_bytes={} fingerprint={fingerprint:016x}", samples[1], index.bytes_read);
         assert_eq!(index.bytes_read, 0);
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         let append = "{\"id\":\"sample-0\",\"thread_name\":\"Renamed\"}\n";
         write!(file, "{append}").unwrap();
         drop(file);
         let start = Instant::now();
         assert_eq!(index.scan(&path)["sample-0"], "Renamed");
-        eprintln!("TITLE_PERF append_bytes={} read_bytes={} append_ms={:.3}", append.len(), index.bytes_read, start.elapsed().as_secs_f64()*1000.0);
+        eprintln!(
+            "TITLE_PERF append_bytes={} read_bytes={} append_ms={:.3}",
+            append.len(),
+            index.bytes_read,
+            start.elapsed().as_secs_f64() * 1000.0
+        );
         assert!(index.bytes_read <= append.len() as u64 + 512);
         std::fs::remove_dir_all(directory).unwrap();
     }

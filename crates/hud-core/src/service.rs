@@ -18,23 +18,14 @@ pub struct ServiceConfig {
     pub magpie_host: String,
     pub cache_dir: PathBuf,
     pub include_unassociated: bool,
+    pub history_scan_bytes: Option<u64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Probe {
     available: bool,
     last_success_at: Option<String>,
     error: Option<String>,
-}
-
-impl Default for Probe {
-    fn default() -> Self {
-        Self {
-            available: false,
-            last_success_at: None,
-            error: None,
-        }
-    }
 }
 
 impl Probe {
@@ -50,6 +41,7 @@ impl Probe {
     }
 }
 
+#[derive(Default)]
 struct Health {
     trace: Probe,
     concurrency: Probe,
@@ -58,22 +50,11 @@ struct Health {
     logs: Probe,
 }
 
-impl Default for Health {
-    fn default() -> Self {
-        Self {
-            trace: Probe::default(),
-            concurrency: Probe::default(),
-            quotas: Probe::default(),
-            usage: Probe::default(),
-            logs: Probe::default(),
-        }
-    }
-}
-
 struct Core {
     usage_path: PathBuf,
     magpie_host: String,
     include_unassociated: bool,
+    history_scan_bytes: u64,
     /// 账本与游标单独加锁。日志线程先拿这把锁读文件，再拿 Core 锁替换底稿，
     /// 避免实时刷新被整文件扫描堵住，也避免反序加锁死锁。
     reader: Arc<Mutex<crate::reader::LogReader>>,
@@ -112,6 +93,13 @@ impl Core {
             usage_path: config.usage_path.clone(),
             magpie_host: config.magpie_host.clone(),
             include_unassociated: config.include_unassociated,
+            history_scan_bytes: config
+                .history_scan_bytes
+                .unwrap_or(history::MAX_SCAN_BYTES)
+                .clamp(
+                    history::MIN_SCAN_BYTES,
+                    history::MAX_CONFIGURABLE_SCAN_BYTES,
+                ),
             reader: Arc::new(Mutex::new(reader)),
             base: Arc::clone(&base),
             live: live::LiveState::default(),
@@ -151,12 +139,16 @@ impl Core {
     fn note_log(&mut self, error: Option<String>, missing: bool) {
         if error.is_some() {
             self.health.logs.fail("无法读取用量日志");
-            self.channels
-                .set(crate::health::Source::UsageLog, Some("无法读取用量日志".into()));
+            self.channels.set(
+                crate::health::Source::UsageLog,
+                Some("无法读取用量日志".into()),
+            );
         } else if missing {
             self.health.logs.fail("用量日志不存在");
-            self.channels
-                .set(crate::health::Source::UsageLog, Some("用量日志不存在".into()));
+            self.channels.set(
+                crate::health::Source::UsageLog,
+                Some("用量日志不存在".into()),
+            );
         } else {
             self.health.logs.succeed();
             self.channels.set(crate::health::Source::UsageLog, None);
@@ -379,21 +371,23 @@ impl Service {
             .limit
             .unwrap_or(history::DEFAULT_LIMIT)
             .clamp(1, history::MAX_LIMIT);
-        let (path, scope, today) = {
+        let (path, scope, today, scan_budget) = {
             let core = self.lock();
             (
                 core.usage_path.clone(),
                 core.live.history_scope(&args.session, subagent.as_deref()),
                 Local::now().date_naive(),
+                core.history_scan_bytes,
             )
         };
-        history::query(
+        history::query_with_budget(
             &path,
             &args.session,
             subagent.as_deref(),
             limit,
             scope,
             today,
+            scan_budget,
         )
     }
 
@@ -434,7 +428,10 @@ impl Service {
             let include = core.include_unassociated;
             drop(core);
             let (ledger_revision, rows) = if let Some(reader) = reader {
-                let ledger = &reader.lock().unwrap_or_else(|error| error.into_inner()).ledger;
+                let ledger = &reader
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .ledger;
                 (
                     ledger.revision,
                     ledger.model_cost_rows(canonical.as_deref(), source.as_deref(), &aliases),
@@ -648,7 +645,8 @@ impl Service {
             let mut last_titles = Instant::now() - Duration::from_secs(3);
             let mut last_children = Instant::now() - Duration::from_secs(8);
             while !stop.load(Ordering::Acquire) {
-                let title_due = last_titles.elapsed() >= Duration::from_secs(2) || titles.catching_up();
+                let title_due =
+                    last_titles.elapsed() >= Duration::from_secs(2) || titles.catching_up();
                 let child_due = last_children.elapsed() >= Duration::from_secs(8);
                 if title_due || child_due {
                     let (wanted, children) = {
@@ -714,8 +712,7 @@ impl Service {
                         let mut core = shared.lock();
                         core.health.trace.fail(error.clone());
                         // 只把 trace 通道的故障写进快照；并发/额度/用量通道的故障各自保留。
-                        core.channels
-                            .set(crate::health::Source::Trace, Some(error));
+                        core.channels.set(crate::health::Source::Trace, Some(error));
                         core.refresh();
                         drop(core);
                         if !sleep_interruptible(&stop, Duration::from_secs(2)) {
@@ -1014,6 +1011,7 @@ mod tests {
             magpie_host: "example.com:9".into(),
             cache_dir: PathBuf::new(),
             include_unassociated,
+            history_scan_bytes: None,
         }
     }
 
@@ -1116,7 +1114,10 @@ mod tests {
         assert!(recovered.revision > failed_revision, "故障变化应发布新快照");
         let error = recovered.error.as_deref().unwrap();
         assert!(!error.contains("路由轨迹"), "trace 恢复后不应再报：{error}");
-        assert!(error.contains("活跃请求"), "并发故障不能被 trace 恢复清掉：{error}");
+        assert!(
+            error.contains("活跃请求"),
+            "并发故障不能被 trace 恢复清掉：{error}"
+        );
         service.test_set_channel(crate::health::Source::Concurrency, None);
         let clear = service.snapshot_arc();
         assert!(clear.error.is_none(), "全部恢复后快照不再带故障");

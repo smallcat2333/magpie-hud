@@ -3,9 +3,9 @@
 
 use crate::live::{HistoryScope, LiveHistoryRoute, TurnRecord};
 use crate::usage::{parse_history_line, ParsedHistoryLine, RawHistoryRecord};
-use chrono::{Duration, NaiveDate};
 #[cfg(test)]
 use chrono::Local;
+use chrono::{Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -19,8 +19,11 @@ pub const DEFAULT_LIMIT: usize = 50;
 pub const MAX_LIMIT: usize = 200;
 /// 含今日在内的本地自然日窗口。
 pub const DAY_WINDOW: i64 = 7;
-/// 单次查询最多读取的日志末尾字节数。
+/// 单次查询默认最多读取的日志末尾字节数。
 pub const MAX_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+/// 可配置的履历扫描预算下限与上限（1 MiB – 64 MiB）。
+pub const MIN_SCAN_BYTES: u64 = 1024 * 1024;
+pub const MAX_CONFIGURABLE_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 /// 与实时游标一致的单行上限；超长行跳过并计数。
 const MAX_LINE_BYTES: usize = 64 * 1024;
 const CHUNK_SIZE: usize = 64 * 1024;
@@ -127,6 +130,14 @@ pub struct RouteHistoryData {
     pub subagent: Option<String>,
     pub start_date: String,
     pub end_date: String,
+    /// 本次末尾字节窗口中实际扫描到的最早/最晚日志日期；便于在截断时明确真实覆盖范围。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_start_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_end_date: Option<String>,
+    /// 本次查询使用的字节扫描预算上限。
+    #[serde(default)]
+    pub scan_budget_bytes: u64,
     pub bytes_scanned: u64,
     pub byte_limited: bool,
     pub row_limited: bool,
@@ -150,7 +161,11 @@ fn outcome_of(status: Option<u16>) -> &'static str {
 /// Token 总数只在输入与输出都已记录时给出；缺失的 cache_read 按上游 omitempty 语义计 0。
 fn tokens_of(record: &RawHistoryRecord) -> Option<u64> {
     let (input, output) = (record.input?, record.output?);
-    Some(input.saturating_add(output).saturating_add(record.cache_read.unwrap_or(0)))
+    Some(
+        input
+            .saturating_add(output)
+            .saturating_add(record.cache_read.unwrap_or(0)),
+    )
 }
 
 /// TPS 与卡片口径一致：成功且 ms−ttft_ms 为正的有限时长，输出按记录值。
@@ -219,6 +234,8 @@ struct ScanOutcome {
     records: Vec<RawHistoryRecord>,
     bytes_scanned: u64,
     byte_limited: bool,
+    covered_start: Option<NaiveDate>,
+    covered_end: Option<NaiveDate>,
     malformed: u64,
     warnings: Vec<String>,
 }
@@ -244,8 +261,14 @@ struct FileStamp {
 impl FileStamp {
     fn read(path: &Path) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
-        if !meta.is_file() { return None; }
-        Some(Self { len: meta.len(), modified: meta.modified().ok()?, created: meta.created().ok() })
+        if !meta.is_file() {
+            return None;
+        }
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            created: meta.created().ok(),
+        })
     }
 }
 
@@ -272,10 +295,21 @@ impl CompletedCache {
     ) -> Result<Arc<ScanOutcome>, String> {
         let mut identities: Vec<_> = family.iter().cloned().collect();
         identities.sort();
-        let key = ScanKey { path: path.to_owned(), family: identities, child: child.map(str::to_owned), start_day, end_day, max_bytes };
+        let key = ScanKey {
+            path: path.to_owned(),
+            family: identities,
+            child: child.map(str::to_owned),
+            start_day,
+            end_day,
+            max_bytes,
+        };
         let before = FileStamp::read(path);
         if let Some(stamp) = &before {
-            if let Some(index) = self.entries.iter().position(|entry| entry.key == key && &entry.stamp == stamp) {
+            if let Some(index) = self
+                .entries
+                .iter()
+                .position(|entry| entry.key == key && &entry.stamp == stamp)
+            {
                 if let Some(entry) = self.entries.remove(index) {
                     let result = Arc::clone(&entry.scan);
                     self.entries.push_back(entry);
@@ -283,16 +317,28 @@ impl CompletedCache {
                 }
             }
         }
-        let scan = Arc::new(scan_completed(path, family, child, start_day, end_day, max_bytes)?);
+        let scan = Arc::new(scan_completed(
+            path, family, child, start_day, end_day, max_bytes,
+        )?);
         self.entries.retain(|entry| entry.key != key);
         // 读取期间有追加/轮转时不保存该版本，下一次查询重读；缺失或出错也不缓存。
         if let Some(stamp) = before.filter(|stamp| Some(stamp) == FileStamp::read(path).as_ref()) {
             // 同时约束范围数和记录总数，避免多个大范围把内存长期占住。
             const MAX_CACHED_RECORDS: usize = 20_000;
             if scan.records.len() <= MAX_CACHED_RECORDS {
-                self.entries.push_back(CachedScan { key, stamp, scan: Arc::clone(&scan) });
+                self.entries.push_back(CachedScan {
+                    key,
+                    stamp,
+                    scan: Arc::clone(&scan),
+                });
                 while self.entries.len() > 4
-                    || self.entries.iter().map(|entry| entry.scan.records.len()).sum::<usize>() > MAX_CACHED_RECORDS {
+                    || self
+                        .entries
+                        .iter()
+                        .map(|entry| entry.scan.records.len())
+                        .sum::<usize>()
+                        > MAX_CACHED_RECORDS
+                {
                     self.entries.pop_front();
                 }
             }
@@ -308,11 +354,14 @@ fn cached_completed(
     child: Option<&str>,
     start_day: NaiveDate,
     end_day: NaiveDate,
+    max_bytes: u64,
 ) -> Result<Arc<ScanOutcome>, String> {
     static CACHE: OnceLock<Mutex<CompletedCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(CompletedCache::default())).lock()
+    CACHE
+        .get_or_init(|| Mutex::new(CompletedCache::default()))
+        .lock()
         .map_err(|_| "履历缓存锁损坏".to_string())?
-        .scan(path, family, child, start_day, end_day, MAX_SCAN_BYTES)
+        .scan(path, family, child, start_day, end_day, max_bytes)
 }
 
 /// 只读日志末尾窗口内的完整行；不修改实时游标，也不构建整日账本。
@@ -332,6 +381,8 @@ fn scan_completed(
                 records: Vec::new(),
                 bytes_scanned: 0,
                 byte_limited: false,
+                covered_start: None,
+                covered_end: None,
                 malformed: 0,
                 warnings: vec!["用量日志文件未找到，仅显示当前实时请求".into()],
             });
@@ -344,14 +395,17 @@ fn scan_completed(
     if window_start > 0 {
         let mut aligned = false;
         // 窗口起点前一字节是换行说明恰好对齐行首，不丢首行。
-        file.seek(SeekFrom::Start(window_start - 1)).map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::Start(window_start - 1))
+            .map_err(|e| e.to_string())?;
         let mut probe = [0u8; 1];
         if file.read(&mut probe).map_err(|e| e.to_string())? == 1 && probe[0] == b'\n' {
-            file.seek(SeekFrom::Start(window_start)).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(window_start))
+                .map_err(|e| e.to_string())?;
             aligned = true;
         }
         if !aligned {
-            file.seek(SeekFrom::Start(window_start)).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(window_start))
+                .map_err(|e| e.to_string())?;
             // 起点落在行中间，丢弃到下一个换行再开始解析；读取不超过捕获的 EOF。
             let mut buffer = vec![0u8; CHUNK_SIZE];
             let mut discarded: u64 = 0;
@@ -363,7 +417,8 @@ fn scan_completed(
                 discarded += count as u64;
                 if let Some(index) = buffer[..count].iter().position(|byte| *byte == b'\n') {
                     let after = window_start + discarded - (count as u64 - index as u64 - 1);
-                    file.seek(SeekFrom::Start(after)).map_err(|e| e.to_string())?;
+                    file.seek(SeekFrom::Start(after))
+                        .map_err(|e| e.to_string())?;
                     aligned = true;
                 }
             }
@@ -373,6 +428,8 @@ fn scan_completed(
                     records: Vec::new(),
                     bytes_scanned: discarded,
                     byte_limited: true,
+                    covered_start: None,
+                    covered_end: None,
                     malformed: 0,
                     warnings,
                 });
@@ -390,10 +447,14 @@ fn scan_completed(
     let mut sequence: u64 = 0;
     let mut seen: HashSet<String> = HashSet::new();
     let mut records: Vec<(i64, u64, RawHistoryRecord)> = Vec::new();
+    let mut covered_start: Option<NaiveDate> = None;
+    let mut covered_end: Option<NaiveDate> = None;
     let mut buffer = vec![0u8; CHUNK_SIZE];
     while position < eof {
         let amount = ((eof - position) as usize).min(CHUNK_SIZE);
-        let count = file.read(&mut buffer[..amount]).map_err(|e| e.to_string())?;
+        let count = file
+            .read(&mut buffer[..amount])
+            .map_err(|e| e.to_string())?;
         if count == 0 {
             break;
         }
@@ -414,6 +475,12 @@ fn scan_completed(
                     sequence += 1;
                     match parse_history_line(&pending) {
                         ParsedHistoryLine::Record(record) => {
+                            covered_start = Some(
+                                covered_start.map_or(record.day, |current| current.min(record.day)),
+                            );
+                            covered_end = Some(
+                                covered_end.map_or(record.day, |current| current.max(record.day)),
+                            );
                             let scope_matches = family.contains(&record.session)
                                 && match child {
                                     Some(wanted) => record.subagent == wanted,
@@ -426,7 +493,7 @@ fn scan_completed(
                                 && record.day <= end_day
                                 && seen.insert(record.identity.clone())
                             {
-                                records.push((record.timestamp_ms, sequence, record));
+                                records.push((record.timestamp_ms, sequence, *record));
                             }
                         }
                         ParsedHistoryLine::Malformed => malformed += 1,
@@ -444,6 +511,8 @@ fn scan_completed(
         records: records.into_iter().map(|(_, _, record)| record).collect(),
         bytes_scanned: eof - window_start,
         byte_limited: window_start > 0,
+        covered_start,
+        covered_end,
         malformed,
         warnings,
     })
@@ -565,8 +634,12 @@ fn merge_live(rows: Vec<RouteHistoryRow>, live: &[LiveHistoryRoute]) -> Vec<Rout
 /// 对不上的行保持 turn=None，分组时各自单独成组，不并进任何输入。
 fn annotate_turns(rows: &mut [RouteHistoryRow], turns: &HashMap<i64, TurnRecord>) {
     for row in rows {
-        let Some(route_id) = row.route_id else { continue };
-        let Some(record) = turns.get(&route_id) else { continue };
+        let Some(route_id) = row.route_id else {
+            continue;
+        };
+        let Some(record) = turns.get(&route_id) else {
+            continue;
+        };
         if record.session != row.session
             || record.subagent != row.subagent.clone().unwrap_or_default()
             || (record.time_ms - row.timestamp).abs() > MATCH_TOLERANCE_MS
@@ -607,6 +680,7 @@ fn outcome_rank(outcome: &str) -> u8 {
 /// - held=false 的开口请求总是新开一组，并成为该轮次的最近开口组；
 /// - held=true 的续行挂回该轮次最近的开口组，不因中间夹了别的轮次的行而断开；
 /// - 找不到对应开口组（开口落在 trace 窗口外）时，续行自成一组成组，后续同轮续行再并入。
+///
 /// 没有轮次记录的请求各自成组，不猜测归属。
 fn group_rows(rows: Vec<RouteHistoryRow>) -> Vec<RouteHistoryGroup> {
     let mut ordered = rows;
@@ -657,12 +731,7 @@ fn group_rows(rows: Vec<RouteHistoryRow>) -> Vec<RouteHistoryGroup> {
         summarize_group(group);
     }
     groups.sort_by(|a, b| {
-        let live = |group: &RouteHistoryGroup| {
-            group
-                .requests
-                .iter()
-                .any(|row| is_live_row(row))
-        };
+        let live = |group: &RouteHistoryGroup| group.requests.iter().any(is_live_row);
         live(b)
             .cmp(&live(a))
             .then_with(|| b.timestamp.cmp(&a.timestamp))
@@ -702,7 +771,11 @@ fn summarize_group(group: &mut RouteHistoryGroup) {
     let mut generation: f64 = 0.0;
     let mut generation_known = false;
     for row in &group.requests {
-        let model = row.served.as_deref().filter(|s| !s.is_empty()).unwrap_or(&row.model);
+        let model = row
+            .served
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&row.model);
         if !model.is_empty() && !group.models.iter().any(|known| known == model) {
             group.models.push(model.to_owned());
         }
@@ -738,6 +811,20 @@ pub fn query(
     scope: HistoryScope,
     today: NaiveDate,
 ) -> Result<RouteHistoryData, String> {
+    query_with_budget(path, session, subagent, limit, scope, today, MAX_SCAN_BYTES)
+}
+
+/// 支持自定义末尾字节扫描预算（自动钳制在 1 MiB – 64 MiB）的履历查询入口。
+pub fn query_with_budget(
+    path: &Path,
+    session: &str,
+    subagent: Option<&str>,
+    limit: usize,
+    scope: HistoryScope,
+    today: NaiveDate,
+    max_scan_bytes: u64,
+) -> Result<RouteHistoryData, String> {
+    let budget = max_scan_bytes.clamp(MIN_SCAN_BYTES, MAX_CONFIGURABLE_SCAN_BYTES);
     let end_day = today;
     let start_day = today - Duration::days(DAY_WINDOW - 1);
     // 根履历按显式别名家族读日志；子履历严格按原始父会话 ID，不跨别名搬移子请求。
@@ -748,10 +835,24 @@ pub fn query(
     } else {
         scope.family.clone()
     };
-    let scan = cached_completed(path, &scan_family, subagent, start_day, end_day)?;
+    let scan = cached_completed(path, &scan_family, subagent, start_day, end_day, budget)?;
     let mut warnings = scan.warnings.clone();
+    let covered_start = scan.covered_start.map(|day| day.max(start_day));
+    let covered_end = scan.covered_end.map(|day| day.min(end_day));
+    let (covered_start_date, covered_end_date) = match (covered_start, covered_end) {
+        (Some(a), Some(b)) if a <= b => (Some(a.to_string()), Some(b.to_string())),
+        _ => (None, None),
+    };
     if scan.byte_limited {
-        warnings.push("更早记录未读取（本次只读日志末尾 4 MiB）".into());
+        let budget_mb = budget / (1024 * 1024);
+        let covered_note = match (&covered_start_date, &covered_end_date) {
+            (Some(a), Some(b)) if a == b => format!("，实际覆盖 {a}"),
+            (Some(a), Some(b)) => format!("，实际覆盖 {a} 至 {b}"),
+            _ => String::new(),
+        };
+        warnings.push(format!(
+            "更早记录未读取（本次只读日志末尾 {budget_mb} MiB{covered_note}）"
+        ));
     }
     if scan.malformed > 0 {
         warnings.push(format!("跳过 {} 条无法解析的超长或坏行", scan.malformed));
@@ -775,6 +876,9 @@ pub fn query(
         subagent: subagent.map(str::to_owned),
         start_date: start_day.to_string(),
         end_date: end_day.to_string(),
+        covered_start_date,
+        covered_end_date,
+        scan_budget_bytes: budget,
         bytes_scanned: scan.bytes_scanned,
         byte_limited: scan.byte_limited,
         row_limited,
@@ -800,32 +904,65 @@ mod tests {
         let one = line(1, &at(0, 10), json!({"status":200,"in":1,"out":2}));
         std::fs::write(&path, format!("{one}\n")).unwrap();
         let mut cache = CompletedCache::default();
-        let read = |cache: &mut CompletedCache| cache.scan(&path, &parents, None, start, today, MAX_SCAN_BYTES).unwrap();
+        let read = |cache: &mut CompletedCache| {
+            cache
+                .scan(&path, &parents, None, start, today, MAX_SCAN_BYTES)
+                .unwrap()
+        };
         let first = read(&mut cache);
         assert!(Arc::ptr_eq(&first, &read(&mut cache)));
-        let reordered = cache.scan(&path, &family(&["alias", "s1"]), None, start, today, MAX_SCAN_BYTES).unwrap();
+        let reordered = cache
+            .scan(
+                &path,
+                &family(&["alias", "s1"]),
+                None,
+                start,
+                today,
+                MAX_SCAN_BYTES,
+            )
+            .unwrap();
         assert!(Arc::ptr_eq(&first, &reordered), "集合顺序不影响缓存身份");
         let before = FileStamp::read(&path).unwrap();
         // 等长重写不能只靠文件长度判断。
         let two = one.replace("\"route_id\":1", "\"route_id\":2");
         assert_eq!(one.len(), two.len());
         std::fs::write(&path, format!("{two}\n")).unwrap();
-        File::options().write(true).open(&path).unwrap().set_times(std::fs::FileTimes::new()
-            .set_modified(before.modified + std::time::Duration::from_secs(1))).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(before.modified + std::time::Duration::from_secs(1)),
+            )
+            .unwrap();
         let rewritten = read(&mut cache);
         assert!(!Arc::ptr_eq(&first, &rewritten));
         assert_eq!(rewritten.records[0].route_id, Some(2));
-        writeln!(File::options().append(true).open(&path).unwrap(), "{}", line(3, &at(0, 11), json!({"status":200,"in":1,"out":2}))).unwrap();
+        writeln!(
+            File::options().append(true).open(&path).unwrap(),
+            "{}",
+            line(3, &at(0, 11), json!({"status":200,"in":1,"out":2}))
+        )
+        .unwrap();
         let appended = read(&mut cache);
         assert_eq!(appended.records.len(), 2);
         assert!(!Arc::ptr_eq(&rewritten, &appended));
         for (parents, child, from, to, budget) in [
             (family(&["other"]), None, start, today, MAX_SCAN_BYTES),
             (family(&["s1"]), Some("child"), start, today, MAX_SCAN_BYTES),
-            (parents.clone(), None, start + Duration::days(1), today + Duration::days(1), MAX_SCAN_BYTES),
+            (
+                parents.clone(),
+                None,
+                start + Duration::days(1),
+                today + Duration::days(1),
+                MAX_SCAN_BYTES,
+            ),
             (parents.clone(), None, start, today, MAX_SCAN_BYTES / 2),
         ] {
-            let different = cache.scan(&path, &parents, child, from, to, budget).unwrap();
+            let different = cache
+                .scan(&path, &parents, child, from, to, budget)
+                .unwrap();
             assert!(!Arc::ptr_eq(&appended, &different));
         }
         assert!(cache.entries.len() <= 4);
@@ -839,10 +976,21 @@ mod tests {
         assert_eq!(read(&mut cache).records.len(), 1, "重建后应读取新文件");
         let replacement = path.with_extension("replacement");
         std::fs::write(&replacement, format!("{two}\n")).unwrap();
-        File::options().write(true).open(&replacement).unwrap().set_times(std::fs::FileTimes::new()
-            .set_modified(before.modified + std::time::Duration::from_secs(2))).unwrap();
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(before.modified + std::time::Duration::from_secs(2)),
+            )
+            .unwrap();
         std::fs::rename(&replacement, &path).unwrap();
-        assert_eq!(read(&mut cache).records[0].route_id, Some(2), "路径未变的替换文件也应使缓存失效");
+        assert_eq!(
+            read(&mut cache).records[0].route_id,
+            Some(2),
+            "路径未变的替换文件也应使缓存失效"
+        );
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -850,8 +998,19 @@ mod tests {
     fn completed_cache_does_not_freeze_live_overlay_or_page_limit() {
         let path = temp_log("cache-overlay");
         let today = Local::now().date_naive();
-        std::fs::write(&path, format!("{}\n", line(1, &at(0, 10), json!({"status":200,"in":1,"out":2})))).unwrap();
-        let scope = |routes| HistoryScope { family: family(&["s1"]), routes, turns: HashMap::new() };
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                line(1, &at(0, 10), json!({"status":200,"in":1,"out":2}))
+            ),
+        )
+        .unwrap();
+        let scope = |routes| HistoryScope {
+            family: family(&["s1"]),
+            routes,
+            turns: HashMap::new(),
+        };
         let first = query(&path, "s1", None, 50, scope(vec![]), today).unwrap();
         assert_eq!(first.rows.len(), 1);
         let running = live_row(2, Some(noon_today().timestamp_millis()), "running");
@@ -875,24 +1034,62 @@ mod tests {
         let time = at(0, 10);
         let mut file = std::io::BufWriter::new(File::create(&path).unwrap());
         for id in 1..=20_000 {
-            writeln!(file, "{}", line(id, &time, json!({"status":200,"in":1,"out":2}))).unwrap();
+            writeln!(
+                file,
+                "{}",
+                line(id, &time, json!({"status":200,"in":1,"out":2}))
+            )
+            .unwrap();
         }
         file.flush().unwrap();
         drop(file);
         let mut cache = CompletedCache::default();
         let parents = family(&["s1"]);
         let start = Instant::now();
-        let first = cache.scan(&path, &parents, None, today - Duration::days(6), today, MAX_SCAN_BYTES).unwrap();
+        let first = cache
+            .scan(
+                &path,
+                &parents,
+                None,
+                today - Duration::days(6),
+                today,
+                MAX_SCAN_BYTES,
+            )
+            .unwrap();
         let scan_ms = start.elapsed().as_secs_f64() * 1000.0;
         assert!(!first.records.is_empty());
         let start = Instant::now();
         for _ in 0..60 {
-            let cached = cache.scan(&path, &parents, None, today - Duration::days(6), today, MAX_SCAN_BYTES).unwrap();
-            assert!(Arc::ptr_eq(&first, &cached), "未变日志必须复用同一份扫描结果");
+            let cached = cache
+                .scan(
+                    &path,
+                    &parents,
+                    None,
+                    today - Duration::days(6),
+                    today,
+                    MAX_SCAN_BYTES,
+                )
+                .unwrap();
+            assert!(
+                Arc::ptr_eq(&first, &cached),
+                "未变日志必须复用同一份扫描结果"
+            );
         }
         let hits_ms = start.elapsed().as_secs_f64() * 1000.0;
         let start = Instant::now();
-        let data = query(&path, "s1", None, 50, HistoryScope { family: parents, routes: vec![], turns: HashMap::new() }, today).unwrap();
+        let data = query(
+            &path,
+            "s1",
+            None,
+            50,
+            HistoryScope {
+                family: parents,
+                routes: vec![],
+                turns: HashMap::new(),
+            },
+            today,
+        )
+        .unwrap();
         let query_ms = start.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(data.rows.len(), 50);
         println!("history 20k-line sample: first scan {scan_ms:.2} ms; 60 cache hits {hits_ms:.2} ms; first 50-group query {query_ms:.2} ms");
@@ -901,7 +1098,8 @@ mod tests {
 
     /// 独立临时目录，不写真实日志。
     fn temp_log(name: &str) -> std::path::PathBuf {
-        let directory = std::env::temp_dir().join(format!("magpie-hud-history-{}-{name}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("magpie-hud-history-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         directory.join("usage.jsonl")
     }
@@ -909,7 +1107,8 @@ mod tests {
     fn at(days_ago: i64, hour: u32) -> String {
         use chrono::{Datelike, TimeZone};
         let day = Local::now().date_naive() - Duration::days(days_ago);
-        Local.with_ymd_and_hms(day.year(), day.month(), day.day(), hour, 0, 0)
+        Local
+            .with_ymd_and_hms(day.year(), day.month(), day.day(), hour, 0, 0)
             .unwrap()
             .to_rfc3339()
     }
@@ -962,25 +1161,94 @@ mod tests {
     fn completed_rows_outcomes_and_missing_counters() {
         let path = temp_log("outcomes");
         let now = noon_today();
-        let ok = line(1, &now.to_rfc3339(), json!({"status":200,"in":10,"out":20,"cache_read":30,"ms":2000,"ttft_ms":500}));
-        let failed = line(2, &(now - Duration::seconds(60)).to_rfc3339(), json!({"status":500,"in":1,"out":0,"tries":2}));
-        let cancelled = line(3, &(now - Duration::seconds(120)).to_rfc3339(), json!({"status":499}));
+        let ok = line(
+            1,
+            &now.to_rfc3339(),
+            json!({"status":200,"in":10,"out":20,"cache_read":30,"ms":2000,"ttft_ms":500}),
+        );
+        let failed = line(
+            2,
+            &(now - Duration::seconds(60)).to_rfc3339(),
+            json!({"status":500,"in":1,"out":0,"tries":2}),
+        );
+        let cancelled = line(
+            3,
+            &(now - Duration::seconds(120)).to_rfc3339(),
+            json!({"status":499}),
+        );
         let unknown = line(4, &(now - Duration::seconds(180)).to_rfc3339(), json!({}));
-        let zero = line(5, &(now - Duration::seconds(240)).to_rfc3339(), json!({"status":200,"in":0,"out":0,"cache_read":0,"ms":1500,"ttft_ms":500}));
-        let no_cache_field = line(6, &(now - Duration::seconds(300)).to_rfc3339(), json!({"status":200,"in":7,"out":3}));
-        let missing_out = line(7, &(now - Duration::seconds(360)).to_rfc3339(), json!({"status":200,"in":5}));
-        let child = line(8, &(now - Duration::seconds(420)).to_rfc3339(), json!({"status":200,"in":1,"out":1,"subagent":"c1"}));
-        let other_session = line(9, &(now - Duration::seconds(480)).to_rfc3339(), json!({"status":200,"session":"s2","in":1,"out":1}));
-        let handed_on = line(1, &(now - Duration::seconds(500)).to_rfc3339(), json!({"status":402,"in":2,"out":0,"handed_on":true,"providerAccount":"b@x.com"}));
+        let zero = line(
+            5,
+            &(now - Duration::seconds(240)).to_rfc3339(),
+            json!({"status":200,"in":0,"out":0,"cache_read":0,"ms":1500,"ttft_ms":500}),
+        );
+        let no_cache_field = line(
+            6,
+            &(now - Duration::seconds(300)).to_rfc3339(),
+            json!({"status":200,"in":7,"out":3}),
+        );
+        let missing_out = line(
+            7,
+            &(now - Duration::seconds(360)).to_rfc3339(),
+            json!({"status":200,"in":5}),
+        );
+        let child = line(
+            8,
+            &(now - Duration::seconds(420)).to_rfc3339(),
+            json!({"status":200,"in":1,"out":1,"subagent":"c1"}),
+        );
+        let other_session = line(
+            9,
+            &(now - Duration::seconds(480)).to_rfc3339(),
+            json!({"status":200,"session":"s2","in":1,"out":1}),
+        );
+        let handed_on = line(
+            1,
+            &(now - Duration::seconds(500)).to_rfc3339(),
+            json!({"status":402,"in":2,"out":0,"handed_on":true,"providerAccount":"b@x.com"}),
+        );
         let routing = json!({"kind":"routing","t":now.to_rfc3339(),"session":"s1"}).to_string();
         let malformed = "{\"oops".to_string();
-        std::fs::write(&path, [ok.clone(), failed, cancelled, unknown, zero, no_cache_field, missing_out, child, other_session, handed_on, routing, malformed, ok].join("\n") + "\n").unwrap();
+        std::fs::write(
+            &path,
+            [
+                ok.clone(),
+                failed,
+                cancelled,
+                unknown,
+                zero,
+                no_cache_field,
+                missing_out,
+                child,
+                other_session,
+                handed_on,
+                routing,
+                malformed,
+                ok,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
 
         let scope_family = family(&["s1"]);
         let today = Local::now().date_naive();
-        let scan = scan_completed(&path, &scope_family, None, today - Duration::days(6), today, MAX_SCAN_BYTES).unwrap();
+        let scan = scan_completed(
+            &path,
+            &scope_family,
+            None,
+            today - Duration::days(6),
+            today,
+            MAX_SCAN_BYTES,
+        )
+        .unwrap();
         assert_eq!(scan.records.len(), 7);
-        let rows: Vec<RouteHistoryRow> = scan.records.clone().into_iter().map(completed_row).collect();
+        let rows: Vec<RouteHistoryRow> = scan
+            .records
+            .clone()
+            .into_iter()
+            .map(completed_row)
+            .collect();
         fn by_route(rows: &[RouteHistoryRow], id: i64) -> &RouteHistoryRow {
             rows.iter().find(|row| row.route_id == Some(id)).unwrap()
         }
@@ -1006,10 +1274,26 @@ mod tests {
         assert_eq!(by_route(&rows, 6).tokens, Some(10));
         assert_eq!(by_route(&rows, 7).tokens, None);
         // 子请求、其它会话、handed_on 与重复行都不进根履历。
-        assert!(rows.iter().all(|row| row.route_id != Some(8) && row.route_id != Some(9)));
-        assert_eq!(scan.records.iter().filter(|record| record.route_id == Some(1)).count(), 1);
+        assert!(rows
+            .iter()
+            .all(|row| row.route_id != Some(8) && row.route_id != Some(9)));
+        assert_eq!(
+            scan.records
+                .iter()
+                .filter(|record| record.route_id == Some(1))
+                .count(),
+            1
+        );
 
-        let child_scan = scan_completed(&path, &scope_family, Some("c1"), today - Duration::days(6), today, MAX_SCAN_BYTES).unwrap();
+        let child_scan = scan_completed(
+            &path,
+            &scope_family,
+            Some("c1"),
+            today - Duration::days(6),
+            today,
+            MAX_SCAN_BYTES,
+        )
+        .unwrap();
         assert_eq!(child_scan.records.len(), 1);
         assert_eq!(child_scan.records[0].subagent, "c1");
         std::fs::remove_file(&path).ok();
@@ -1021,7 +1305,13 @@ mod tests {
         let path = temp_log("limit");
         let now = noon_today();
         let content: Vec<String> = (1..=3)
-            .map(|route| line(route, &(now - Duration::seconds(route * 10)).to_rfc3339(), json!({"status":200,"in":1,"out":1})))
+            .map(|route| {
+                line(
+                    route,
+                    &(now - Duration::seconds(route * 10)).to_rfc3339(),
+                    json!({"status":200,"in":1,"out":1}),
+                )
+            })
             .collect();
         std::fs::write(&path, content.join("\n") + "\n").unwrap();
         let scope = crate::live::LiveState::default().history_scope("s1", None);
@@ -1040,15 +1330,31 @@ mod tests {
     fn byte_window_discards_partial_first_line() {
         let path = temp_log("window");
         let now = noon_today();
-        let first = line(1, &(now - Duration::seconds(120)).to_rfc3339(), json!({"status":200,"in":1,"out":1}));
-        let second = line(2, &(now - Duration::seconds(60)).to_rfc3339(), json!({"status":200,"in":2,"out":2}));
+        let first = line(
+            1,
+            &(now - Duration::seconds(120)).to_rfc3339(),
+            json!({"status":200,"in":1,"out":1}),
+        );
+        let second = line(
+            2,
+            &(now - Duration::seconds(60)).to_rfc3339(),
+            json!({"status":200,"in":2,"out":2}),
+        );
         std::fs::write(&path, format!("{first}\n{second}\n")).unwrap();
         let length = std::fs::metadata(&path).unwrap().len();
         // 窗口只盖住第二行的中段：残行丢弃后仍应完整解析第二行。
         let max_bytes = (second.len() as u64) + 8;
         let scope_family = family(&["s1"]);
         let today = Local::now().date_naive();
-        let scan = scan_completed(&path, &scope_family, None, today - Duration::days(6), today, max_bytes).unwrap();
+        let scan = scan_completed(
+            &path,
+            &scope_family,
+            None,
+            today - Duration::days(6),
+            today,
+            max_bytes,
+        )
+        .unwrap();
         assert!(scan.byte_limited);
         assert_eq!(scan.bytes_scanned, max_bytes.min(length));
         assert_eq!(scan.records.len(), 1);
@@ -1063,11 +1369,23 @@ mod tests {
         let now = noon_today();
         let pad = "a".repeat(MAX_LINE_BYTES + 1024);
         let big = line(1, &now.to_rfc3339(), json!({"status":200,"pad":pad}));
-        let after = line(2, &(now - Duration::seconds(30)).to_rfc3339(), json!({"status":200,"in":1,"out":1}));
+        let after = line(
+            2,
+            &(now - Duration::seconds(30)).to_rfc3339(),
+            json!({"status":200,"in":1,"out":1}),
+        );
         std::fs::write(&path, format!("{big}\n{after}\n")).unwrap();
         let scope_family = family(&["s1"]);
         let today = Local::now().date_naive();
-        let scan = scan_completed(&path, &scope_family, None, today - Duration::days(6), today, MAX_SCAN_BYTES).unwrap();
+        let scan = scan_completed(
+            &path,
+            &scope_family,
+            None,
+            today - Duration::days(6),
+            today,
+            MAX_SCAN_BYTES,
+        )
+        .unwrap();
         assert_eq!(scan.records.len(), 1);
         assert_eq!(scan.records[0].route_id, Some(2));
         assert_eq!(scan.malformed, 1);
@@ -1082,23 +1400,54 @@ mod tests {
         // 日志 t 与 trace.time 是同一请求的开始时间，必须一致才能对上。
         let old = (now - Duration::minutes(30)).to_rfc3339();
         let root = line(1, &old, json!({"status":200,"in":1,"out":1}));
-        let child = line(2, &(now - Duration::seconds(30)).to_rfc3339(), json!({"status":200,"in":1,"out":1,"subagent":"c1"}));
-        let alias_child = line(3, &(now - Duration::seconds(60)).to_rfc3339(), json!({"status":200,"in":1,"out":1,"session":"h1","subagent":"c1"}));
+        let child = line(
+            2,
+            &(now - Duration::seconds(30)).to_rfc3339(),
+            json!({"status":200,"in":1,"out":1,"subagent":"c1"}),
+        );
+        let alias_child = line(
+            3,
+            &(now - Duration::seconds(60)).to_rfc3339(),
+            json!({"status":200,"in":1,"out":1,"session":"h1","subagent":"c1"}),
+        );
         std::fs::write(&path, format!("{root}\n{child}\n{alias_child}\n")).unwrap();
 
         let mut live = crate::live::LiveState::default();
         live.aliases.insert("h1".into(), "s1".into());
         let old = (now - Duration::minutes(30)).to_rfc3339();
         let trace_route = crate::live::LiveRoute {
-            id: 1, session: "s1".into(), done: true, time: Some(old),
-            group: Some(crate::live::RouteGroup { name: "自动".into(), subs: vec![
-                crate::live::RouteSubgroup { id: "sub-a".into(), name: "干活".into(), ..Default::default() },
-            ], ..Default::default() }),
-            order: Some(vec![crate::live::Candidate { id: "seat".into(), provider: "codex".into(),
-                model: "m1".into(), who: "a@x.com".into(), via: vec!["sub-a".into()], ..Default::default() }]),
-            tries: Some(vec![crate::live::Attempt { id: "seat".into(), model: "m1".into(),
-                done: true, ..Default::default() }]),
-            rule: Some(crate::live::TraceRule { use_target: "group/worker".into(), pick: "xhigh".into(), ..Default::default() }),
+            id: 1,
+            session: "s1".into(),
+            done: true,
+            time: Some(old),
+            group: Some(crate::live::RouteGroup {
+                name: "自动".into(),
+                subs: vec![crate::live::RouteSubgroup {
+                    id: "sub-a".into(),
+                    name: "干活".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            order: Some(vec![crate::live::Candidate {
+                id: "seat".into(),
+                provider: "codex".into(),
+                model: "m1".into(),
+                who: "a@x.com".into(),
+                via: vec!["sub-a".into()],
+                ..Default::default()
+            }]),
+            tries: Some(vec![crate::live::Attempt {
+                id: "seat".into(),
+                model: "m1".into(),
+                done: true,
+                ..Default::default()
+            }]),
+            rule: Some(crate::live::TraceRule {
+                use_target: "group/worker".into(),
+                pick: "xhigh".into(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         live.update(crate::live::TraceUpdate {
@@ -1111,17 +1460,36 @@ mod tests {
         let scope = live.history_scope("s1", None);
         let data = query(&path, "s1", None, DEFAULT_LIMIT, scope, now.date_naive()).unwrap();
         assert_eq!(data.rows.len(), 1, "别名会话的子请求不进根履历");
-        assert_eq!(data.rows[0].route_groups, vec!["自动".to_string(), "干活".to_string()]);
+        assert_eq!(
+            data.rows[0].route_groups,
+            vec!["自动".to_string(), "干活".to_string()]
+        );
         assert_eq!(data.rows[0].rule_target.as_deref(), Some("group/worker"));
         assert!(data.rows.iter().all(|row| row.outcome != "awaiting_usage"));
 
         let child_scope = live.history_scope("s1", Some("c1"));
-        let child_data = query(&path, "s1", Some("c1"), DEFAULT_LIMIT, child_scope, now.date_naive()).unwrap();
+        let child_data = query(
+            &path,
+            "s1",
+            Some("c1"),
+            DEFAULT_LIMIT,
+            child_scope,
+            now.date_naive(),
+        )
+        .unwrap();
         assert_eq!(child_data.rows.len(), 1);
         assert_eq!(child_data.rows[0].route_id, Some(2));
         // 别名家族里其它会话的同名子请求不串入。
         let alias_scope = live.history_scope("h1", Some("c1"));
-        let alias_data = query(&path, "h1", Some("c1"), DEFAULT_LIMIT, alias_scope, now.date_naive()).unwrap();
+        let alias_data = query(
+            &path,
+            "h1",
+            Some("c1"),
+            DEFAULT_LIMIT,
+            alias_scope,
+            now.date_naive(),
+        )
+        .unwrap();
         assert_eq!(alias_data.rows.len(), 1);
         assert_eq!(alias_data.rows[0].route_id, Some(3));
         std::fs::remove_file(&path).ok();
@@ -1135,10 +1503,21 @@ mod tests {
         let recent = line(2, &at(6, 12), json!({"status":200,"in":2,"out":2}));
         std::fs::write(&path, format!("{old}\n{recent}\n")).unwrap();
         let scope = crate::live::LiveState::default().history_scope("s1", None);
-        let data = query(&path, "s1", None, DEFAULT_LIMIT, scope, Local::now().date_naive()).unwrap();
+        let data = query(
+            &path,
+            "s1",
+            None,
+            DEFAULT_LIMIT,
+            scope,
+            Local::now().date_naive(),
+        )
+        .unwrap();
         assert_eq!(data.rows.len(), 1);
         assert_eq!(data.rows[0].route_id, Some(2));
-        assert_eq!(data.start_date, (Local::now().date_naive() - Duration::days(6)).to_string());
+        assert_eq!(
+            data.start_date,
+            (Local::now().date_naive() - Duration::days(6)).to_string()
+        );
         std::fs::remove_file(&path).ok();
     }
 
@@ -1184,7 +1563,10 @@ mod tests {
         let no_time = live_row(9, None, "running");
         // 网关重启后 route_id 复用：时间不吻合不能当成同一请求，实时行独立保留。
         let stale = live_row(7, Some(now - MATCH_TOLERANCE_MS * 10), "running");
-        let merged = merge_live(vec![ledger, conflicting], &[matched, disagree, running, no_time, stale]);
+        let merged = merge_live(
+            vec![ledger, conflicting],
+            &[matched, disagree, running, no_time, stale],
+        );
         // 排序口径现在在分组末尾：运行中的组在前，组内请求按开始时间正序。
         let rows: Vec<RouteHistoryRow> = group_rows(merged)
             .into_iter()
@@ -1197,7 +1579,10 @@ mod tests {
         assert_eq!(rows[0].tokens, None);
         let ledger = rows.iter().find(|row| row.id == "id-7").unwrap();
         assert_eq!(ledger.outcome, "success");
-        assert_eq!(ledger.route_groups, vec!["自动".to_string(), "干活".to_string()]);
+        assert_eq!(
+            ledger.route_groups,
+            vec!["自动".to_string(), "干活".to_string()]
+        );
         assert_eq!(ledger.rule_target.as_deref(), Some("group/worker"));
         assert_eq!(ledger.served.as_deref(), Some("served-live"));
         // 模型冲突的日志行仍压住实时行（不重复出现），但不借它的组链与响应模型。
@@ -1212,10 +1597,19 @@ mod tests {
         old_done.eligible_overlay = false;
         let rows = merge_live(vec![row_for("id-7", 7, "m1", now - 1000)], &[old_done]);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].route_groups, vec!["自动".to_string(), "干活".to_string()]);
+        assert_eq!(
+            rows[0].route_groups,
+            vec!["自动".to_string(), "干活".to_string()]
+        );
     }
 
-    fn row_at(id: &str, route: i64, ts: i64, outcome: &str, tokens: Option<u64>) -> RouteHistoryRow {
+    fn row_at(
+        id: &str,
+        route: i64,
+        ts: i64,
+        outcome: &str,
+        tokens: Option<u64>,
+    ) -> RouteHistoryRow {
         let mut row = completed_row(RawHistoryRecord {
             identity: id.into(),
             route_id: Some(route),
@@ -1248,22 +1642,38 @@ mod tests {
     }
 
     /// held 为 true 表示该请求是同一轮的后续请求（沿用轮初判定）。
-    fn turn_of(route: i64, turn: i64, intent: &str, after: &str, time_ms: i64) -> (i64, TurnRecord) {
+    fn turn_of(
+        route: i64,
+        turn: i64,
+        intent: &str,
+        after: &str,
+        time_ms: i64,
+    ) -> (i64, TurnRecord) {
         held_turn_of(route, turn, false, intent, after, time_ms)
     }
 
-    fn held_turn_of(route: i64, turn: i64, held: bool, intent: &str, after: &str, time_ms: i64) -> (i64, TurnRecord) {
-        (route, TurnRecord {
-            session: "s1".into(),
-            subagent: String::new(),
-            turn,
-            held,
-            intent: intent.into(),
-            after: after.into(),
-            sure: Some(0.9),
-            fallback: String::new(),
-            time_ms,
-        })
+    fn held_turn_of(
+        route: i64,
+        turn: i64,
+        held: bool,
+        intent: &str,
+        after: &str,
+        time_ms: i64,
+    ) -> (i64, TurnRecord) {
+        (
+            route,
+            TurnRecord {
+                session: "s1".into(),
+                subagent: String::new(),
+                turn,
+                held,
+                intent: intent.into(),
+                after: after.into(),
+                sure: Some(0.9),
+                fallback: String::new(),
+                time_ms,
+            },
+        )
     }
 
     /// 折叠口径：开口请求新起一组，held 续行挂回本轮的开口组；
@@ -1338,22 +1748,36 @@ mod tests {
         assert_eq!(groups.len(), 2, "两个轮次各自一组，续行不新开组");
         let turn_one = groups.iter().find(|group| group.turn == Some(1)).unwrap();
         assert_eq!(turn_one.count, 2, "轮次1 的续行跨过轮次2 的请求仍归本轮");
-        assert_eq!(turn_one.rule_intent.as_deref(), Some("写功能"), "意图取轮次1 的开口");
+        assert_eq!(
+            turn_one.rule_intent.as_deref(),
+            Some("写功能"),
+            "意图取轮次1 的开口"
+        );
         let turn_two = groups.iter().find(|group| group.turn == Some(2)).unwrap();
         assert_eq!(turn_two.count, 3, "轮次2 的续行全部挂回轮次2 的开口");
-        assert_eq!(turn_two.rule_intent.as_deref(), Some("修 bug"), "意图取轮次2 的开口");
+        assert_eq!(
+            turn_two.rule_intent.as_deref(),
+            Some("修 bug"),
+            "意图取轮次2 的开口"
+        );
 
         // 开口落在 trace 窗口外时，先到的续行自成一组，后到的同轮续行并入该组。
         let orphan = vec![
             row_at("xa", 11, 11_000, "success", Some(1)),
             row_at("xb", 12, 12_000, "success", Some(1)),
         ];
-        let turns = HashMap::from([held_turn_of(11, 3, true, "", "", 11_000), held_turn_of(12, 3, true, "", "", 12_000)]);
+        let turns = HashMap::from([
+            held_turn_of(11, 3, true, "", "", 11_000),
+            held_turn_of(12, 3, true, "", "", 12_000),
+        ]);
         let mut annotated = orphan;
         annotate_turns(&mut annotated, &turns);
         let groups = group_rows(annotated);
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].count, 2, "无开口的续行仍按轮次聚在一起，不逐条散开");
+        assert_eq!(
+            groups[0].count, 2,
+            "无开口的续行仍按轮次聚在一起，不逐条散开"
+        );
 
         // 续行先于开口到达（时间戳与 held 标记矛盾，真实流量不该出现）：
         // 续行先自成一组成组，后到的开口按 held=false 新开一组，不反向并进续行组。
@@ -1361,7 +1785,10 @@ mod tests {
             row_at("ya", 13, 13_000, "success", Some(1)),
             row_at("yb", 14, 14_000, "success", Some(1)),
         ];
-        let turns = HashMap::from([held_turn_of(13, 4, true, "", "", 13_000), turn_of(14, 4, "", "", 14_000)]);
+        let turns = HashMap::from([
+            held_turn_of(13, 4, true, "", "", 13_000),
+            turn_of(14, 4, "", "", 14_000),
+        ]);
         let mut annotated = out_of_order;
         annotate_turns(&mut annotated, &turns);
         let groups = group_rows(annotated);
@@ -1386,5 +1813,40 @@ mod tests {
         let limited: Vec<_> = groups.into_iter().take(1).collect();
         assert_eq!(limited[0].count, 1);
         assert_eq!(limited[0].turn, None, "截断落在组边界，不把合并组拆开带入");
+    }
+
+    #[test]
+    fn query_with_budget_reports_actual_covered_dates() {
+        let path = temp_log("covered-dates");
+        let now = noon_today();
+        let today = now.date_naive();
+        let two_days_ago = now - Duration::days(2);
+        let early = line(
+            1,
+            &two_days_ago.to_rfc3339(),
+            json!({"status": 200, "in": 10, "out": 5}),
+        );
+        let latest = line(
+            2,
+            &now.to_rfc3339(),
+            json!({"status": 200, "in": 10, "out": 5}),
+        );
+        std::fs::write(&path, format!("{early}\n{latest}\n")).unwrap();
+        let scope = HistoryScope {
+            family: family(&["s1"]),
+            routes: Vec::new(),
+            turns: HashMap::new(),
+        };
+        let data = query_with_budget(&path, "s1", None, 50, scope, today, 8 * 1024 * 1024).unwrap();
+        assert_eq!(data.scan_budget_bytes, 8 * 1024 * 1024);
+        assert_eq!(
+            data.covered_start_date.as_deref(),
+            Some(two_days_ago.date_naive().to_string().as_str())
+        );
+        assert_eq!(
+            data.covered_end_date.as_deref(),
+            Some(today.to_string().as_str())
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

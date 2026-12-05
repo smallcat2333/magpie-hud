@@ -56,15 +56,23 @@ pub struct DailyStats {
 
 impl DailyStats {
     /// 将一个完成请求计入统计；路由分类器调用在入口处排除，不重复累计。
+    /// `handed_on` 中间尝试的 Token 仍按实际计费累计，但不再重复计入最终调用次数，
+    /// 与模型分布图和请求履历保持一致的请求数口径；`cache_write` 不额外叠加到总 Token。
     fn add(&mut self, record: &Record) {
-        self.requests += 1;
+        if !record.handed_on {
+            self.requests += 1;
+        }
         self.tokens += record.tokens;
-        self.hourly[record.hour].tokens = self.hourly[record.hour].tokens.saturating_add(record.tokens);
+        self.hourly[record.hour].tokens = self.hourly[record.hour]
+            .tokens
+            .saturating_add(record.tokens);
         let denominator = record.input.saturating_add(record.cache_read);
         if !record.cache_unknown && denominator > 0 {
             self.cache_read_tokens = self.cache_read_tokens.saturating_add(record.cache_read);
-            self.cache_denominator_tokens = self.cache_denominator_tokens.saturating_add(denominator);
-            self.cache_hit_rate = Some(self.cache_read_tokens as f64 / self.cache_denominator_tokens as f64);
+            self.cache_denominator_tokens =
+                self.cache_denominator_tokens.saturating_add(denominator);
+            self.cache_hit_rate =
+                Some(self.cache_read_tokens as f64 / self.cache_denominator_tokens as f64);
         }
         if let Some(credits) = record.credits {
             self.credits = Some(self.credits.unwrap_or(0.0) + credits);
@@ -74,8 +82,7 @@ impl DailyStats {
             self.output_tokens += record.output;
             self.generation_ms += duration;
             self.speed_samples += 1;
-            self.tokens_per_second =
-                Some(self.output_tokens as f64 * 1000.0 / self.generation_ms);
+            self.tokens_per_second = Some(self.output_tokens as f64 * 1000.0 / self.generation_ms);
         }
     }
 }
@@ -157,7 +164,10 @@ impl Record {
     /// 区分调用方取消和服务失败，防止把 499 变成账号冷却。
     /// 已完成卡片优先显示响应报告模型；没有 served 时仍显示发送模型。
     fn shown_model(&self) -> &str {
-        self.served.as_deref().filter(|served| !served.is_empty()).unwrap_or(self.model.as_str())
+        self.served
+            .as_deref()
+            .filter(|served| !served.is_empty())
+            .unwrap_or(self.model.as_str())
     }
 
     fn outcome(&self) -> &'static str {
@@ -176,12 +186,20 @@ impl Record {
     /// 不随轮询变化，刷新不会给已结束的卡续期。
     fn updated_at(&self) -> Option<String> {
         // 只用有限的非负耗时；超大值饱和转换，不截断成 24 小时。
-        let duration = self.duration_ms
+        let duration = self
+            .duration_ms
             .filter(|ms| ms.is_finite() && *ms >= 0.0)
-            .map(|ms| if ms >= i64::MAX as f64 { i64::MAX } else { ms as i64 })
+            .map(|ms| {
+                if ms >= i64::MAX as f64 {
+                    i64::MAX
+                } else {
+                    ms as i64
+                }
+            })
             .unwrap_or(0);
         let finished = self.timestamp_ms.saturating_add(duration);
-        DateTime::from_timestamp_millis(finished).map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        DateTime::from_timestamp_millis(finished)
+            .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
     }
 
     /// 输出带原始状态码的简短中文说明，不虚构重试间隔。
@@ -300,7 +318,11 @@ pub struct SessionView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<RouteCard>,
     /// 每个子 Agent 最近一次已完成请求行。前端只在当前选中会话里与进行中行按子 ID 合并。
-    #[serde(default, rename = "completedSubagents", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        rename = "completedSubagents",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub completed_subagents: Vec<RouteCard>,
     /// 每个子 Agent 最近一次已完成记录，供进行中行引用上轮指标；不发给前端。
     #[serde(skip)]
@@ -411,6 +433,34 @@ impl UsageLedger {
         self.include_unassociated = include;
     }
 
+    pub(crate) fn include_unassociated(&self) -> bool {
+        self.include_unassociated
+    }
+
+    /// 供按日索引扫描注入文件级元数据（最早日期与最新 callerKey 名称），确保范围扫描与全扫一致。
+    pub(crate) fn seed_index_metadata(
+        &mut self,
+        earliest_day: Option<NaiveDate>,
+        caller_key_names: &HashMap<String, (i64, String)>,
+    ) {
+        if let Some(earliest) = earliest_day {
+            self.earliest_day = Some(
+                self.earliest_day
+                    .map_or(earliest, |current| current.min(earliest)),
+            );
+        }
+        for (id, (time, name)) in caller_key_names {
+            let should_update = self
+                .caller_key_names
+                .get(id)
+                .is_none_or(|(previous, _)| *time >= *previous);
+            if should_update {
+                self.caller_key_names
+                    .insert(id.clone(), (*time, name.clone()));
+            }
+        }
+    }
+
     /// 本地日期变更时清空当日数据；返回是否发生变更。
     pub fn change_day(&mut self, day: NaiveDate) -> bool {
         if self.day == day {
@@ -473,10 +523,22 @@ impl UsageLedger {
             self.earliest_day
                 .map_or(record_day, |earliest| earliest.min(record_day)),
         );
-        if let (Some(id), Some(name)) = (string(&value, "callerKeyId"), string(&value, "callerKeyName")) {
+        if let (Some(id), Some(name)) = (
+            string(&value, "callerKeyId"),
+            string(&value, "callerKeyName"),
+        ) {
             let time = timestamp.timestamp_millis();
-            let update = self.caller_key_names.get(id).map_or(true, |(previous, _)| time >= *previous);
-            if update && self.caller_key_names.get(id).map(|(_, previous)| previous.as_str()) != Some(name) {
+            let update = self
+                .caller_key_names
+                .get(id)
+                .is_none_or(|(previous, _)| time >= *previous);
+            if update
+                && self
+                    .caller_key_names
+                    .get(id)
+                    .map(|(_, previous)| previous.as_str())
+                    != Some(name)
+            {
                 self.caller_key_names.insert(id.into(), (time, name.into()));
                 self.revision += 1;
             } else if update {
@@ -529,7 +591,10 @@ impl UsageLedger {
                 .or_else(|| string(&value, "served"))
                 .unwrap_or("服务模型未提供")
                 .into(),
-            handed_on: value.get("handed_on").and_then(Value::as_bool).unwrap_or(false),
+            handed_on: value
+                .get("handed_on")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             provider: string(&value, "provider").unwrap_or("").into(),
             effort: string(&value, "effort").unwrap_or("强度未提供").into(),
             status: value
@@ -541,18 +606,30 @@ impl UsageLedger {
             tokens: number("in")
                 .saturating_add(number("out"))
                 .saturating_add(number("cache_read")),
-            tokens_known: value.get("in").and_then(Value::as_u64).is_some() && value.get("out").and_then(Value::as_u64).is_some(),
+            tokens_known: value.get("in").and_then(Value::as_u64).is_some()
+                && value.get("out").and_then(Value::as_u64).is_some(),
             output_known: value.get("out").and_then(Value::as_u64).is_some(),
             input: number("in"),
             cache_read: number("cache_read"),
-            cache_unknown: value.get("cache_unknown").and_then(Value::as_bool).unwrap_or(false),
+            cache_unknown: value
+                .get("cache_unknown")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             output: number("out"),
             duration_ms: duration,
             ttft_ms: finite_number(&value, "ttft_ms"),
-            cache_hit_percent: if value.get("cache_unknown").and_then(Value::as_bool).unwrap_or(false) {
+            cache_hit_percent: if value
+                .get("cache_unknown")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 None
             } else {
-                finite_number(&value, "in").zip(finite_number(&value, "cache_read")).and_then(|(input, cache)| (input + cache > 0.0).then(|| cache / (input + cache) * 100.0))
+                finite_number(&value, "in")
+                    .zip(finite_number(&value, "cache_read"))
+                    .and_then(|(input, cache)| {
+                        (input + cache > 0.0).then(|| cache / (input + cache) * 100.0)
+                    })
             },
             generation_ms: generation,
             credits: finite_number(&value, "credits"),
@@ -581,8 +658,15 @@ impl UsageLedger {
         for (session, records) in grouped {
             // t 是请求开始时间；完成顺序以完整日志行的追加顺序为准。
             let latest = *records.iter().max_by_key(|record| record.sequence).unwrap();
-            let root_records: Vec<_> = records.iter().copied().filter(|record| record.subagent.is_empty()).collect();
-            let latest_root = root_records.iter().copied().max_by_key(|record| record.sequence);
+            let root_records: Vec<_> = records
+                .iter()
+                .copied()
+                .filter(|record| record.subagent.is_empty())
+                .collect();
+            let latest_root = root_records
+                .iter()
+                .copied()
+                .max_by_key(|record| record.sequence);
             let label: String = if session.is_empty() {
                 "未标记会话".into()
             } else {
@@ -593,7 +677,10 @@ impl UsageLedger {
             let mut stats = DailyStats::default();
             for record in &records {
                 stats.add(record);
-                let key = (record.provider.to_ascii_lowercase(), record.account.as_str());
+                let key = (
+                    record.provider.to_ascii_lowercase(),
+                    record.account.as_str(),
+                );
                 account_history.entry(key).or_default().push(record);
                 if !record.subagent.is_empty() {
                     child_history
@@ -637,7 +724,8 @@ impl UsageLedger {
                         .map(|ms| record.output as f64 * 1000.0 / ms),
                     metrics_are_previous: false,
                     subagent_id: (!record.subagent.is_empty()).then(|| record.subagent.clone()),
-                    subagent_label: (!record.subagent.is_empty()).then(|| crate::live::fallback_child_label(&record.subagent)),
+                    subagent_label: (!record.subagent.is_empty())
+                        .then(|| crate::live::fallback_child_label(&record.subagent)),
                     route_groups: Vec::new(),
                     updated_at: record.updated_at(),
                     note: record.note(recovered),
@@ -653,7 +741,11 @@ impl UsageLedger {
                     .map(|record| record.sequence)
                     .max();
                 for history in account_history.values() {
-                    let Some(record) = history.iter().rev().find(|record| record.subagent.is_empty()) else {
+                    let Some(record) = history
+                        .iter()
+                        .rev()
+                        .find(|record| record.subagent.is_empty())
+                    else {
                         continue;
                     };
                     let current = record.identity == latest_root.identity;
@@ -663,41 +755,63 @@ impl UsageLedger {
                     if !retained {
                         continue;
                     }
-                    let history_refs: Vec<_> = history.iter().copied().filter(|item| item.subagent.is_empty()).collect();
+                    let history_refs: Vec<_> = history
+                        .iter()
+                        .copied()
+                        .filter(|item| item.subagent.is_empty())
+                        .collect();
                     routes.push((record.sequence, card_for(record, current, &history_refs)));
                 }
             }
-            routes.sort_by(|a, b| b.0.cmp(&a.0));
+            routes.sort_by_key(|a| std::cmp::Reverse(a.0));
             let routes: Vec<_> = routes.into_iter().map(|(_, route)| route).collect();
             let mut subagent_history = HashMap::new();
             let mut completed_subagents = Vec::new();
             for (child, history) in &child_history {
                 let record = *history.last().unwrap();
-                let history_refs: Vec<_> = history.iter().copied().collect();
+                let history_refs: Vec<_> = history.to_vec();
                 let card = card_for(record, false, &history_refs);
                 completed_subagents.push((record.sequence, card.clone()));
                 subagent_history.insert((*child).to_owned(), card);
             }
             completed_subagents.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
-            let completed_subagents: Vec<_> = completed_subagents.into_iter().map(|(_, card)| card).collect();
+            let completed_subagents: Vec<_> = completed_subagents
+                .into_iter()
+                .map(|(_, card)| card)
+                .collect();
             let mut quota_by_account: HashMap<(String, String), (u64, RouteCard)> = HashMap::new();
             for record in &records {
                 let key = (record.provider.to_ascii_lowercase(), record.account.clone());
-                if quota_by_account.get(&key).is_some_and(|(sequence, _)| *sequence >= record.sequence) {
+                if quota_by_account
+                    .get(&key)
+                    .is_some_and(|(sequence, _)| *sequence >= record.sequence)
+                {
                     continue;
                 }
-                let history = account_history.get(&(record.provider.to_ascii_lowercase(), record.account.as_str()));
-                let history_refs: Vec<_> = history.into_iter().flatten().copied()
+                let history = account_history.get(&(
+                    record.provider.to_ascii_lowercase(),
+                    record.account.as_str(),
+                ));
+                let history_refs: Vec<_> = history
+                    .into_iter()
+                    .flatten()
+                    .copied()
                     .filter(|item| item.subagent.is_empty() == record.subagent.is_empty())
                     .collect();
-                quota_by_account.insert(key, (record.sequence, card_for(record, false, &history_refs)));
+                quota_by_account.insert(
+                    key,
+                    (record.sequence, card_for(record, false, &history_refs)),
+                );
             }
             let mut quota_routes: Vec<_> = quota_by_account.into_values().collect();
-            quota_routes.sort_by(|a, b| b.0.cmp(&a.0));
+            quota_routes.sort_by_key(|a| std::cmp::Reverse(a.0));
             let quota_routes: Vec<_> = quota_routes.into_iter().map(|(_, route)| route).collect();
             let (caller_key_id, caller_key_name, via) = caller_identity(&records);
             let (anchor, anchor_card) = if let Some(latest_root) = latest_root {
-                let card = routes.iter().find(|route| route.current).expect("根请求当前卡片");
+                let card = routes
+                    .iter()
+                    .find(|route| route.current)
+                    .expect("根请求当前卡片");
                 (latest_root, card.note.clone())
             } else {
                 (
@@ -742,7 +856,11 @@ impl UsageLedger {
                 timestamp_ms: latest.timestamp_ms,
                 latest_sequence: latest.sequence,
                 agent: anchor.agent.clone(),
-                request: if latest_root.is_some() { anchor.request.clone() } else { String::new() },
+                request: if latest_root.is_some() {
+                    anchor.request.clone()
+                } else {
+                    String::new()
+                },
                 notes: [anchor_card, second],
                 routes,
                 subagents: Vec::new(),
@@ -755,7 +873,11 @@ impl UsageLedger {
                 via,
             });
         }
-        sessions.sort_by(|a, b| b.latest_sequence.cmp(&a.latest_sequence).then(a.id.cmp(&b.id)));
+        sessions.sort_by(|a, b| {
+            b.latest_sequence
+                .cmp(&a.latest_sequence)
+                .then(a.id.cmp(&b.id))
+        });
         // 全局 TPS 与其余按日指标共用全部完成请求；历史与今天保持相同口径。
         let mut notes = sessions
             .first()
@@ -811,7 +933,11 @@ impl UsageLedger {
             daily,
             agent_stats,
             model_usage: model_usage(&self.records),
-            caller_key_names: self.caller_key_names.iter().map(|(id, (_, name))| (id.clone(), name.clone())).collect(),
+            caller_key_names: self
+                .caller_key_names
+                .iter()
+                .map(|(id, (_, name))| (id.clone(), name.clone()))
+                .collect(),
             quotas: Vec::new(),
             quota_error: None,
             cost_error: None,
@@ -822,28 +948,59 @@ impl UsageLedger {
     }
 
     /// 费用按需查询只复制当前范围的窄身份字段，不重新扫描日志。
-    pub fn model_cost_rows(&self, session: Option<&str>, source_key: Option<&str>, aliases: &HashMap<String, String>) -> Vec<UsageDetailRow> {
-        self.records.iter().filter(|r| {
-            if r.handed_on { return false; }
-            let canonical = aliases.get(&r.session).map(String::as_str).unwrap_or(&r.session);
-            if session.is_some_and(|s| s != canonical) { return false; }
-            let agent = canonical_agent(&r.agent);
-            let (id, name, _) = source_of(&r.caller_key_id, &r.caller_key_name, &r.via);
-            let key = composed_source_key(&agent, &id, &name);
-            !source_key.is_some_and(|wanted| wanted != key)
-        }).map(|r| {
-            let agent = canonical_agent(&r.agent);
-            let (id, name, via) = source_of(&r.caller_key_id, &r.caller_key_name, &r.via);
-            UsageDetailRow {
-                id: r.identity.clone(), timestamp: r.timestamp_ms, date: r.day.to_string(), hour: r.hour,
-                // 保留原始会话：费用接口按日志会话精确匹配，规范别名只用于上面的筛选。
-                session: r.session.clone(), source_key: composed_source_key(&agent, &id, &name), agent,
-                caller_key_id: id, caller_key_name: name, via,
-                provider: r.provider.clone(), account: r.account.clone(), model: r.model.clone(), effort: r.effort.clone(),
-                outcome: r.outcome().into(), input: r.input, output: r.output, cache_read: r.cache_read, tokens: r.tokens,
-                generation_ms: r.speed_duration(), cost_matchable: r.tokens_known,
-            }
-        }).collect()
+    pub fn model_cost_rows(
+        &self,
+        session: Option<&str>,
+        source_key: Option<&str>,
+        aliases: &HashMap<String, String>,
+    ) -> Vec<UsageDetailRow> {
+        self.records
+            .iter()
+            .filter(|r| {
+                if r.handed_on {
+                    return false;
+                }
+                let canonical = aliases
+                    .get(&r.session)
+                    .map(String::as_str)
+                    .unwrap_or(&r.session);
+                if session.is_some_and(|s| s != canonical) {
+                    return false;
+                }
+                let agent = canonical_agent(&r.agent);
+                let (id, name, _) = source_of(&r.caller_key_id, &r.caller_key_name, &r.via);
+                let key = composed_source_key(&agent, &id, &name);
+                !source_key.is_some_and(|wanted| wanted != key)
+            })
+            .map(|r| {
+                let agent = canonical_agent(&r.agent);
+                let (id, name, via) = source_of(&r.caller_key_id, &r.caller_key_name, &r.via);
+                UsageDetailRow {
+                    id: r.identity.clone(),
+                    timestamp: r.timestamp_ms,
+                    date: r.day.to_string(),
+                    hour: r.hour,
+                    // 保留原始会话：费用接口按日志会话精确匹配，规范别名只用于上面的筛选。
+                    session: r.session.clone(),
+                    source_key: composed_source_key(&agent, &id, &name),
+                    agent,
+                    caller_key_id: id,
+                    caller_key_name: name,
+                    via,
+                    provider: r.provider.clone(),
+                    account: r.account.clone(),
+                    model: r.shown_model().to_owned(),
+                    effort: r.effort.clone(),
+                    outcome: r.outcome().into(),
+                    input: r.input,
+                    output: r.output,
+                    cache_read: r.cache_read,
+                    tokens: r.tokens,
+                    generation_ms: r.speed_duration(),
+                    cost_matchable: r.tokens_known,
+                }
+            })
+            .collect()
     }
 
     /// 汇总该账本日期内全部有效记录（历史按日查看不截断到最近 10 个会话）。
@@ -856,17 +1013,31 @@ impl UsageLedger {
     }
 
     pub fn scoped_days_in_range(&self) -> Vec<(String, String, String, Vec<DayUsage>)> {
-        let mut groups: BTreeMap<(String, String, String), BTreeMap<NaiveDate, DayUsage>> = BTreeMap::new();
+        let mut groups: BTreeMap<(String, String, String), BTreeMap<NaiveDate, DayUsage>> =
+            BTreeMap::new();
         for record in &self.records {
-            let (id, name, _) = source_of(&record.caller_key_id, &record.caller_key_name, &record.via);
+            let (id, name, _) =
+                source_of(&record.caller_key_id, &record.caller_key_name, &record.via);
             let name_key = if id.is_empty() { name } else { String::new() };
             let key = (canonical_agent(&record.agent), id, name_key);
-            let day = groups.entry(key).or_default().entry(record.day)
-                .or_insert(DayUsage { date: record.day, tokens: 0, requests: 0 });
+            let day = groups
+                .entry(key)
+                .or_default()
+                .entry(record.day)
+                .or_insert(DayUsage {
+                    date: record.day,
+                    tokens: 0,
+                    requests: 0,
+                });
             day.tokens = day.tokens.saturating_add(record.tokens);
-            day.requests = day.requests.saturating_add(1);
+            if !record.handed_on {
+                day.requests = day.requests.saturating_add(1);
+            }
         }
-        groups.into_iter().map(|((agent, id, name), days)| (agent, id, name, days.into_values().collect())).collect()
+        groups
+            .into_iter()
+            .map(|((agent, id, name), days)| (agent, id, name, days.into_values().collect()))
+            .collect()
     }
 
     /// 按本地日期汇总闭区间内每一天。Token 与调用数和单日 `day_stats` 同一口径。
@@ -874,7 +1045,14 @@ impl UsageLedger {
         let mut by_day: BTreeMap<NaiveDate, DayUsage> = BTreeMap::new();
         let mut day = self.day;
         loop {
-            by_day.insert(day, DayUsage { date: day, tokens: 0, requests: 0 });
+            by_day.insert(
+                day,
+                DayUsage {
+                    date: day,
+                    tokens: 0,
+                    requests: 0,
+                },
+            );
             if day >= self.end_day {
                 break;
             }
@@ -883,7 +1061,9 @@ impl UsageLedger {
         for record in &self.records {
             if let Some(usage) = by_day.get_mut(&record.day) {
                 usage.tokens = usage.tokens.saturating_add(record.tokens);
-                usage.requests = usage.requests.saturating_add(1);
+                if !record.handed_on {
+                    usage.requests = usage.requests.saturating_add(1);
+                }
             }
         }
         (by_day.into_values().collect(), self.earliest_day)
@@ -913,9 +1093,8 @@ pub fn scan_day_stats_with(
 ) -> Result<(DailyStats, Vec<AgentStats>, Option<NaiveDate>), String> {
     let mut ledger = UsageLedger::new(day);
     ledger.set_include_unassociated(include_unassociated);
-    let mut cursor = crate::tail::LogCursor::default();
-    cursor.update_for_day(path, &mut ledger, day)?;
-    if cursor.missing {
+    let missing = crate::tail::scan_range_into(path, &mut ledger, day, day)?;
+    if missing {
         return Err("历史日志文件未找到，无法确认所选日期统计".into());
     }
     Ok(ledger.day_stats())
@@ -951,39 +1130,62 @@ pub struct UsageDetailRow {
     pub cost_matchable: bool,
 }
 
-pub fn scan_detail_rows(path: &std::path::Path, start: NaiveDate, end: NaiveDate)
-    -> Result<Vec<UsageDetailRow>, String>
-{
+pub fn scan_detail_rows(
+    path: &std::path::Path,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Result<Vec<UsageDetailRow>, String> {
     scan_detail_rows_with(path, start, end, false)
 }
 
-pub fn scan_detail_rows_with(path: &std::path::Path, start: NaiveDate, end: NaiveDate, include_unassociated: bool)
-    -> Result<Vec<UsageDetailRow>, String>
-{
+pub fn scan_detail_rows_with(
+    path: &std::path::Path,
+    start: NaiveDate,
+    end: NaiveDate,
+    include_unassociated: bool,
+) -> Result<Vec<UsageDetailRow>, String> {
     let mut ledger = UsageLedger::spanning(start, end);
     ledger.set_include_unassociated(include_unassociated);
-    let mut cursor = crate::tail::LogCursor::default();
-    cursor.update_for_day(path, &mut ledger, start)?;
-    if cursor.missing { return Err("用量日志文件未找到".into()); }
-    let mut rows: Vec<_> = ledger.records.iter().map(|r| {
-        let agent = canonical_agent(&r.agent);
-        let (id, mut name, via) = source_of(&r.caller_key_id, &r.caller_key_name, &r.via);
-        if !id.is_empty() {
-            if let Some((_, latest)) = ledger.caller_key_names.get(&id) {
-                name = latest.clone();
+    let missing = crate::tail::scan_range_into(path, &mut ledger, start, end)?;
+    if missing {
+        return Err("用量日志文件未找到".into());
+    }
+    let mut rows: Vec<_> = ledger
+        .records
+        .iter()
+        .map(|r| {
+            let agent = canonical_agent(&r.agent);
+            let (id, mut name, via) = source_of(&r.caller_key_id, &r.caller_key_name, &r.via);
+            if !id.is_empty() {
+                if let Some((_, latest)) = ledger.caller_key_names.get(&id) {
+                    name = latest.clone();
+                }
             }
-        }
-        UsageDetailRow {
-            id: r.identity.clone(), timestamp: r.timestamp_ms, date: r.day.to_string(), hour: r.hour,
-            session: r.session.clone(), source_key: composed_source_key(&agent, &id, &name), agent,
-            caller_key_id: id,
-            caller_key_name: name,
-            via,
-            provider: r.provider.clone(), account: r.account.clone(), model: r.model.clone(), effort: r.effort.clone(),
-            outcome: r.outcome().into(), input: r.input, output: r.output, cache_read: r.cache_read, tokens: r.tokens,
-            generation_ms: r.speed_duration(), cost_matchable: r.tokens_known,
-        }
-    }).collect();
+            UsageDetailRow {
+                id: r.identity.clone(),
+                timestamp: r.timestamp_ms,
+                date: r.day.to_string(),
+                hour: r.hour,
+                session: r.session.clone(),
+                source_key: composed_source_key(&agent, &id, &name),
+                agent,
+                caller_key_id: id,
+                caller_key_name: name,
+                via,
+                provider: r.provider.clone(),
+                account: r.account.clone(),
+                model: r.shown_model().to_owned(),
+                effort: r.effort.clone(),
+                outcome: r.outcome().into(),
+                input: r.input,
+                output: r.output,
+                cache_read: r.cache_read,
+                tokens: r.tokens,
+                generation_ms: r.speed_duration(),
+                cost_matchable: r.tokens_known,
+            }
+        })
+        .collect();
     rows.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| a.id.cmp(&b.id)));
     Ok(rows)
 }
@@ -1029,24 +1231,51 @@ fn composed_source_key(agent: &str, id: &str, name: &str) -> String {
     serde_json::to_string(&[agent, identity]).unwrap_or_default()
 }
 
+type ModelUsageKey = (String, String, String, String, String, String, String);
+
 /// 按现有会话与 Agent/caller 分组口径展开模型用量，保留首次出现顺序。
 fn model_usage(records: &[Record]) -> Vec<ModelUsage> {
     let mut order = Vec::new();
-    let mut groups: HashMap<(String, String, String, String, String, String, String), ModelUsage> = HashMap::new();
+    let mut groups: HashMap<ModelUsageKey, ModelUsage> = HashMap::new();
     for record in records.iter().filter(|record| !record.handed_on) {
-        let (id, name, via) = source_of(&record.caller_key_id, &record.caller_key_name, &record.via);
-        let name_key = if id.is_empty() { name.clone() } else { String::new() };
-        let key = (record.session.clone(), record.agent.clone(), id.clone(), name_key,
-            record.model.clone(), record.effort.clone(), record.outcome().into());
+        let (id, name, via) =
+            source_of(&record.caller_key_id, &record.caller_key_name, &record.via);
+        let name_key = if id.is_empty() {
+            name.clone()
+        } else {
+            String::new()
+        };
+        let model = record.shown_model().to_owned();
+        let key = (
+            record.session.clone(),
+            record.agent.clone(),
+            id.clone(),
+            name_key,
+            model.clone(),
+            record.effort.clone(),
+            record.outcome().into(),
+        );
         if !groups.contains_key(&key) {
             order.push(key.clone());
-            groups.insert(key.clone(), ModelUsage {
-                session: record.session.clone(), agent: record.agent.clone(),
-                caller_key_id: id.clone(), caller_key_name: if id.is_empty() { name } else { String::new() }, via,
-                outcome: record.outcome().into(), model: record.model.clone(), effort: record.effort.clone(),
-                requests: 0, tokens: 0, unknown_token_requests: 0,
-                output_tokens: 0, generation_ms: 0.0, speed_samples: 0,
-            });
+            groups.insert(
+                key.clone(),
+                ModelUsage {
+                    session: record.session.clone(),
+                    agent: record.agent.clone(),
+                    caller_key_id: id.clone(),
+                    caller_key_name: if id.is_empty() { name } else { String::new() },
+                    via,
+                    outcome: record.outcome().into(),
+                    model,
+                    effort: record.effort.clone(),
+                    requests: 0,
+                    tokens: 0,
+                    unknown_token_requests: 0,
+                    output_tokens: 0,
+                    generation_ms: 0.0,
+                    speed_samples: 0,
+                },
+            );
         }
         let group = groups.get_mut(&key).expect("刚插入的模型用量");
         if !record.caller_key_id.is_empty() && !record.caller_key_name.is_empty() {
@@ -1069,7 +1298,10 @@ fn model_usage(records: &[Record]) -> Vec<ModelUsage> {
             }
         }
     }
-    order.into_iter().filter_map(|key| groups.remove(&key)).collect()
+    order
+        .into_iter()
+        .filter_map(|key| groups.remove(&key))
+        .collect()
 }
 
 /// 按原始 Agent 与调用方身份汇总全部完成记录。费用不在这里填写。
@@ -1078,19 +1310,31 @@ fn agent_groups(records: &[Record]) -> Vec<AgentStats> {
     let mut order: Vec<(String, String, String)> = Vec::new();
     let mut groups: HashMap<(String, String, String), AgentStats> = HashMap::new();
     for record in records {
-        let (id, name, via) = source_of(&record.caller_key_id, &record.caller_key_name, &record.via);
-        let name_key = if id.is_empty() { name.clone() } else { String::new() };
+        let (id, name, via) =
+            source_of(&record.caller_key_id, &record.caller_key_name, &record.via);
+        let name_key = if id.is_empty() {
+            name.clone()
+        } else {
+            String::new()
+        };
         let key = (record.agent.clone(), id.clone(), name_key);
         if !groups.contains_key(&key) {
             order.push(key.clone());
-            groups.insert(key.clone(), AgentStats {
-                agent: record.agent.clone(),
-                caller_key_id: id.clone(),
-                caller_key_name: if id.is_empty() { name.clone() } else { String::new() },
-                via: via.clone(),
-                daily: DailyStats::default(),
-                cost_sessions: Vec::new(),
-            });
+            groups.insert(
+                key.clone(),
+                AgentStats {
+                    agent: record.agent.clone(),
+                    caller_key_id: id.clone(),
+                    caller_key_name: if id.is_empty() {
+                        name.clone()
+                    } else {
+                        String::new()
+                    },
+                    via: via.clone(),
+                    daily: DailyStats::default(),
+                    cost_sessions: Vec::new(),
+                },
+            );
         }
         let group = groups.get_mut(&key).expect("刚插入的来源分组");
         if !id.is_empty() && !name.is_empty() {
@@ -1099,14 +1343,21 @@ fn agent_groups(records: &[Record]) -> Vec<AgentStats> {
         if group.via.is_empty() && !via.is_empty() {
             group.via = via;
         }
-        if !record.session.is_empty() && !group.cost_sessions.iter().any(|id| id == &record.session) {
+        if !record.session.is_empty() && !group.cost_sessions.iter().any(|id| id == &record.session)
+        {
             group.cost_sessions.push(record.session.clone());
         }
         group.daily.add(record);
     }
-    let mut stats: Vec<_> = order.into_iter().filter_map(|key| groups.remove(&key)).collect();
+    let mut stats: Vec<_> = order
+        .into_iter()
+        .filter_map(|key| groups.remove(&key))
+        .collect();
     stats.sort_by(|left, right| {
-        right.daily.requests.cmp(&left.daily.requests)
+        right
+            .daily
+            .requests
+            .cmp(&left.daily.requests)
             .then_with(|| left.agent.cmp(&right.agent))
             .then_with(|| left.caller_key_id.cmp(&right.caller_key_id))
             .then_with(|| left.caller_key_name.cmp(&right.caller_key_name))
@@ -1150,28 +1401,36 @@ pub fn scan_month_usage_with(
 ) -> Result<(Vec<DayUsage>, Option<NaiveDate>), String> {
     let mut ledger = UsageLedger::spanning(month_start, month_end);
     ledger.set_include_unassociated(include_unassociated);
-    let mut cursor = crate::tail::LogCursor::default();
-    cursor.update_for_day(path, &mut ledger, month_start)?;
-    if cursor.missing {
+    let missing = crate::tail::scan_range_into(path, &mut ledger, month_start, month_end)?;
+    if missing {
         return Err("历史日志文件未找到，无法确认所选月份用量".into());
     }
     Ok(ledger.days_in_range())
 }
 
+pub type ScopedDayUsage = (String, String, String, Vec<DayUsage>);
+pub type MonthScopedUsage = (Vec<DayUsage>, Vec<ScopedDayUsage>, Option<NaiveDate>);
+
 pub fn scan_month_scoped_usage(
-    path: &std::path::Path, start: NaiveDate, end: NaiveDate,
-) -> Result<(Vec<DayUsage>, Vec<(String, String, String, Vec<DayUsage>)>, Option<NaiveDate>), String> {
+    path: &std::path::Path,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Result<MonthScopedUsage, String> {
     scan_month_scoped_usage_with(path, start, end, false)
 }
 
 pub fn scan_month_scoped_usage_with(
-    path: &std::path::Path, start: NaiveDate, end: NaiveDate, include_unassociated: bool,
-) -> Result<(Vec<DayUsage>, Vec<(String, String, String, Vec<DayUsage>)>, Option<NaiveDate>), String> {
+    path: &std::path::Path,
+    start: NaiveDate,
+    end: NaiveDate,
+    include_unassociated: bool,
+) -> Result<MonthScopedUsage, String> {
     let mut ledger = UsageLedger::spanning(start, end);
     ledger.set_include_unassociated(include_unassociated);
-    let mut cursor = crate::tail::LogCursor::default();
-    cursor.update_for_day(path, &mut ledger, start)?;
-    if cursor.missing { return Err("历史日志文件未找到，无法确认月份用量".into()); }
+    let missing = crate::tail::scan_range_into(path, &mut ledger, start, end)?;
+    if missing {
+        return Err("历史日志文件未找到，无法确认月份用量".into());
+    }
     let (days, earliest) = ledger.days_in_range();
     Ok((days, ledger.scoped_days_in_range(), earliest))
 }
@@ -1217,26 +1476,67 @@ pub(crate) fn request_identity(
     rid: &str,
     scope: RequestScope<'_>,
 ) -> String {
-    serde_json::to_string(&("request-v2", route_id, timestamp_ms, account, status, rid,
-        scope.session, scope.subagent, scope.provider)).expect("请求身份仅含可序列化的字符串和整数")
+    serde_json::to_string(&(
+        "request-v2",
+        route_id,
+        timestamp_ms,
+        account,
+        status,
+        rid,
+        scope.session,
+        scope.subagent,
+        scope.provider,
+    ))
+    .expect("请求身份仅含可序列化的字符串和整数")
 }
 
 /// 定价接口可能不回报子身份；仅在去掉子身份后仍唯一时允许配对。
 pub(crate) fn identity_without_subagent(identity: &str) -> Option<String> {
-    type Fields = (String, String, i64, String, String, String, String, String, String);
-    let (version, route, time, account, status, rid, session, _, provider): Fields = serde_json::from_str(identity).ok()?;
-    if version != "request-v2" { return None; }
-    Some(request_identity(&route, time, &account, &status, &rid,
-        RequestScope { session: &session, subagent: "", provider: &provider }))
+    type Fields = (
+        String,
+        String,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    );
+    let (version, route, time, account, status, rid, session, _, provider): Fields =
+        serde_json::from_str(identity).ok()?;
+    if version != "request-v2" {
+        return None;
+    }
+    Some(request_identity(
+        &route,
+        time,
+        &account,
+        &status,
+        &rid,
+        RequestScope {
+            session: &session,
+            subagent: "",
+            provider: &provider,
+        },
+    ))
 }
 
 /// 当日账本、详情与履历共用同一去重口径；账号为空时与展示口径一致回退 host。
 fn record_identity(value: &Value, timestamp_ms: i64) -> String {
     request_identity(
-        &value.get("route_id").map(Value::to_string).unwrap_or_default(),
+        &value
+            .get("route_id")
+            .map(Value::to_string)
+            .unwrap_or_default(),
         timestamp_ms,
-        string(value, "providerAccount").or_else(|| string(value, "host")).unwrap_or(""),
-        &value.get("status").map(Value::to_string).unwrap_or_default(),
+        string(value, "providerAccount")
+            .or_else(|| string(value, "host"))
+            .unwrap_or(""),
+        &value
+            .get("status")
+            .map(Value::to_string)
+            .unwrap_or_default(),
         string(value, "rid").unwrap_or(""),
         RequestScope {
             session: string(value, "session").unwrap_or(""),
@@ -1279,7 +1579,7 @@ pub(crate) struct RawHistoryRecord {
 pub(crate) enum ParsedHistoryLine {
     Malformed,
     Ignored,
-    Record(RawHistoryRecord),
+    Record(Box<RawHistoryRecord>),
 }
 
 /// 与账本同一 JSON 契约的窄解析；仅供按需履历查询复用，不改变当日聚合口径。
@@ -1301,11 +1601,13 @@ pub(crate) fn parse_history_line(line: &[u8]) -> ParsedHistoryLine {
     if session.is_empty() {
         return ParsedHistoryLine::Ignored;
     }
-    let Some(timestamp) = string(&value, "t").and_then(|text| DateTime::parse_from_rfc3339(text).ok()) else {
+    let Some(timestamp) =
+        string(&value, "t").and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+    else {
         return ParsedHistoryLine::Malformed;
     };
     let count = |key: &str| value.get(key).and_then(Value::as_u64);
-    ParsedHistoryLine::Record(RawHistoryRecord {
+    ParsedHistoryLine::Record(Box::new(RawHistoryRecord {
         identity: record_identity(&value, timestamp.timestamp_millis()),
         route_id: value.get("route_id").and_then(Value::as_i64),
         session: session.into(),
@@ -1335,7 +1637,7 @@ pub(crate) fn parse_history_line(line: &[u8]) -> ParsedHistoryLine {
         cache_read: count("cache_read"),
         duration_ms: finite_number(&value, "ms"),
         ttft_ms: finite_number(&value, "ttft_ms"),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -1380,11 +1682,19 @@ mod tests {
         let view = ledger.snapshot("h", "ready", None);
         assert_eq!(view.daily.speed_samples, 2);
         assert!((view.daily.tokens_per_second.unwrap() - 2800.0).abs() < 1e-6);
-        let group = view.model_usage.iter().find(|item| item.model == "gpt-test").unwrap();
+        let group = view
+            .model_usage
+            .iter()
+            .find(|item| item.model == "gpt-test")
+            .unwrap();
         assert_eq!(group.speed_samples, 2);
         assert!((group.output_tokens as f64 * 1000.0 / group.generation_ms - 2800.0).abs() < 1e-6);
         let session = view.sessions.iter().find(|item| item.id == "one").unwrap();
-        let shown: Vec<f64> = session.routes.iter().filter_map(|card| card.tokens_per_second).collect();
+        let shown: Vec<f64> = session
+            .routes
+            .iter()
+            .filter_map(|card| card.tokens_per_second)
+            .collect();
         assert!(shown.iter().any(|speed| (*speed - 4000.0).abs() < 1e-6));
         assert!(shown.iter().all(|speed| *speed <= 4000.0 + 1e-6));
     }
@@ -1394,7 +1704,9 @@ mod tests {
     fn hourly_tokens_follow_local_time_and_session_scope() {
         let mut ledger = ledger();
         let mut first = fixture(1, "one", 200);
-        let stamp = DateTime::parse_from_rfc3339(first["t"].as_str().unwrap()).unwrap().with_timezone(&Local);
+        let stamp = DateTime::parse_from_rfc3339(first["t"].as_str().unwrap())
+            .unwrap()
+            .with_timezone(&Local);
         let hour = stamp.hour() as usize;
         first["cache_read"] = json!(100);
         ledger.ingest(first.to_string().as_bytes());
@@ -1405,13 +1717,36 @@ mod tests {
         ledger.ingest(fixture(3, "two", 200).to_string().as_bytes());
         let view = ledger.snapshot("h", "ready", None);
         assert_eq!(view.daily.hourly[hour].tokens, 2300);
-        assert_eq!(view.daily.hourly.iter().map(|bucket| bucket.tokens).sum::<u64>(), view.daily.tokens);
-        let one = view.sessions.iter().find(|session| session.id == "one").unwrap();
+        assert_eq!(
+            view.daily
+                .hourly
+                .iter()
+                .map(|bucket| bucket.tokens)
+                .sum::<u64>(),
+            view.daily.tokens
+        );
+        let one = view
+            .sessions
+            .iter()
+            .find(|session| session.id == "one")
+            .unwrap();
         assert_eq!(one.daily.hourly[hour].tokens, 1300);
-        assert_eq!(view.daily.hourly.iter().filter(|bucket| bucket.tokens > 0).count(), 1);
+        assert_eq!(
+            view.daily
+                .hourly
+                .iter()
+                .filter(|bucket| bucket.tokens > 0)
+                .count(),
+            1
+        );
         assert!(view.daily.hourly.iter().all(|bucket| bucket.cost.is_none()));
         ledger.change_day(ledger.day + chrono::Duration::days(1));
-        assert!(ledger.snapshot("h", "ready", None).daily.hourly.iter().all(|bucket| bucket.tokens == 0));
+        assert!(ledger
+            .snapshot("h", "ready", None)
+            .daily
+            .hourly
+            .iter()
+            .all(|bucket| bucket.tokens == 0));
     }
 
     /// 全局速度统计当天全部有效请求，和按日历史查询采用同一加权口径。
@@ -1504,19 +1839,41 @@ mod tests {
         ledger.ingest(bare.to_string().as_bytes());
         let view = ledger.snapshot("h", "ready", None);
         assert_eq!(view.sessions.len(), 2);
-        let keyed_session = view.sessions.iter().find(|session| session.id == "alpha").unwrap();
+        let keyed_session = view
+            .sessions
+            .iter()
+            .find(|session| session.id == "alpha")
+            .unwrap();
         assert_eq!(keyed_session.caller_key_id, "key-1");
         assert_eq!(keyed_session.caller_key_name, "密钥甲");
         assert_eq!(keyed_session.via, "admin-device");
-        let bare_session = view.sessions.iter().find(|session| session.id == "beta").unwrap();
+        let bare_session = view
+            .sessions
+            .iter()
+            .find(|session| session.id == "beta")
+            .unwrap();
         assert!(bare_session.caller_key_id.is_empty());
         assert_eq!(bare_session.caller_key_name, "admin-device");
         assert_eq!(bare_session.via, "admin-device");
-        let keyed_group = view.agent_stats.iter().find(|group| group.caller_key_id == "key-1").unwrap();
+        let keyed_group = view
+            .agent_stats
+            .iter()
+            .find(|group| group.caller_key_id == "key-1")
+            .unwrap();
         assert_eq!(keyed_group.via, "admin-device");
-        assert_eq!(composed_source_key(&keyed_group.agent, &keyed_group.caller_key_id, &keyed_group.caller_key_name),
-            serde_json::to_string(&[&keyed_group.agent, "key-1"]).unwrap());
-        let via_group = view.agent_stats.iter().find(|group| group.caller_key_id.is_empty()).unwrap();
+        assert_eq!(
+            composed_source_key(
+                &keyed_group.agent,
+                &keyed_group.caller_key_id,
+                &keyed_group.caller_key_name
+            ),
+            serde_json::to_string(&[&keyed_group.agent, "key-1"]).unwrap()
+        );
+        let via_group = view
+            .agent_stats
+            .iter()
+            .find(|group| group.caller_key_id.is_empty())
+            .unwrap();
         assert_eq!(via_group.caller_key_name, "admin-device");
         assert_eq!(view.daily.requests, 2);
     }
@@ -1553,27 +1910,52 @@ mod tests {
         ledger.ingest(only_child.to_string().as_bytes());
         let view = ledger.snapshot("h", "ready", None);
         assert_eq!(view.daily.requests, 3);
-        let alpha = view.sessions.iter().find(|session| session.id == "alpha").unwrap();
+        let alpha = view
+            .sessions
+            .iter()
+            .find(|session| session.id == "alpha")
+            .unwrap();
         assert_eq!(alpha.routes.len(), 1);
         assert!(alpha.routes[0].subagent_id.is_none());
         assert!(alpha.routes[0].current);
         assert!(alpha.subagents.is_empty());
         assert_eq!(alpha.subagent_history["agent-child-1"].tokens, Some(1_100));
         assert_eq!(alpha.daily.requests, 2);
-        let accounts: Vec<_> = alpha.quota_routes.iter().map(|card| card.account.as_str()).collect();
+        let accounts: Vec<_> = alpha
+            .quota_routes
+            .iter()
+            .map(|card| card.account.as_str())
+            .collect();
         assert!(accounts.contains(&"one@example.com") && accounts.contains(&"child@example.com"));
         assert_eq!(alpha.completed_subagents.len(), 1);
-        assert_eq!(alpha.completed_subagents[0].subagent_id.as_deref(), Some("agent-child-1"));
+        assert_eq!(
+            alpha.completed_subagents[0].subagent_id.as_deref(),
+            Some("agent-child-1")
+        );
         assert!(!alpha.completed_subagents[0].current);
-        assert_eq!(alpha.completed_subagents[0].subagent_label.as_deref(), Some("子 Agent agent-ch"));
+        assert_eq!(
+            alpha.completed_subagents[0].subagent_label.as_deref(),
+            Some("子 Agent agent-ch")
+        );
         let mut same_name = fixture(4, "alpha", 200);
         same_name["subagent"] = json!("agent-child-2");
         same_name["provider"] = json!("other");
         same_name["providerAccount"] = json!("one@example.com");
         ledger.ingest(same_name.to_string().as_bytes());
         let split = ledger.snapshot("h", "ready", None);
-        let alpha = split.sessions.iter().find(|session| session.id == "alpha").unwrap();
-        assert_eq!(alpha.quota_routes.iter().filter(|card| card.account == "one@example.com").count(), 2);
+        let alpha = split
+            .sessions
+            .iter()
+            .find(|session| session.id == "alpha")
+            .unwrap();
+        assert_eq!(
+            alpha
+                .quota_routes
+                .iter()
+                .filter(|card| card.account == "one@example.com")
+                .count(),
+            2
+        );
         let mut other_root = fixture(5, "alpha", 200);
         other_root["provider"] = json!("ProviderB");
         other_root["providerAccount"] = json!("shared@example.com");
@@ -1583,11 +1965,22 @@ mod tests {
         first_root["providerAccount"] = json!("shared@example.com");
         ledger.ingest(first_root.to_string().as_bytes());
         let roots = ledger.snapshot("h", "ready", None);
-        let shared: Vec<_> = roots.sessions.iter().find(|session| session.id == "alpha").unwrap()
-            .quota_routes.iter().filter(|card| card.account == "shared@example.com")
-            .map(|card| card.provider.to_ascii_lowercase()).collect();
+        let shared: Vec<_> = roots
+            .sessions
+            .iter()
+            .find(|session| session.id == "alpha")
+            .unwrap()
+            .quota_routes
+            .iter()
+            .filter(|card| card.account == "shared@example.com")
+            .map(|card| card.provider.to_ascii_lowercase())
+            .collect();
         assert!(shared.contains(&"providera".into()) && shared.contains(&"providerb".into()));
-        let beta = view.sessions.iter().find(|session| session.id == "beta").unwrap();
+        let beta = view
+            .sessions
+            .iter()
+            .find(|session| session.id == "beta")
+            .unwrap();
         assert!(beta.routes.is_empty());
         assert_eq!(beta.notes[0].text, "子 Agent 请求中");
         assert_eq!(beta.quota_routes.len(), 1);
@@ -1618,7 +2011,11 @@ mod tests {
         let session = &view.sessions[0];
         assert_eq!(session.completed_subagents.len(), 2);
         assert_eq!(session.subagent_history.len(), 2);
-        let latest = session.completed_subagents.iter().find(|card| card.subagent_id.as_deref() == Some("child-one")).unwrap();
+        let latest = session
+            .completed_subagents
+            .iter()
+            .find(|card| card.subagent_id.as_deref() == Some("child-one"))
+            .unwrap();
         assert_eq!(latest.state, "failed");
         assert_eq!(latest.tokens, Some(0));
         assert_eq!(session.daily.requests, 3);
@@ -1648,9 +2045,15 @@ mod tests {
         let view = ledger.snapshot("h", "ready", None);
         let routes = &view.sessions[0].routes;
         assert_eq!(routes.len(), 3);
-        assert!(routes.iter().any(|card| card.state == "unknown" && card.current));
-        assert!(routes.iter().any(|card| card.state == "failed" && !card.current));
-        assert!(routes.iter().any(|card| card.state == "cancelled" && !card.current));
+        assert!(routes
+            .iter()
+            .any(|card| card.state == "unknown" && card.current));
+        assert!(routes
+            .iter()
+            .any(|card| card.state == "failed" && !card.current));
+        assert!(routes
+            .iter()
+            .any(|card| card.state == "cancelled" && !card.current));
         assert!(routes.iter().all(|card| card.subagent_id.is_none()));
         assert_eq!(view.sessions[0].completed_subagents.len(), 1);
     }
@@ -1676,19 +2079,33 @@ mod tests {
         other_session["providerAccount"] = json!("stay@example.com");
         ledger.ingest(other_session.to_string().as_bytes());
         let held = ledger.snapshot("h", "ready", None);
-        let alpha = held.sessions.iter().find(|session| session.id == "alpha").unwrap();
+        let alpha = held
+            .sessions
+            .iter()
+            .find(|session| session.id == "alpha")
+            .unwrap();
         assert_eq!(alpha.routes.len(), 3);
-        assert!(alpha.routes.iter().any(|card| card.state == "unknown" && card.current));
+        assert!(alpha
+            .routes
+            .iter()
+            .any(|card| card.state == "unknown" && card.current));
         assert!(alpha.routes.iter().any(|card| card.state == "failed"));
         assert!(alpha.routes.iter().any(|card| card.state == "cancelled"));
-        assert!(!alpha.routes.iter().any(|card| card.state == "success" || card.state == "recovered"));
+        assert!(!alpha
+            .routes
+            .iter()
+            .any(|card| card.state == "success" || card.state == "recovered"));
 
         let mut child = fixture(6, "alpha", 200);
         child["subagent"] = json!("child-success");
         child["providerAccount"] = json!("child@example.com");
         ledger.ingest(child.to_string().as_bytes());
         let after_child = ledger.snapshot("h", "ready", None);
-        let alpha = after_child.sessions.iter().find(|session| session.id == "alpha").unwrap();
+        let alpha = after_child
+            .sessions
+            .iter()
+            .find(|session| session.id == "alpha")
+            .unwrap();
         assert_eq!(alpha.routes.len(), 3);
         assert_eq!(alpha.completed_subagents.len(), 1);
 
@@ -1698,12 +2115,23 @@ mod tests {
         success["t"] = json!("2026-10-20T00:00:00+00:00");
         ledger.ingest(success.to_string().as_bytes());
         let cleared = ledger.snapshot("h", "ready", None);
-        let alpha = cleared.sessions.iter().find(|session| session.id == "alpha").unwrap();
+        let alpha = cleared
+            .sessions
+            .iter()
+            .find(|session| session.id == "alpha")
+            .unwrap();
         assert_eq!(alpha.routes.len(), 1);
         assert_eq!(alpha.routes[0].account, "recovered@example.com");
         assert!(alpha.routes[0].current);
-        assert!(matches!(alpha.routes[0].state.as_str(), "success" | "recovered"));
-        let beta = cleared.sessions.iter().find(|session| session.id == "beta").unwrap();
+        assert!(matches!(
+            alpha.routes[0].state.as_str(),
+            "success" | "recovered"
+        ));
+        let beta = cleared
+            .sessions
+            .iter()
+            .find(|session| session.id == "beta")
+            .unwrap();
         assert_eq!(beta.routes.len(), 1);
         assert_eq!(beta.routes[0].state, "failed");
 
@@ -1712,7 +2140,11 @@ mod tests {
         later["providerAccount"] = json!("again@example.com");
         ledger.ingest(later.to_string().as_bytes());
         let after_later = ledger.snapshot("h", "ready", None);
-        let alpha = after_later.sessions.iter().find(|session| session.id == "alpha").unwrap();
+        let alpha = after_later
+            .sessions
+            .iter()
+            .find(|session| session.id == "alpha")
+            .unwrap();
         assert_eq!(alpha.routes.len(), 1);
         assert_eq!(alpha.routes[0].state, "failed");
         assert!(alpha.routes[0].current);
@@ -1764,8 +2196,11 @@ mod tests {
         let card = &first.sessions[0].routes[0];
         assert_eq!(card.updated_at.as_deref(), Some("2026-10-20T00:00:04.000Z"));
         // 现有 time 槽仍是日志里的开始时间 HH:mm:ss（本地时区）。
-        let expected_time = DateTime::parse_from_rfc3339("2026-10-20T00:00:01Z").unwrap()
-            .with_timezone(&Local).format("%H:%M:%S").to_string();
+        let expected_time = DateTime::parse_from_rfc3339("2026-10-20T00:00:01Z")
+            .unwrap()
+            .with_timezone(&Local)
+            .format("%H:%M:%S")
+            .to_string();
         assert_eq!(card.time, expected_time);
         assert!(card.route_groups.is_empty(), "日志没有完整组链，不能猜");
         // 重复快照与毫秒缺失都不改变已结束卡的时间。
@@ -1775,8 +2210,15 @@ mod tests {
         no_duration.as_object_mut().unwrap().remove("ms");
         ledger.ingest(no_duration.to_string().as_bytes());
         let view = ledger.snapshot("h", "ready", None);
-        let beta = view.sessions.iter().find(|session| session.id == "beta").unwrap();
-        assert_eq!(beta.routes[0].updated_at.as_deref(), Some("2026-10-20T00:00:02.000Z"));
+        let beta = view
+            .sessions
+            .iter()
+            .find(|session| session.id == "beta")
+            .unwrap();
+        assert_eq!(
+            beta.routes[0].updated_at.as_deref(),
+            Some("2026-10-20T00:00:02.000Z")
+        );
     }
 
     /// 跨日清空且坏行不清掉有效画面。
@@ -1818,14 +2260,48 @@ mod tests {
         assert!(!incomplete.text.contains("token"));
         assert!(!incomplete.text.contains("缓存命中率"));
         assert!(!incomplete.text.contains("NaN"));
-        assert_eq!(ledger.snapshot("h", "ready", None).daily.tokens_per_second, Some(50.0));
+        assert_eq!(
+            ledger.snapshot("h", "ready", None).daily.tokens_per_second,
+            Some(50.0)
+        );
+    }
+
+    /// 回归 #14：无论上游 `in` 字段本身是否已含缓存写入，HUD 统一按 `in + out + cache_read` 计算总 Token，
+    /// 且缓存命中率分母仅取 `in + cache_read`，不把 `cache_write` 重复叠加。
+    #[test]
+    fn cache_write_is_not_double_counted_across_input_semantics() {
+        let mut included = ledger();
+        let mut r1 = fixture(21, "alpha", 200);
+        r1["in"] = json!(500);
+        r1["out"] = json!(100);
+        r1["cache_read"] = json!(500);
+        r1["cache_write"] = json!(300);
+        included.ingest(r1.to_string().as_bytes());
+        let s1 = included.snapshot("h", "ready", None);
+        assert_eq!(s1.daily.tokens, 1100);
+        assert!((s1.daily.cache_hit_rate.unwrap() - 0.5).abs() < 1e-6);
+
+        let mut excluded = ledger();
+        let mut r2 = fixture(22, "alpha", 200);
+        r2["in"] = json!(200);
+        r2["out"] = json!(100);
+        r2["cache_read"] = json!(800);
+        r2["cache_write"] = json!(300);
+        excluded.ingest(r2.to_string().as_bytes());
+        let s2 = excluded.snapshot("h", "ready", None);
+        assert_eq!(s2.daily.tokens, 1100);
+        assert!((s2.daily.cache_hit_rate.unwrap() - 0.8).abs() < 1e-6);
     }
 
     #[test]
     fn month_scopes_separate_keys_and_merge_agent_aliases() {
         let day = ledger().day;
         let mut ledger = UsageLedger::spanning(day, day.succ_opt().unwrap());
-        for (id, agent, key, output) in [(1, "claude-code", "a", 100), (2, "claude", "a", 200), (3, "claude-code", "b", 500)] {
+        for (id, agent, key, output) in [
+            (1, "claude-code", "a", 100),
+            (2, "claude", "a", 200),
+            (3, "claude-code", "b", 500),
+        ] {
             let mut item = fixture(id, &format!("session-{id}"), 200);
             item["agent"] = json!(agent);
             item["callerKeyId"] = json!(key);
@@ -1837,7 +2313,10 @@ mod tests {
         assert_eq!(groups[0].0, "Claude Code");
         assert_eq!(groups[0].1, "a");
         assert_eq!(groups[0].3[0].requests, 2);
-        assert_eq!(groups[0].3[0].tokens + groups[1].3[0].tokens, ledger.day_stats().0.tokens);
+        assert_eq!(
+            groups[0].3[0].tokens + groups[1].3[0].tokens,
+            ledger.day_stats().0.tokens
+        );
         assert_eq!(groups[1].3[0].requests, 1);
     }
 
@@ -1856,12 +2335,18 @@ mod tests {
         ledger.ingest(newer.to_string().as_bytes());
         ledger.ingest(old.to_string().as_bytes());
         let after = ledger.snapshot("h", "ready", None);
-        assert_eq!(after.caller_key_names.get("stable-key").map(String::as_str), Some("最新名称"));
+        assert_eq!(
+            after.caller_key_names.get("stable-key").map(String::as_str),
+            Some("最新名称")
+        );
         assert_eq!(after.daily, before.daily);
         assert_eq!(after.sessions.len(), before.sessions.len());
         assert!(after.revision > before.revision);
         ledger.change_day(ledger.day.succ_opt().unwrap());
-        assert_eq!(ledger.snapshot("h", "ready", None).caller_key_names["stable-key"], "最新名称");
+        assert_eq!(
+            ledger.snapshot("h", "ready", None).caller_key_names["stable-key"],
+            "最新名称"
+        );
     }
 
     #[test]
@@ -1890,8 +2375,26 @@ mod tests {
         assert_eq!(mixed.daily.cache_denominator_tokens, 1000);
         assert_eq!(mixed.daily.requests, 3);
         assert_eq!(mixed.agent_stats[0].daily.cache_hit_rate, Some(0.8));
-        assert_eq!(mixed.sessions.iter().find(|s| s.id == "unknown-cache").unwrap().daily.cache_hit_rate, None);
-        assert_eq!(mixed.sessions.iter().find(|s| s.id == "known-cache").unwrap().daily.cache_hit_rate, Some(0.8));
+        assert_eq!(
+            mixed
+                .sessions
+                .iter()
+                .find(|s| s.id == "unknown-cache")
+                .unwrap()
+                .daily
+                .cache_hit_rate,
+            None
+        );
+        assert_eq!(
+            mixed
+                .sessions
+                .iter()
+                .find(|s| s.id == "known-cache")
+                .unwrap()
+                .daily
+                .cache_hit_rate,
+            Some(0.8)
+        );
     }
 
     #[test]
@@ -1915,14 +2418,26 @@ mod tests {
         }
         let snapshot = ledger.snapshot("h", "ready", None);
         assert_eq!(snapshot.agent_stats.len(), 4);
-        let group = snapshot.agent_stats.iter().find(|group| group.caller_key_id == "a").unwrap();
+        let group = snapshot
+            .agent_stats
+            .iter()
+            .find(|group| group.caller_key_id == "a")
+            .unwrap();
         assert_eq!(group.caller_key_name, "W728 新名");
         assert_eq!(group.daily.requests, 2);
         assert_eq!(group.daily.tokens, 1400);
         assert_eq!(group.daily.cache_hit_rate, Some(0.5));
         assert_eq!(group.daily.tokens_per_second, Some(150.0));
         assert_eq!(group.daily.cost, None);
-        assert_eq!(snapshot.sessions.iter().find(|session| session.id == "source-3").unwrap().caller_key_name, "杨润杰");
+        assert_eq!(
+            snapshot
+                .sessions
+                .iter()
+                .find(|session| session.id == "source-3")
+                .unwrap()
+                .caller_key_name,
+            "杨润杰"
+        );
     }
 
     /// 非对象、空文件和未换行记录都不形成路由，也不伪造时间。
@@ -1942,11 +2457,18 @@ mod tests {
     /// 跨日日志能记住最早有效记录日期，且按日独立扫描不会污染实时账本，同时完整统计当天全部会话。
     #[test]
     fn scans_historical_day_and_tracks_earliest_date() {
-        let directory = std::env::temp_dir().join(format!("magpie-hud-day-scan-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("magpie-hud-day-scan-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("usage.jsonl");
-        let day1 = DateTime::parse_from_rfc3339("2026-10-18T02:00:00Z").unwrap().with_timezone(&Local).date_naive();
-        let day2 = DateTime::parse_from_rfc3339("2026-10-20T00:00:00Z").unwrap().with_timezone(&Local).date_naive();
+        let day1 = DateTime::parse_from_rfc3339("2026-10-18T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Local)
+            .date_naive();
+        let day2 = DateTime::parse_from_rfc3339("2026-10-20T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Local)
+            .date_naive();
         let mut lines = Vec::new();
         for id in 1..=11 {
             let mut item = fixture(id, &format!("hist-{id:02}"), 200);
@@ -1959,7 +2481,9 @@ mod tests {
 
         let mut live_ledger = UsageLedger::new(day2);
         let mut cursor = crate::tail::LogCursor::default();
-        cursor.update_for_day(&path, &mut live_ledger, day2).unwrap();
+        cursor
+            .update_for_day(&path, &mut live_ledger, day2)
+            .unwrap();
         let live_view = live_ledger.snapshot("h", "ready", None);
         assert_eq!(live_view.date, day2.to_string());
         assert_eq!(live_view.earliest_date, day1.to_string());
@@ -1971,7 +2495,9 @@ mod tests {
         assert_eq!(hist_daily.speed_samples, 11);
         // 历史单日汇总包含全部 11 个会话（总输出 2000 / 22s），不截断为 10 个。
         assert!((hist_daily.tokens_per_second.unwrap() - 2000.0 / 22.0).abs() < 1e-6);
-        assert!(hist_agents.iter().all(|group| group.caller_key_id.is_empty()));
+        assert!(hist_agents
+            .iter()
+            .all(|group| group.caller_key_id.is_empty()));
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -2014,41 +2540,193 @@ mod tests {
     #[test]
     fn model_usage_groups_sessions_sources_models_and_efforts() {
         let now = Local::now();
-        let line = |route, session, agent, key, name, model, effort, status, input, output, cache| json!({
+        let line = |route,
+                    session,
+                    agent,
+                    key,
+                    name,
+                    model,
+                    effort,
+                    status,
+                    input,
+                    output,
+                    cache| {
+            json!({
             "route_id": route, "t": now.to_rfc3339(), "session": session, "agent": agent,
             "callerKeyId": key, "callerKeyName": name, "model": model, "effort": effort,
             "providerAccount": "a@example.com", "status": status, "in": input, "out": output, "cache_read": cache,
-        }).to_string();
+        }).to_string()
+        };
         let mut ledger = UsageLedger::new(now.date_naive());
         for row in [
-            line(1, "s1", "claude-desktop", "k1", "旧名", "gpt", "high", 200, 10, 20, 5),
-            line(2, "s1", "claude-desktop", "k1", "新名", "gpt", "high", 500, 1, 1, 1),
-            line(3, "s1", "claude-desktop", "k1", "新名", "gpt", "none", 499, 2, 0, 0),
-            line(4, "s1", "claude-desktop", "k1", "新名", "gpt", "", 200, 3, 0, 0),
-            line(5, "s1", "codex", "k2", "Codex", "glm", "medium", 200, 100, 0, 0),
-            line(6, "s2", "claude-desktop", "k1", "新名", "gpt", "high", 200, 7, 0, 0),
+            line(
+                1,
+                "s1",
+                "claude-desktop",
+                "k1",
+                "旧名",
+                "gpt",
+                "high",
+                200,
+                10,
+                20,
+                5,
+            ),
+            line(
+                2,
+                "s1",
+                "claude-desktop",
+                "k1",
+                "新名",
+                "gpt",
+                "high",
+                500,
+                1,
+                1,
+                1,
+            ),
+            line(
+                3,
+                "s1",
+                "claude-desktop",
+                "k1",
+                "新名",
+                "gpt",
+                "none",
+                499,
+                2,
+                0,
+                0,
+            ),
+            line(
+                4,
+                "s1",
+                "claude-desktop",
+                "k1",
+                "新名",
+                "gpt",
+                "",
+                200,
+                3,
+                0,
+                0,
+            ),
+            line(
+                5, "s1", "codex", "k2", "Codex", "glm", "medium", 200, 100, 0, 0,
+            ),
+            line(
+                6,
+                "s2",
+                "claude-desktop",
+                "k1",
+                "新名",
+                "gpt",
+                "high",
+                200,
+                7,
+                0,
+                0,
+            ),
             line(7, "s2", "other", "", "", "", "low", 0, 4, 0, 0),
-        ] { ledger.ingest(row.as_bytes()); }
-        let mut handed: serde_json::Value = serde_json::from_str(&line(8, "s1", "claude-desktop", "k1", "新名", "gpt", "high", 500, 99, 0, 0)).unwrap();
+        ] {
+            ledger.ingest(row.as_bytes());
+        }
+        let mut handed: serde_json::Value = serde_json::from_str(&line(
+            8,
+            "s1",
+            "claude-desktop",
+            "k1",
+            "新名",
+            "gpt",
+            "high",
+            500,
+            99,
+            0,
+            0,
+        ))
+        .unwrap();
         handed["handed_on"] = json!(true);
         ledger.ingest(handed.to_string().as_bytes());
-        // 同一真实完成行重复读入仍只计一次；中间尝试保留在全局账本，不进模型图。
-        let duplicate = line(1, "s1", "claude-desktop", "k1", "旧名", "gpt", "high", 200, 10, 20, 5);
+        // 同一真实完成行重复读入仍只计一次；handed_on 中间尝试的 Token 仍按实际计费累计，
+        // 但不增加最终请求调用次数，使 daily、日历与 model_usage 的调用次数口径一致。
+        let duplicate = line(
+            1,
+            "s1",
+            "claude-desktop",
+            "k1",
+            "旧名",
+            "gpt",
+            "high",
+            200,
+            10,
+            20,
+            5,
+        );
         ledger.ingest(duplicate.as_bytes());
         let snapshot = ledger.snapshot("", "ready", None);
-        assert_eq!(snapshot.daily.requests, 8);
+        assert_eq!(snapshot.daily.requests, 7);
         let usage = snapshot.model_usage;
         assert_eq!(usage.len(), 7);
         assert_eq!(usage.iter().map(|row| row.requests).sum::<u64>(), 7);
-        let gpt_high = usage.iter().find(|row| row.session == "s1" && row.effort == "high" && row.outcome == "success").unwrap();
-        assert_eq!((gpt_high.agent.as_str(), gpt_high.model.as_str(), gpt_high.requests, gpt_high.tokens, gpt_high.caller_key_name.as_str()),
-            ("Claude Desktop", "gpt", 1, 35, "旧名"));
-        assert!(usage.iter().any(|row| row.outcome == "failed" && row.tokens == 3));
-        assert!(usage.iter().any(|row| row.effort == "none" && row.outcome == "cancelled"));
-        assert!(usage.iter().any(|row| row.effort == "强度未提供" && row.model == "gpt"));
-        let unknown = usage.iter().find(|row| row.session == "s2" && row.agent == "other").unwrap();
-        assert_eq!((unknown.model.as_str(), unknown.outcome.as_str(), unknown.tokens), ("服务模型未提供", "failed", 4));
-        assert_eq!(usage.iter().filter(|row| row.session == "s2" && row.model == "gpt").map(|row| row.requests).sum::<u64>(), 1);
+        assert_eq!(
+            snapshot.daily.tokens,
+            usage.iter().map(|row| row.tokens).sum::<u64>() + 99
+        );
+        let (days, _) = ledger.days_in_range();
+        assert_eq!(days[0].requests, 7);
+        assert_eq!(days[0].tokens, snapshot.daily.tokens);
+        let scoped = ledger.scoped_days_in_range();
+        assert_eq!(
+            scoped
+                .iter()
+                .flat_map(|(_, _, _, items)| items)
+                .map(|d| d.requests)
+                .sum::<u64>(),
+            7
+        );
+        let gpt_high = usage
+            .iter()
+            .find(|row| row.session == "s1" && row.effort == "high" && row.outcome == "success")
+            .unwrap();
+        assert_eq!(
+            (
+                gpt_high.agent.as_str(),
+                gpt_high.model.as_str(),
+                gpt_high.requests,
+                gpt_high.tokens,
+                gpt_high.caller_key_name.as_str()
+            ),
+            ("Claude Desktop", "gpt", 1, 35, "旧名")
+        );
+        assert!(usage
+            .iter()
+            .any(|row| row.outcome == "failed" && row.tokens == 3));
+        assert!(usage
+            .iter()
+            .any(|row| row.effort == "none" && row.outcome == "cancelled"));
+        assert!(usage
+            .iter()
+            .any(|row| row.effort == "强度未提供" && row.model == "gpt"));
+        let unknown = usage
+            .iter()
+            .find(|row| row.session == "s2" && row.agent == "other")
+            .unwrap();
+        assert_eq!(
+            (
+                unknown.model.as_str(),
+                unknown.outcome.as_str(),
+                unknown.tokens
+            ),
+            ("服务模型未提供", "failed", 4)
+        );
+        assert_eq!(
+            usage
+                .iter()
+                .filter(|row| row.session == "s2" && row.model == "gpt")
+                .map(|row| row.requests)
+                .sum::<u64>(),
+            1
+        );
     }
 
     #[test]
@@ -2068,10 +2746,31 @@ mod tests {
         }
         let usage = ledger.snapshot("", "ready", None).model_usage;
         let success = usage.iter().find(|row| row.outcome == "success").unwrap();
-        assert_eq!((success.requests, success.tokens, success.unknown_token_requests), (4, 110, 2));
-        assert_eq!((success.output_tokens, success.generation_ms, success.speed_samples), (150, 4000.0, 3));
+        assert_eq!(
+            (
+                success.requests,
+                success.tokens,
+                success.unknown_token_requests
+            ),
+            (4, 110, 2)
+        );
+        assert_eq!(
+            (
+                success.output_tokens,
+                success.generation_ms,
+                success.speed_samples
+            ),
+            (150, 4000.0, 3)
+        );
         let failed = usage.iter().find(|row| row.outcome == "failed").unwrap();
-        assert_eq!((failed.output_tokens, failed.generation_ms, failed.speed_samples), (0, 0.0, 0));
+        assert_eq!(
+            (
+                failed.output_tokens,
+                failed.generation_ms,
+                failed.speed_samples
+            ),
+            (0, 0.0, 0)
+        );
     }
 
     #[test]
@@ -2089,10 +2788,51 @@ mod tests {
             ledger.ingest(row.to_string().as_bytes());
         }
         let aliases = HashMap::from([("prior".into(), "current".into())]);
-        let rows = ledger.model_cost_rows(Some("current"), Some(r#"["Claude Desktop","k1"]"#), &aliases);
+        let rows = ledger.model_cost_rows(
+            Some("current"),
+            Some(r#"["Claude Desktop","k1"]"#),
+            &aliases,
+        );
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().any(|r| r.session == "prior"));
         assert!(rows.iter().any(|r| r.session == "current"));
+    }
+
+    #[test]
+    fn model_usage_and_cost_rows_prefer_served_model_over_group() {
+        let now = Local::now();
+        let mut ledger = UsageLedger::new(now.date_naive());
+        for row in [
+            json!({"route_id": 1, "t": now.to_rfc3339(), "session": "s1", "agent": "claude",
+                "provider": "smallcat-magpie", "host": "magpie.smallcat.top",
+                "model": "group/smart-split", "served": "glm-5.3", "effort": "high",
+                "status": 200, "in": 100, "out": 40, "ms": 2000, "ttft_ms": 1000}),
+            json!({"route_id": 2, "t": now.to_rfc3339(), "session": "s1", "agent": "claude",
+                "provider": "smallcat-magpie", "host": "magpie.smallcat.top",
+                "model": "group/smart-split", "served": "deepseek-v4.1-flash", "effort": "high",
+                "status": 200, "in": 50, "out": 20, "ms": 1500, "ttft_ms": 500}),
+            json!({"route_id": 3, "t": now.to_rfc3339(), "session": "s1", "agent": "claude",
+                "provider": "smallcat-magpie", "host": "magpie.smallcat.top",
+                "model": "group/smart-split", "effort": "high",
+                "status": 499, "in": 0, "out": 0, "ms": 500}),
+        ] {
+            ledger.ingest(row.to_string().as_bytes());
+        }
+        let usage = ledger.snapshot("", "ready", None).model_usage;
+        assert!(usage
+            .iter()
+            .any(|r| r.model == "glm-5.3" && r.tokens == 140 && r.output_tokens == 40));
+        assert!(usage
+            .iter()
+            .any(|r| r.model == "deepseek-v4.1-flash" && r.tokens == 70 && r.output_tokens == 20));
+        assert!(usage
+            .iter()
+            .any(|r| r.model == "group/smart-split" && r.outcome == "cancelled"));
+        let cost_rows = ledger.model_cost_rows(None, None, &HashMap::new());
+        let models: Vec<&str> = cost_rows.iter().map(|r| r.model.as_str()).collect();
+        assert!(models.contains(&"glm-5.3"));
+        assert!(models.contains(&"deepseek-v4.1-flash"));
+        assert!(models.contains(&"group/smart-split"));
     }
 
     /// 一次扫描整月：跨月按本地日归属，重复、分类器、匿名、坏行与超长行都不计入。
@@ -2134,12 +2874,23 @@ mod tests {
         // 三月的有效记录只用于确定最早日期，不进四月热力。
         assert_eq!(
             earliest,
-            Some(DateTime::parse_from_rfc3339(&before).unwrap().with_timezone(&Local).date_naive())
+            Some(
+                DateTime::parse_from_rfc3339(&before)
+                    .unwrap()
+                    .with_timezone(&Local)
+                    .date_naive()
+            )
         );
         assert_eq!(days.iter().map(|day| day.requests).sum::<u64>(), 2);
         assert_eq!(days.iter().map(|day| day.tokens).sum::<u64>(), 250);
-        let first_usage = days.iter().find(|day| day.date == NaiveDate::from_ymd_opt(2026, 4, 1).unwrap()).unwrap();
-        let late_usage = days.iter().find(|day| day.date == NaiveDate::from_ymd_opt(2026, 4, 15).unwrap()).unwrap();
+        let first_usage = days
+            .iter()
+            .find(|day| day.date == NaiveDate::from_ymd_opt(2026, 4, 1).unwrap())
+            .unwrap();
+        let late_usage = days
+            .iter()
+            .find(|day| day.date == NaiveDate::from_ymd_opt(2026, 4, 15).unwrap())
+            .unwrap();
         assert_eq!((first_usage.requests, first_usage.tokens), (1, 125));
         assert_eq!((late_usage.requests, late_usage.tokens), (1, 125));
         assert!(days
@@ -2148,7 +2899,10 @@ mod tests {
             .all(|day| day.requests == 0 && day.tokens == 0));
 
         let (single, _, _) = scan_day_stats(&path, first_usage.date).unwrap();
-        assert_eq!((single.requests, single.tokens), (first_usage.requests, first_usage.tokens));
+        assert_eq!(
+            (single.requests, single.tokens),
+            (first_usage.requests, first_usage.tokens)
+        );
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -2156,8 +2910,12 @@ mod tests {
     #[test]
     fn month_scan_uses_local_date_for_utc_timestamp() {
         let stamp = "2026-04-01T12:00:00Z";
-        let local_day = DateTime::parse_from_rfc3339(stamp).unwrap().with_timezone(&Local).date_naive();
-        let (directory, path) = temp_log("month-local", &(month_line(stamp, 1, "utc", None) + "\n"));
+        let local_day = DateTime::parse_from_rfc3339(stamp)
+            .unwrap()
+            .with_timezone(&Local)
+            .date_naive();
+        let (directory, path) =
+            temp_log("month-local", &(month_line(stamp, 1, "utc", None) + "\n"));
         let (days, _) = scan_month_usage(
             &path,
             NaiveDate::from_ymd_opt(2026, 4, 1).unwrap(),
@@ -2188,7 +2946,10 @@ mod tests {
         assert_eq!(days[28].date, end);
         assert_eq!(earliest, Some(end));
         assert_eq!(days.iter().map(|item| item.requests).sum::<u64>(), 1);
-        assert_eq!(days.iter().find(|item| item.date == end).unwrap().tokens, 125);
+        assert_eq!(
+            days.iter().find(|item| item.date == end).unwrap().tokens,
+            125
+        );
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -2198,7 +2959,10 @@ mod tests {
         let missing = std::env::temp_dir().join(format!(
             "magpie-hud-missing-{}-{}.jsonl",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let start = NaiveDate::from_ymd_opt(2026, 4, 1).unwrap();
         let end = NaiveDate::from_ymd_opt(2026, 4, 30).unwrap();
@@ -2210,14 +2974,23 @@ mod tests {
     fn concurrent_records_keep_session_child_provider_and_host_identity() {
         let base = fixture(1, "parent-a", 200);
         let mut cases = vec![base.clone()];
-        let mut session = base.clone(); session["session"] = json!("parent-b"); cases.push(session);
+        let mut session = base.clone();
+        session["session"] = json!("parent-b");
+        cases.push(session);
         for child in ["child-a", "child-b"] {
-            let mut row = base.clone(); row["subagent"] = json!(child); cases.push(row);
+            let mut row = base.clone();
+            row["subagent"] = json!(child);
+            cases.push(row);
         }
         for host in ["host-a.example.com", "host-b.example.com"] {
-            let mut row = base.clone(); row["providerAccount"] = json!(""); row["host"] = json!(host); cases.push(row);
+            let mut row = base.clone();
+            row["providerAccount"] = json!("");
+            row["host"] = json!(host);
+            cases.push(row);
         }
-        let mut provider = base.clone(); provider["provider"] = json!("other-vendor"); cases.push(provider);
+        let mut provider = base.clone();
+        provider["provider"] = json!("other-vendor");
+        cases.push(provider);
         let mut ledger = ledger();
         let mut history_ids = HashSet::new();
         for row in &cases {
@@ -2225,24 +2998,41 @@ mod tests {
             ledger.ingest(bytes.as_bytes());
             ledger.ingest(bytes.as_bytes());
             match parse_history_line(bytes.as_bytes()) {
-                ParsedHistoryLine::Record(record) => { history_ids.insert(record.identity); }
+                ParsedHistoryLine::Record(record) => {
+                    history_ids.insert(record.identity);
+                }
                 other => panic!("有效记录未解析：{other:?}"),
             }
         }
         let view = ledger.snapshot("h", "ready", None);
-        assert_eq!(view.daily.requests, 7, "同毫秒的不同会话、子请求和账号不能被吞掉");
+        assert_eq!(
+            view.daily.requests, 7,
+            "同毫秒的不同会话、子请求和账号不能被吞掉"
+        );
         assert_eq!(view.daily.tokens, 7_000);
-        assert_eq!(view.model_usage.iter().map(|row| row.requests).sum::<u64>(), 7);
-        assert_eq!(history_ids, ledger.records.iter().map(|record| record.identity.clone()).collect());
+        assert_eq!(
+            view.model_usage.iter().map(|row| row.requests).sum::<u64>(),
+            7
+        );
+        assert_eq!(
+            history_ids,
+            ledger
+                .records
+                .iter()
+                .map(|record| record.identity.clone())
+                .collect()
+        );
         assert_eq!(history_ids.len(), 7);
     }
 
     #[test]
     fn request_identity_escapes_fields_and_normalizes_account_fallback() {
         let mut first = fixture(1, "s", 200);
-        first["providerAccount"] = json!("account|200"); first["rid"] = json!("rid");
+        first["providerAccount"] = json!("account|200");
+        first["rid"] = json!("rid");
         let mut second = first.clone();
-        second["providerAccount"] = json!("account"); second["rid"] = json!("200|rid");
+        second["providerAccount"] = json!("account");
+        second["rid"] = json!("200|rid");
         let mut ledger = ledger();
         ledger.ingest(first.to_string().as_bytes());
         ledger.ingest(second.to_string().as_bytes());
@@ -2256,7 +3046,11 @@ mod tests {
         host["providerAccount"] = json!("fallback.example.com");
         host["host"] = json!("ignored.example.com");
         ledger.ingest(host.to_string().as_bytes());
-        assert_eq!(ledger.records.len(), 3, "缺省/空账号回退 host，显式账号优先，不重复计数");
+        assert_eq!(
+            ledger.records.len(),
+            3,
+            "缺省/空账号回退 host，显式账号优先，不重复计数"
+        );
     }
 
     /// 履历窄解析与账本使用同一精确身份去重，并保留 served 与 handed_on 语义。
@@ -2277,8 +3071,11 @@ mod tests {
         assert_eq!(record.identity, ledger.records[0].identity);
         assert_eq!(record.model, "m");
         assert_eq!(record.served.as_deref(), Some("s9"));
-        assert_eq!((record.input, record.output, record.cache_read), (Some(1), Some(2), None));
-        assert_eq!(record.handed_on, false);
+        assert_eq!(
+            (record.input, record.output, record.cache_read),
+            (Some(1), Some(2), None)
+        );
+        assert!(!record.handed_on);
         // handed_on 行有自己的身份，但不是最终请求，由履历查询在入口排除。
         let handed = json!({"route_id":9,"t":now.to_rfc3339(),"session":"s","providerAccount":"c@d.e",
             "status":402,"handed_on":true});

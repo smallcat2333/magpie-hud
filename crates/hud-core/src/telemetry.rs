@@ -10,7 +10,8 @@ pub struct QuotaWindow {
     pub used: Option<f64>,
     pub remaining: Option<f64>,
     pub resets_at: Option<String>,
-    #[serde(default)] pub unlimited: bool,
+    #[serde(default)]
+    pub unlimited: bool,
     pub display: Option<String>,
     pub amount: Option<f64>,
     pub limit: Option<f64>,
@@ -24,10 +25,14 @@ pub struct QuotaWindow {
 pub struct Quota {
     pub provider: String,
     pub name: String,
-    #[serde(default)] pub user: String,
-    #[serde(default)] pub kind: String,
-    #[serde(default)] pub plan: String,
-    #[serde(default)] pub windows: Vec<QuotaWindow>,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub plan: String,
+    #[serde(default)]
+    pub windows: Vec<QuotaWindow>,
     pub balance: Option<String>,
     pub error: Option<String>,
     pub read_at: Option<String>,
@@ -36,27 +41,33 @@ pub struct Quota {
 
 #[derive(Default, Deserialize)]
 pub struct Quotas {
-    #[serde(default)] pub data: Vec<Quota>,
+    #[serde(default)]
+    pub data: Vec<Quota>,
 }
 
 /// 用量页包含内部路由调用；保留其费用口径，不从日志拼凑或推算模型单价。
 #[derive(Clone, Default, Deserialize)]
 pub struct Usage {
-    #[serde(default)] pub period: String,
+    #[serde(default)]
+    pub period: String,
     pub since: String,
     pub calls: u64,
     pub cost: f64,
-    #[serde(default)] pub unpriced: u64,
+    #[serde(default)]
+    pub unpriced: u64,
     /// 全局小时费用；网关没有会话级序列，不能据此拆分会话。
-    #[serde(default, rename = "series")] pub hourly: Vec<HourlyCost>,
-    #[serde(default)] pub sessions: Vec<SessionCost>,
+    #[serde(default, rename = "series")]
+    pub hourly: Vec<HourlyCost>,
+    #[serde(default)]
+    pub sessions: Vec<SessionCost>,
 }
 
 #[derive(Clone, Default, Deserialize)]
 pub struct HourlyCost {
     pub time: String,
     pub cost: f64,
-    #[serde(default)] pub unpriced: u64,
+    #[serde(default)]
+    pub unpriced: u64,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -64,7 +75,8 @@ pub struct SessionCost {
     pub id: String,
     pub calls: u64,
     pub cost: f64,
-    #[serde(default)] pub unpriced: u64,
+    #[serde(default)]
+    pub unpriced: u64,
 }
 
 /// 读取和使用时间都由网关返回；失联时保留最后读数，并明确标记旧数据。
@@ -96,9 +108,15 @@ impl Telemetry {
     /// 网关成功返回也可能有单个账号的供应商错误；留住该账号上次有效窗口。
     pub fn update_quotas(&mut self, mut next: Vec<Quota>) {
         for quota in &mut next {
-            if quota.error.is_none() { continue; }
-            let mut previous = self.quotas.iter().filter(|old| old.provider == quota.provider
-                && old.user == quota.user && old.kind == quota.kind && old.name == quota.name);
+            if quota.error.is_none() {
+                continue;
+            }
+            let mut previous = self.quotas.iter().filter(|old| {
+                old.provider == quota.provider
+                    && old.user == quota.user
+                    && old.kind == quota.kind
+                    && old.name == quota.name
+            });
             if let Some(old) = previous.next() {
                 if previous.next().is_none() {
                     let error = quota.error.clone();
@@ -117,7 +135,8 @@ impl Telemetry {
         view.cost_error = self.cost_error.clone();
         let Some(usage) = &self.usage else { return };
         // 跨日时不能把昨天缓存的金额盖到今天；费用由下一次独立轮询补齐。
-        let day = chrono::DateTime::parse_from_rfc3339(&usage.since).ok()
+        let day = chrono::DateTime::parse_from_rfc3339(&usage.since)
+            .ok()
             .map(|time| time.with_timezone(&chrono::Local).date_naive().to_string());
         if day.as_deref() != Some(&view.date) {
             view.cost_error = Some("等待 Magpie 当日费用刷新".into());
@@ -161,10 +180,17 @@ pub fn apply_agent_usage(groups: &mut [AgentStats], usage: &Usage) {
     }
     let mut owners = std::collections::HashMap::<String, usize>::new();
     for group in groups.iter() {
-        for id in &group.cost_sessions { *owners.entry(id.clone()).or_default() += 1; }
+        for id in &group.cost_sessions {
+            *owners.entry(id.clone()).or_default() += 1;
+        }
     }
     for group in groups {
-        if group.cost_sessions.is_empty() || group.cost_sessions.iter().any(|id| owners.get(id) != Some(&1)) {
+        if group.cost_sessions.is_empty()
+            || group
+                .cost_sessions
+                .iter()
+                .any(|id| owners.get(id) != Some(&1))
+        {
             continue;
         }
         let mut calls = 0_u64;
@@ -175,8 +201,11 @@ pub fn apply_agent_usage(groups: &mut [AgentStats], usage: &Usage) {
             let unique = counts.get(session_id.as_str()).copied() == Some(1);
             let matched = usage.sessions.iter().find(|item| item.id == *session_id);
             match matched.filter(|_| unique) {
-                Some(item) if item.cost.is_finite() && item.cost >= 0.0 && item.unpriced <= item.calls
-                    && (item.calls > 0 || item.unpriced < item.calls) =>
+                Some(item)
+                    if item.cost.is_finite()
+                        && item.cost >= 0.0
+                        && item.unpriced <= item.calls
+                        && (item.calls > 0 || item.unpriced < item.calls) =>
                 {
                     calls += item.calls;
                     cost += item.cost;
@@ -199,7 +228,10 @@ pub fn apply_day_usage(
     usage: &Usage,
 ) -> Result<(), String> {
     if usage.period != expected_period {
-        return Err(format!("Magpie 未返回所选日期费用（回显 {}）", usage.period));
+        return Err(format!(
+            "Magpie 未返回所选日期费用（回显 {}）",
+            usage.period
+        ));
     }
     let since_day = chrono::DateTime::parse_from_rfc3339(&usage.since)
         .ok()
@@ -236,9 +268,16 @@ mod tests {
     #[test]
     fn cost_keeps_gateway_scope_and_cannot_leak_across_days() {
         let now = chrono::Local::now();
-        let mut telemetry = Telemetry { usage: Some(Usage {
-            since: now.to_rfc3339(), calls: 5, cost: 1.25, unpriced: 2, ..Default::default()
-        }), ..Default::default() };
+        let mut telemetry = Telemetry {
+            usage: Some(Usage {
+                since: now.to_rfc3339(),
+                calls: 5,
+                cost: 1.25,
+                unpriced: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
         let mut view = UsageLedger::new(now.date_naive()).snapshot("h", "ready", None);
         telemetry.apply(&mut view);
         assert_eq!(view.daily.cost, Some(1.25));
@@ -264,14 +303,33 @@ mod tests {
 
     #[test]
     fn per_account_error_retains_only_exact_previous_reading() {
-        let quota = Quota { provider: "codex".into(), name: "codex".into(), user: "KeyA".into(),
-            windows: vec![QuotaWindow { name: "5 hours".into(), remaining: Some(62.0), ..Default::default() }], ..Default::default() };
-        let mut telemetry = Telemetry { quotas: vec![quota.clone()], ..Default::default() };
-        let failed = Quota { windows: vec![], error: Some("vendor unavailable".into()), ..quota.clone() };
+        let quota = Quota {
+            provider: "codex".into(),
+            name: "codex".into(),
+            user: "KeyA".into(),
+            windows: vec![QuotaWindow {
+                name: "5 hours".into(),
+                remaining: Some(62.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut telemetry = Telemetry {
+            quotas: vec![quota.clone()],
+            ..Default::default()
+        };
+        let failed = Quota {
+            windows: vec![],
+            error: Some("vendor unavailable".into()),
+            ..quota.clone()
+        };
         telemetry.update_quotas(vec![failed.clone()]);
         assert_eq!(telemetry.quotas[0].windows[0].remaining, Some(62.0));
         assert!(telemetry.quotas[0].error.is_some());
-        telemetry.update_quotas(vec![Quota { user: "keya".into(), ..failed }]);
+        telemetry.update_quotas(vec![Quota {
+            user: "keya".into(),
+            ..failed
+        }]);
         assert!(telemetry.quotas[0].windows.is_empty());
     }
 
@@ -284,7 +342,9 @@ mod tests {
     #[test]
     fn historical_day_usage_validates_period_and_populates_hourly_costs() {
         use chrono::TimeZone;
-        let target = chrono::Local.with_ymd_and_hms(2026, 10, 21, 9, 0, 0).unwrap();
+        let target = chrono::Local
+            .with_ymd_and_hms(2026, 10, 21, 9, 0, 0)
+            .unwrap();
         let day = target.date_naive();
         let period = format!("{day}..{day}");
         let usage = Usage {
@@ -308,7 +368,10 @@ mod tests {
         assert_eq!(stats.hourly[9].cost, Some(1.25));
         assert!(stats.hourly[9].cost_partial);
 
-        let fallback = Usage { period: "30d".into(), ..usage };
+        let fallback = Usage {
+            period: "30d".into(),
+            ..usage
+        };
         let mut rejected = crate::usage::DailyStats::default();
         assert!(apply_day_usage(&mut rejected, day, &period, &fallback).is_err());
         assert_eq!(rejected.cost, None);

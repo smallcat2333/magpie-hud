@@ -4,19 +4,19 @@ mod backdrop;
 mod config;
 mod connection;
 mod desktop_data;
-mod remote;
 mod placement;
+mod remote;
 mod single;
 mod winmon;
 
 use config::{save_config, WindowPlacement};
 use desktop_data::Runtime;
-use hud_core::{details, usage::RouteSnapshot};
 #[cfg(test)]
 use hud_core::query::parse_month;
-use serde_json::{json, Value};
+use hud_core::{details, usage::RouteSnapshot};
 use placement::{constrain, monitor_for_window, PhysicalRect};
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,13 +35,19 @@ struct WindowSave {
 impl WindowSave {
     /// 用已验证的启动配置初始化；损坏或哨兵矩形视为没有历史位置。
     fn new(initial: Option<WindowPlacement>) -> Self {
-        Self { normal: Mutex::new(initial), dirty: AtomicBool::new(false), worker: AtomicBool::new(false) }
+        Self {
+            normal: Mutex::new(initial),
+            dirty: AtomicBool::new(false),
+            worker: AtomicBool::new(false),
+        }
     }
 
     /// 记录稳定矩形。返回 true 表示配置内容实际变化，需要写盘。
     fn remember(&self, placement: WindowPlacement) -> bool {
         let mut normal = self.normal.lock().expect("窗口位置锁损坏");
-        if *normal == Some(placement) { return false; }
+        if *normal == Some(placement) {
+            return false;
+        }
         *normal = Some(placement);
         true
     }
@@ -98,6 +104,8 @@ pub fn run() {
             query_route_history,
             set_pinned,
             reset_window_position,
+            reset_config_to_default,
+            open_config_dir,
             hide_window,
             close_window
         ])
@@ -107,10 +115,15 @@ pub fn run() {
 
 /// 恢复保存的正常尺寸，限制到当前工作区，再显示并开始合并位置保存。
 fn setup_window(app: &AppHandle) -> tauri::Result<()> {
-    let config = app.state::<Arc<Mutex<Runtime>>>().lock().expect("状态锁损坏").config.clone();
+    let config = app
+        .state::<Arc<Mutex<Runtime>>>()
+        .lock()
+        .expect("状态锁损坏")
+        .config
+        .clone();
     let window = app.get_webview_window("main").expect("缺少 main 窗口");
     window.set_always_on_top(config.always_on_top)?;
-    if let Some(placement) = config.window.filter(|placement| stable_window(placement)) {
+    if let Some(placement) = config.window.filter(stable_window) {
         let width = placement.width.max(360.0);
         let height = placement.height.max(280.0);
         window.set_position(LogicalPosition::new(placement.x, placement.y))?;
@@ -131,7 +144,11 @@ fn setup_window(app: &AppHandle) -> tauri::Result<()> {
                     let _ = window.unminimize();
                 } else if let Some(placement) = stable_outer_placement(&window) {
                     let state = handle.state::<Arc<Mutex<Runtime>>>();
-                    state.lock().expect("状态锁损坏").window_save.remember(placement);
+                    state
+                        .lock()
+                        .expect("状态锁损坏")
+                        .window_save
+                        .remember(placement);
                 }
             }
             schedule_window_save(&handle);
@@ -148,11 +165,34 @@ fn setup_window(app: &AppHandle) -> tauri::Result<()> {
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = tauri::menu::MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
     let hide = tauri::menu::MenuItem::with_id(app, "hide", "隐藏窗口", true, None::<&str>)?;
-    let reset = tauri::menu::MenuItem::with_id(app, "reset", "重置 HUD 浮窗位置", true, None::<&str>)?;
-    let reset_details = tauri::menu::MenuItem::with_id(app, "reset-details", "重置用量详情位置", true, None::<&str>)?;
+    let reset =
+        tauri::menu::MenuItem::with_id(app, "reset", "重置 HUD 浮窗位置", true, None::<&str>)?;
+    let reset_details = tauri::menu::MenuItem::with_id(
+        app,
+        "reset-details",
+        "重置用量详情位置",
+        true,
+        None::<&str>,
+    )?;
+    let open_config =
+        tauri::menu::MenuItem::with_id(app, "open-config-dir", "打开配置目录", true, None::<&str>)?;
+    let reset_cfg =
+        tauri::menu::MenuItem::with_id(app, "reset-config", "重置配置为默认", true, None::<&str>)?;
     let separator = tauri::menu::PredefinedMenuItem::separator(app)?;
     let exit = tauri::menu::MenuItem::with_id(app, "exit", "退出", true, None::<&str>)?;
-    let menu = tauri::menu::Menu::with_items(app, &[&show, &hide, &reset, &reset_details, &separator, &exit])?;
+    let menu = tauri::menu::Menu::with_items(
+        app,
+        &[
+            &show,
+            &hide,
+            &reset,
+            &reset_details,
+            &open_config,
+            &reset_cfg,
+            &separator,
+            &exit,
+        ],
+    )?;
     let tray = tauri::tray::TrayIconBuilder::with_id("main")
         .tooltip("Magpie HUD")
         .menu(&menu)
@@ -166,22 +206,37 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
             "reset-details" => {
-                if let Err(error) = reset_details_position(&app) {
+                if let Err(error) = reset_details_position(app) {
+                    let _ = app.emit("config-error", error);
+                }
+            }
+            "open-config-dir" => {
+                if let Err(error) = open_config_dir() {
+                    let _ = app.emit("config-error", error);
+                }
+            }
+            "reset-config" => {
+                if let Err(error) = reset_config_to_default(app.clone()) {
                     let _ = app.emit("config-error", error);
                 }
             }
             "exit" => {
-                let _ = remember_details(&app);
+                let _ = remember_details(app);
                 let _ = remember_window(app);
-                desktop_data::stop_source(&app);
-    app.exit(0);
+                desktop_data::stop_source(app);
+                app.exit(0);
             }
             _ => {}
         })
         .build(app)?;
     // 菜单点击只在托盘图标存在时注册；左键同样恢复并聚焦。
     tray.on_tray_icon_event(|tray, event| {
-        if let tauri::tray::TrayIconEvent::Click { button: tauri::tray::MouseButton::Left, button_state: tauri::tray::MouseButtonState::Up, .. } = event {
+        if let tauri::tray::TrayIconEvent::Click {
+            button: tauri::tray::MouseButton::Left,
+            button_state: tauri::tray::MouseButtonState::Up,
+            ..
+        } = event
+        {
             show_main_window(tray.app_handle());
         }
     });
@@ -194,59 +249,107 @@ fn startup_state(app: AppHandle) -> StartupState {
     let (snapshot, timezone, server_clock_offset_ms) = {
         let state = app.state::<Arc<Mutex<Runtime>>>();
         let runtime = state.lock().expect("状态锁损坏");
-        (runtime.snapshot.clone(), runtime.timezone.clone(), runtime.server_clock_offset_ms)
+        (
+            runtime.snapshot.clone(),
+            runtime.timezone.clone(),
+            runtime.server_clock_offset_ms,
+        )
     };
     let pinned = app
         .get_webview_window("main")
         .expect("缺少窗口")
         .is_always_on_top()
         .unwrap_or(true);
-    let server_now = (chrono::Utc::now() + chrono::Duration::milliseconds(server_clock_offset_ms)).to_rfc3339();
-    StartupState { snapshot, pinned, timezone, server_now }
+    let server_now =
+        (chrono::Utc::now() + chrono::Duration::milliseconds(server_clock_offset_ms)).to_rfc3339();
+    StartupState {
+        snapshot,
+        pinned,
+        timezone,
+        server_now,
+    }
 }
 
 /// 单实例详情窗口；启动先订阅再读取上下文，避免首次打开丢失事件。
 #[tauri::command]
 async fn open_usage_details(app: AppHandle, context: details::DetailContext) -> Result<(), String> {
-    if !["tokens", "speed", "cost", "cache", "calls", "average"].contains(&context.metric.as_str()) {
+    if !["tokens", "speed", "cost", "cache", "calls", "average"].contains(&context.metric.as_str())
+    {
         return Err("未知统计指标".into());
     }
     let gate = app.state::<DetailsWindowLock>();
     let _opening = gate.0.lock().await;
-    *app.state::<Mutex<details::DetailContext>>().lock().map_err(|_| "详情状态锁损坏")? = context.clone();
+    *app.state::<Mutex<details::DetailContext>>()
+        .lock()
+        .map_err(|_| "详情状态锁损坏")? = context.clone();
     if let Some(window) = app.get_webview_window("usage-details") {
-        window.emit("usage-details-context", &context).map_err(|e| e.to_string())?;
+        window
+            .emit("usage-details-context", &context)
+            .map_err(|e| e.to_string())?;
         window.unminimize().map_err(|e| e.to_string())?;
-        if !window.is_maximized().unwrap_or(false) { constrain_current(&window).map_err(|e|e.to_string())?; }
+        if !window.is_maximized().unwrap_or(false) {
+            constrain_current(&window).map_err(|e| e.to_string())?;
+        }
         window.show().map_err(|e| e.to_string())?;
         window.set_focus().map_err(|e| e.to_string())?;
     } else {
-        let window = tauri::WebviewWindowBuilder::new(&app, "usage-details", tauri::WebviewUrl::App("details.html".into()))
-            .title("Magpie HUD · 用量详情").inner_size(960.0, 720.0)
-            .min_inner_size(480.0, 480.0).resizable(true).decorations(false).shadow(false).transparent(true).visible(false).center()
-            .build().map_err(|e| e.to_string())?;
-        let saved = app.state::<Arc<Mutex<Runtime>>>().lock().map_err(|_|"状态锁损坏")?.config.details_window;
+        let window = tauri::WebviewWindowBuilder::new(
+            &app,
+            "usage-details",
+            tauri::WebviewUrl::App("details.html".into()),
+        )
+        .title("Magpie HUD · 用量详情")
+        .inner_size(960.0, 720.0)
+        .min_inner_size(480.0, 480.0)
+        .resizable(true)
+        .decorations(false)
+        .shadow(false)
+        .transparent(true)
+        .visible(false)
+        .center()
+        .build()
+        .map_err(|e| e.to_string())?;
+        let saved = app
+            .state::<Arc<Mutex<Runtime>>>()
+            .lock()
+            .map_err(|_| "状态锁损坏")?
+            .config
+            .details_window;
         if let Some(saved) = saved.filter(stable_window) {
-            window.set_size(LogicalSize::new(saved.width.max(480.0), saved.height.max(480.0))).map_err(|e|e.to_string())?;
-            window.set_position(LogicalPosition::new(saved.x,saved.y)).map_err(|e|e.to_string())?;
+            window
+                .set_size(LogicalSize::new(
+                    saved.width.max(480.0),
+                    saved.height.max(480.0),
+                ))
+                .map_err(|e| e.to_string())?;
+            window
+                .set_position(LogicalPosition::new(saved.x, saved.y))
+                .map_err(|e| e.to_string())?;
         }
-        constrain_current(&window).map_err(|e|e.to_string())?;
+        constrain_current(&window).map_err(|e| e.to_string())?;
         backdrop::apply(&window).map_err(|e| e.to_string())?;
-        window.show().map_err(|e|e.to_string())?;
+        window.show().map_err(|e| e.to_string())?;
         let _ = remember_details(&app);
-        let handle=app.clone();
+        let handle = app.clone();
         window.on_window_event(move |event| match event {
             tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
-                if let Some(window)=handle.get_webview_window("usage-details") {
-                    if let Some(rect)=stable_outer_placement(&window) {
-                        handle.state::<Arc<Mutex<Runtime>>>().lock().expect("状态锁损坏").details_save.remember(rect);
+                if let Some(window) = handle.get_webview_window("usage-details") {
+                    if let Some(rect) = stable_outer_placement(&window) {
+                        handle
+                            .state::<Arc<Mutex<Runtime>>>()
+                            .lock()
+                            .expect("状态锁损坏")
+                            .details_save
+                            .remember(rect);
                     }
                 }
                 schedule_details_save(&handle);
             }
-            tauri::WindowEvent::CloseRequested{..} | tauri::WindowEvent::Focused(false) => {let _=remember_details(&handle);}
+            tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Focused(false) => {
+                let _ = remember_details(&handle);
+            }
             tauri::WindowEvent::Destroyed => desktop_data::clear_local_detail_cache(&handle),
-            _=>{}
+            _ => {}
         });
     }
     Ok(())
@@ -254,12 +357,25 @@ async fn open_usage_details(app: AppHandle, context: details::DetailContext) -> 
 
 #[tauri::command]
 fn usage_details_context(app: AppHandle) -> details::DetailContext {
-    app.state::<Mutex<details::DetailContext>>().lock().expect("详情状态锁损坏").clone()
+    app.state::<Mutex<details::DetailContext>>()
+        .lock()
+        .expect("详情状态锁损坏")
+        .clone()
 }
 
 #[tauri::command]
-async fn query_usage_details(app: AppHandle, start: String, end: String, filters: Option<details::DetailFilters>) -> Result<Value, String> {
-    desktop_data::query(app, "query_usage_details_overview", json!({"start":start,"end":end,"filters":filters})).await
+async fn query_usage_details(
+    app: AppHandle,
+    start: String,
+    end: String,
+    filters: Option<details::DetailFilters>,
+) -> Result<Value, String> {
+    desktop_data::query(
+        app,
+        "query_usage_details_overview",
+        json!({"start":start,"end":end,"filters":filters}),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -268,18 +384,47 @@ async fn query_usage_details_view(app: AppHandle, query: Value) -> Result<Value,
 }
 
 #[tauri::command]
-async fn query_hourly_costs(app: AppHandle, date: String, source_key: String) -> Result<Value, String> {
-    desktop_data::query(app, "query_hourly_costs", json!({"date":date,"sourceKey":source_key})).await
+async fn query_hourly_costs(
+    app: AppHandle,
+    date: String,
+    source_key: String,
+) -> Result<Value, String> {
+    desktop_data::query(
+        app,
+        "query_hourly_costs",
+        json!({"date":date,"sourceKey":source_key}),
+    )
+    .await
 }
 
 #[tauri::command]
-async fn query_model_costs(app: AppHandle, session: Option<String>, source_key: Option<String>, date: Option<String>) -> Result<Value, String> {
-    desktop_data::query(app, "query_model_costs", json!({"session":session,"sourceKey":source_key,"date":date})).await
+async fn query_model_costs(
+    app: AppHandle,
+    session: Option<String>,
+    source_key: Option<String>,
+    date: Option<String>,
+) -> Result<Value, String> {
+    desktop_data::query(
+        app,
+        "query_model_costs",
+        json!({"session":session,"sourceKey":source_key,"date":date}),
+    )
+    .await
 }
 
 #[tauri::command]
-async fn query_route_history(app: AppHandle, session: String, subagent: Option<String>, limit: Option<usize>) -> Result<Value, String> {
-    desktop_data::query(app, "query_route_history", json!({"session":session,"subagent":subagent,"limit":limit})).await
+async fn query_route_history(
+    app: AppHandle,
+    session: String,
+    subagent: Option<String>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    desktop_data::query(
+        app,
+        "query_route_history",
+        json!({"session":session,"subagent":subagent,"limit":limit}),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -292,22 +437,91 @@ async fn query_month_usage(app: AppHandle, month: String) -> Result<Value, Strin
     desktop_data::query(app, "query_month_usage", json!({"month":month})).await
 }
 
-/// 切换真实置顶并保存，失败返回错误，不让图标假装成功。
+/// 切换真实置顶并保存：先校验配置并在锁外落盘，成功后再应用原生置顶，失败回滚配置，确保图标与原生状态一致。
 #[tauri::command]
 fn set_pinned(app: AppHandle, pinned: bool) -> Result<bool, String> {
     let window = app.get_webview_window("main").ok_or("窗口不存在")?;
-    window
-        .set_always_on_top(pinned)
-        .map_err(|error| error.to_string())?;
     let state = app.state::<Arc<Mutex<Runtime>>>();
-    let mut runtime = state.lock().expect("状态锁损坏");
-    if let Some(error) = &runtime.config_error { return Err(error.clone()); }
-    let mut config = runtime.config.clone();
-    config.always_on_top = pinned;
-    if let Some(placement) = runtime.window_save.cached() { config.window = Some(placement); }
-    save_config(&config::config_path(), &config)?;
-    runtime.config = config;
+    let (previous, next) = {
+        let runtime = state.lock().map_err(|_| "状态锁损坏")?;
+        if let Some(error) = &runtime.config_error {
+            return Err(error.clone());
+        }
+        let previous = runtime.config.clone();
+        let mut next = previous.clone();
+        next.always_on_top = pinned;
+        if let Some(placement) = runtime.window_save.cached() {
+            next.window = Some(placement);
+        }
+        (previous, next)
+    };
+    let path = config::config_path();
+    save_config(&path, &next)?;
+    if let Err(error) = window.set_always_on_top(pinned) {
+        let _ = save_config(&path, &previous);
+        return Err(error.to_string());
+    }
+    let mut runtime = state.lock().map_err(|_| "状态锁损坏")?;
+    runtime.config = next;
     Ok(pinned)
+}
+
+/// 备份损坏配置并恢复默认配置，同时解除配置错误锁定并重启数据源。
+#[tauri::command]
+fn reset_config_to_default(app: AppHandle) -> Result<(), String> {
+    let path = config::config_path();
+    let default = config::reset_config(&path)?;
+    {
+        let state = app.state::<Arc<Mutex<Runtime>>>();
+        let mut runtime = state.lock().map_err(|_| "状态锁损坏")?;
+        runtime.config = default.clone();
+        runtime.config_error = None;
+        *runtime
+            .window_save
+            .normal
+            .lock()
+            .map_err(|_| "窗口位置锁损坏")? = None;
+        *runtime
+            .details_save
+            .normal
+            .lock()
+            .map_err(|_| "详情位置锁损坏")? = None;
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_always_on_top(default.always_on_top);
+    }
+    desktop_data::start_source(app.clone());
+    let _ = app.emit("config-error", "");
+    Ok(())
+}
+
+/// 在系统文件管理器中打开配置目录，便于手工排查或备份 config.json。
+#[tauri::command]
+fn open_config_dir() -> Result<(), String> {
+    let path = config::config_path();
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|error| format!("无法创建配置目录：{error}"))?;
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(dir);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(dir);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(dir);
+        c
+    };
+    cmd.spawn()
+        .map_err(|error| format!("无法打开配置目录：{error}"))?;
+    Ok(())
 }
 
 /// 右键菜单和托盘菜单恢复默认尺寸，并在当前显示器工作区居中。
@@ -321,75 +535,127 @@ fn reset_window_position(app: AppHandle) -> Result<(), String> {
     let width = (1120.0 * scale).round().max(1.0) as u32;
     let height = (400.0 * scale).round().max(1.0) as u32;
     let position = window.outer_position().map_err(|error| error.to_string())?;
-    let current = PhysicalRect { x: position.x, y: position.y, width, height };
+    let current = PhysicalRect {
+        x: position.x,
+        y: position.y,
+        width,
+        height,
+    };
     let work = current_work_area(&window, current).ok_or("找不到当前显示器工作区")?;
     let target = constrain(current, work);
-    let x = work.x.saturating_add(work.width.saturating_sub(target.width) as i32 / 2);
-    let y = work.y.saturating_add(work.height.saturating_sub(target.height) as i32 / 2);
-    window.set_size(PhysicalSize::new(target.width, target.height)).map_err(|error| error.to_string())?;
-    window.set_position(PhysicalPosition::new(x, y)).map_err(|error| error.to_string())?;
+    let x = work
+        .x
+        .saturating_add(work.width.saturating_sub(target.width) as i32 / 2);
+    let y = work
+        .y
+        .saturating_add(work.height.saturating_sub(target.height) as i32 / 2);
+    window
+        .set_size(PhysicalSize::new(target.width, target.height))
+        .map_err(|error| error.to_string())?;
+    window
+        .set_position(PhysicalPosition::new(x, y))
+        .map_err(|error| error.to_string())?;
     constrain_current(&window).map_err(|error| error.to_string())?;
     remember_window(&app).map_err(|error| error.to_string())?;
     window.set_focus().map_err(|error| error.to_string())
 }
 
 /// 详情位置独立保存；关闭后的重置清除保存值，下次打开居中。
-fn reset_details_position(app: &AppHandle) -> Result<(),String> {
-    if let Some(window)=app.get_webview_window("usage-details") {
-        window.unminimize().map_err(|e|e.to_string())?;
-        window.unmaximize().map_err(|e|e.to_string())?;
-        window.set_size(LogicalSize::new(960.0,720.0)).map_err(|e|e.to_string())?;
-        window.center().map_err(|e|e.to_string())?;
-        constrain_current(&window).map_err(|e|e.to_string())?;
-        window.show().map_err(|e|e.to_string())?;
+fn reset_details_position(app: &AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("usage-details") {
+        window.unminimize().map_err(|e| e.to_string())?;
+        window.unmaximize().map_err(|e| e.to_string())?;
+        window
+            .set_size(LogicalSize::new(960.0, 720.0))
+            .map_err(|e| e.to_string())?;
+        window.center().map_err(|e| e.to_string())?;
+        constrain_current(&window).map_err(|e| e.to_string())?;
+        window.show().map_err(|e| e.to_string())?;
         remember_details(app)?;
-        window.set_focus().map_err(|e|e.to_string())
+        window.set_focus().map_err(|e| e.to_string())
     } else {
-        let state=app.state::<Arc<Mutex<Runtime>>>();
-        let mut runtime=state.lock().map_err(|_|"状态锁损坏")?;
-        if let Some(error)=&runtime.config_error {return Err(error.clone());}
-        let mut config=runtime.config.clone();config.details_window=None;
-        save_config(&config::config_path(),&config)?;
-        runtime.config=config;
-        *runtime.details_save.normal.lock().map_err(|_|"详情位置锁损坏")?=None;
+        let state = app.state::<Arc<Mutex<Runtime>>>();
+        let next = {
+            let runtime = state.lock().map_err(|_| "状态锁损坏")?;
+            if let Some(error) = &runtime.config_error {
+                return Err(error.clone());
+            }
+            let mut config = runtime.config.clone();
+            config.details_window = None;
+            config
+        };
+        save_config(&config::config_path(), &next)?;
+        let mut runtime = state.lock().map_err(|_| "状态锁损坏")?;
+        runtime.config = next;
+        *runtime
+            .details_save
+            .normal
+            .lock()
+            .map_err(|_| "详情位置锁损坏")? = None;
         Ok(())
     }
 }
 
-fn remember_details(app: &AppHandle) -> Result<(),String> {
-    if let Some(window)=app.get_webview_window("usage-details") {
-        if let Some(rect)=stable_outer_placement(&window) {
-            app.state::<Arc<Mutex<Runtime>>>().lock().map_err(|_|"状态锁损坏")?.details_save.remember(rect);
+fn remember_details(app: &AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("usage-details") {
+        if let Some(rect) = stable_outer_placement(&window) {
+            app.state::<Arc<Mutex<Runtime>>>()
+                .lock()
+                .map_err(|_| "状态锁损坏")?
+                .details_save
+                .remember(rect);
         }
     }
     persist_details(app)
 }
 
-fn persist_details(app: &AppHandle) -> Result<(),String> {
-    let state=app.state::<Arc<Mutex<Runtime>>>();
-    let mut runtime=state.lock().map_err(|_|"状态锁损坏")?;
-    if let Some(error)=&runtime.config_error {return Err(error.clone());}
-    let placement=runtime.details_save.cached();
-    if runtime.config.details_window==placement {return Ok(());}
-    let mut config=runtime.config.clone();config.details_window=placement;
-    save_config(&config::config_path(),&config)?;runtime.config=config;Ok(())
+fn persist_details(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<Arc<Mutex<Runtime>>>();
+    let next = {
+        let runtime = state.lock().map_err(|_| "状态锁损坏")?;
+        if let Some(error) = &runtime.config_error {
+            return Err(error.clone());
+        }
+        let placement = runtime.details_save.cached();
+        if runtime.config.details_window == placement {
+            return Ok(());
+        }
+        let mut config = runtime.config.clone();
+        config.details_window = placement;
+        config
+    };
+    save_config(&config::config_path(), &next)?;
+    let mut runtime = state.lock().map_err(|_| "状态锁损坏")?;
+    runtime.config = next;
+    Ok(())
 }
 
 fn schedule_details_save(app: &AppHandle) {
-    let save=app.state::<Arc<Mutex<Runtime>>>().lock().expect("状态锁损坏").details_save.clone();
-    save.dirty.store(true,Ordering::Release);
-    if save.worker.swap(true,Ordering::AcqRel) {return;}
-    let app=app.clone();
-    std::thread::spawn(move || {
-        loop {
-            save.dirty.store(false,Ordering::Release);
-            std::thread::sleep(Duration::from_millis(250));
-            if save.dirty.load(Ordering::Acquire) {continue;}
-            if let Err(error)=persist_details(&app) {let _=app.emit("config-error",error);}
-            save.worker.store(false,Ordering::Release);
-            if save.dirty.load(Ordering::Acquire) {schedule_details_save(&app);}
-            break;
+    let save = app
+        .state::<Arc<Mutex<Runtime>>>()
+        .lock()
+        .expect("状态锁损坏")
+        .details_save
+        .clone();
+    save.dirty.store(true, Ordering::Release);
+    if save.worker.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || loop {
+        save.dirty.store(false, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(250));
+        if save.dirty.load(Ordering::Acquire) {
+            continue;
         }
+        if let Err(error) = persist_details(&app) {
+            let _ = app.emit("config-error", error);
+        }
+        save.worker.store(false, Ordering::Release);
+        if save.dirty.load(Ordering::Acquire) {
+            schedule_details_save(&app);
+        }
+        break;
     });
 }
 
@@ -411,7 +677,9 @@ fn close_window(app: AppHandle) {
 
 /// 显示、取消最小化、限制到工作区并聚焦；托盘左键和“显示窗口”共用。
 fn show_main_window(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else { return };
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
     let _ = window.unminimize();
     let _ = constrain_current(&window);
     let _ = window.show();
@@ -428,35 +696,56 @@ fn hide_main_window(app: &AppHandle) {
 
 /// 250ms 合并写盘；正常矩形已由窗口事件缓存，写盘线程不再查询窗口。
 fn schedule_window_save(app: &AppHandle) {
-    let save = app.state::<Arc<Mutex<Runtime>>>().lock().expect("状态锁损坏").window_save.clone();
+    let save = app
+        .state::<Arc<Mutex<Runtime>>>()
+        .lock()
+        .expect("状态锁损坏")
+        .window_save
+        .clone();
     save.dirty.store(true, Ordering::Release);
-    if save.worker.swap(true, Ordering::AcqRel) { return; }
+    if save.worker.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let app = app.clone();
-    std::thread::spawn(move || {
-        loop {
-            save.dirty.store(false, Ordering::Release);
-            std::thread::sleep(Duration::from_millis(250));
-            if save.dirty.load(Ordering::Acquire) { continue; }
-            let result = persist_window(&app);
-            if let Err(error) = result { let _ = app.emit("config-error", error); }
-            save.worker.store(false, Ordering::Release);
-            if save.dirty.load(Ordering::Acquire) { schedule_window_save(&app); }
-            break;
+    std::thread::spawn(move || loop {
+        save.dirty.store(false, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(250));
+        if save.dirty.load(Ordering::Acquire) {
+            continue;
         }
+        let result = persist_window(&app);
+        if let Err(error) = result {
+            let _ = app.emit("config-error", error);
+        }
+        save.worker.store(false, Ordering::Release);
+        if save.dirty.load(Ordering::Acquire) {
+            schedule_window_save(&app);
+        }
+        break;
     });
 }
 
-/// 所有配置写入持有同一状态锁；成功后才标记保存，失败允许后续重试。
+/// 配置写入改为锁内克隆、锁外原子落盘，成功后回写内存，失败保留内存状态并允许重试。
 fn persist_window(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<Arc<Mutex<Runtime>>>();
-    let mut runtime = state.lock().expect("状态锁损坏");
-    if let Some(error) = &runtime.config_error { return Err(error.clone()); }
-    let Some(placement) = runtime.window_save.cached() else { return Ok(()) };
-    if runtime.config.window == Some(placement) { return Ok(()) }
-    let mut config = runtime.config.clone();
-    config.window = Some(placement);
-    save_config(&config::config_path(), &config)?;
-    runtime.config = config;
+    let next = {
+        let runtime = state.lock().map_err(|_| "状态锁损坏")?;
+        if let Some(error) = &runtime.config_error {
+            return Err(error.clone());
+        }
+        let Some(placement) = runtime.window_save.cached() else {
+            return Ok(());
+        };
+        if runtime.config.window == Some(placement) {
+            return Ok(());
+        }
+        let mut config = runtime.config.clone();
+        config.window = Some(placement);
+        config
+    };
+    save_config(&config::config_path(), &next)?;
+    let mut runtime = state.lock().map_err(|_| "状态锁损坏")?;
+    runtime.config = next;
     Ok(())
 }
 
@@ -467,11 +756,15 @@ fn remember_window(app: &AppHandle) -> Result<(), String> {
     {
         let state = app.state::<Arc<Mutex<Runtime>>>();
         let runtime = state.lock().expect("状态锁损坏");
-        if let Some(placement) = placement { runtime.window_save.remember(placement); }
+        if let Some(placement) = placement {
+            runtime.window_save.remember(placement);
+        }
         runtime.window_save.dirty.store(false, Ordering::Release);
     }
     let result = persist_window(app);
-    if let Err(error) = &result { let _ = app.emit("config-error", error); }
+    if let Err(error) = &result {
+        let _ = app.emit("config-error", error);
+    }
     result
 }
 
@@ -483,9 +776,18 @@ fn stable_outer_placement(window: &WebviewWindow) -> Option<WindowPlacement> {
         use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, IsZoomed};
         let hwnd = HWND(window.hwnd().ok()?.0);
         // 原生移动/缩放事件可能早于 Tauri 的最大化状态更新，不能缓存过渡矩形。
-        if unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() } { return None; }
+        if unsafe {
+            IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool()
+        } {
+            return None;
+        }
     }
-    if window.is_minimized().ok()? || window.is_maximized().ok()? || !window.is_visible().unwrap_or(false) { return None; }
+    if window.is_minimized().ok()?
+        || window.is_maximized().ok()?
+        || !window.is_visible().unwrap_or(false)
+    {
+        return None;
+    }
     let position = window.outer_position().ok()?;
     let size = window.outer_size().ok()?;
     let scale = window.scale_factor().ok()?;
@@ -500,7 +802,9 @@ fn stable_outer_placement(window: &WebviewWindow) -> Option<WindowPlacement> {
 
 /// 配置和运行中矩形共用的稳定性判断。
 fn stable_window(placement: &WindowPlacement) -> bool {
-    [placement.x, placement.y, placement.width, placement.height].iter().all(|value| value.is_finite())
+    [placement.x, placement.y, placement.width, placement.height]
+        .iter()
+        .all(|value| value.is_finite())
         && placement.width >= 1.0
         && placement.height >= 1.0
         && placement.x > -30_000.0
@@ -512,15 +816,31 @@ fn current_work_area(window: &WebviewWindow, current: PhysicalRect) -> Option<Ph
     if let Some(monitor) = window.current_monitor().ok().flatten() {
         let area = monitor.work_area();
         if area.size.width > 0 && area.size.height > 0 {
-            return Some(PhysicalRect { x: area.position.x, y: area.position.y, width: area.size.width, height: area.size.height });
+            return Some(PhysicalRect {
+                x: area.position.x,
+                y: area.position.y,
+                width: area.size.width,
+                height: area.size.height,
+            });
         }
     }
     let mut areas = winmon::work_areas();
     if areas.is_empty() {
-        areas = window.available_monitors().ok()?.iter().map(|monitor| {
-            let area = monitor.work_area();
-            PhysicalRect { x: area.position.x, y: area.position.y, width: area.size.width, height: area.size.height }
-        }).filter(|area| area.width > 0 && area.height > 0).collect();
+        areas = window
+            .available_monitors()
+            .ok()?
+            .iter()
+            .map(|monitor| {
+                let area = monitor.work_area();
+                PhysicalRect {
+                    x: area.position.x,
+                    y: area.position.y,
+                    width: area.size.width,
+                    height: area.size.height,
+                }
+            })
+            .filter(|area| area.width > 0 && area.height > 0)
+            .collect();
     }
     monitor_for_window(current, &areas)
 }
@@ -535,11 +855,17 @@ fn constrain_current(window: &WebviewWindow) -> tauri::Result<()> {
         width: size.width,
         height: size.height,
     };
-    let Some(work) = current_work_area(window, current) else { return Ok(()) };
+    let Some(work) = current_work_area(window, current) else {
+        return Ok(());
+    };
     let next = constrain(current, work);
     // 工作区不足时降低最小尺寸，正常桌面仍保留可操作的缩放下限。
     let scale = window.scale_factor()?;
-    let (min_width,min_height)=if window.label()=="usage-details" {(480.0,480.0)} else {(360.0,280.0)};
+    let (min_width, min_height) = if window.label() == "usage-details" {
+        (480.0, 480.0)
+    } else {
+        (360.0, 280.0)
+    };
     window.set_min_size(Some(PhysicalSize::new(
         ((min_width * scale) as u32).min(work.width),
         ((min_height * scale) as u32).min(work.height),
@@ -555,17 +881,42 @@ mod tests {
     /// 最小化哨兵、零尺寸和非有限值都不能进入持久配置。
     #[test]
     fn rejects_minimized_sentinel_and_empty_geometry() {
-        assert!(!stable_window(&WindowPlacement { x: -32_000.0, y: 10.0, width: 1120.0, height: 400.0 }));
-        assert!(!stable_window(&WindowPlacement { x: 10.0, y: 10.0, width: 0.0, height: 400.0 }));
-        assert!(!stable_window(&WindowPlacement { x: f64::NAN, y: 10.0, width: 1120.0, height: 400.0 }));
-        assert!(stable_window(&WindowPlacement { x: -120.0, y: 40.0, width: 1120.0, height: 400.0 }));
+        assert!(!stable_window(&WindowPlacement {
+            x: -32_000.0,
+            y: 10.0,
+            width: 1120.0,
+            height: 400.0
+        }));
+        assert!(!stable_window(&WindowPlacement {
+            x: 10.0,
+            y: 10.0,
+            width: 0.0,
+            height: 400.0
+        }));
+        assert!(!stable_window(&WindowPlacement {
+            x: f64::NAN,
+            y: 10.0,
+            width: 1120.0,
+            height: 400.0
+        }));
+        assert!(stable_window(&WindowPlacement {
+            x: -120.0,
+            y: 40.0,
+            width: 1120.0,
+            height: 400.0
+        }));
     }
 
     /// 相同矩形不重复记脏，变化后缓存仍是最后的正常值。
     #[test]
     fn remembers_only_changed_normal_geometry() {
         let save = WindowSave::new(None);
-        let first = WindowPlacement { x: 20.0, y: 30.0, width: 800.0, height: 500.0 };
+        let first = WindowPlacement {
+            x: 20.0,
+            y: 30.0,
+            width: 800.0,
+            height: 500.0,
+        };
         assert!(save.remember(first));
         assert!(!save.remember(first));
         assert_eq!(save.cached(), Some(first));
@@ -580,17 +931,29 @@ mod tests {
         assert_eq!(start, chrono::NaiveDate::from_ymd_opt(2026, 2, 1).unwrap());
         assert_eq!(end, chrono::NaiveDate::from_ymd_opt(2026, 2, 28).unwrap());
         let (_, _, leap_end) = parse_month("2024-02", today).unwrap();
-        assert_eq!(leap_end, chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap());
+        assert_eq!(
+            leap_end,
+            chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()
+        );
         let future_leap = parse_month("2028-02", today).unwrap_err();
         assert!(future_leap.contains("未来月份"));
         let future = parse_month("2026-11", today).unwrap_err();
         assert!(future.contains("未来月份"));
-        for invalid in ["2026-13", "2026-00", "2026-1", "2026-1-", "2026/01", "2026-01x", "12026-01", "2026-1a", ""] {
+        for invalid in [
+            "2026-13", "2026-00", "2026-1", "2026-1-", "2026/01", "2026-01x", "12026-01",
+            "2026-1a", "",
+        ] {
             assert!(parse_month(invalid, today).is_err(), "{invalid} 不应通过");
         }
         let (_, _, december_end) = parse_month("2025-12", today).unwrap();
-        assert_eq!(december_end, chrono::NaiveDate::from_ymd_opt(2025, 12, 31).unwrap());
+        assert_eq!(
+            december_end,
+            chrono::NaiveDate::from_ymd_opt(2025, 12, 31).unwrap()
+        );
         let (_, _, leap_ok) = parse_month("2024-02", today).unwrap();
-        assert_eq!(leap_ok, chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap());
+        assert_eq!(
+            leap_ok,
+            chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()
+        );
     }
 }

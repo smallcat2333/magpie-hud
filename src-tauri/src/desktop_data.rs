@@ -94,7 +94,11 @@ pub(crate) fn start_source(app: AppHandle) {
         runtime.remote_stamp = None;
         runtime.stop = Arc::new(AtomicBool::new(false));
         runtime.snapshot = empty_snapshot(&runtime.config, runtime.config_error.clone());
-        runtime.timezone = if runtime.config.connection.mode == "remote" { String::new() } else { hud_core::paths::local_timezone() };
+        runtime.timezone = if runtime.config.connection.mode == "remote" {
+            String::new()
+        } else {
+            hud_core::paths::local_timezone()
+        };
         runtime.server_clock_offset_ms = 0;
         let _ = app.emit("source-change", json!({"mode":runtime.config.connection.mode,"remoteUrl":runtime.config.connection.remote_url,"generation":runtime.generation,"timezone":runtime.timezone}));
         let _ = app.emit("route-update", &runtime.snapshot);
@@ -130,7 +134,10 @@ pub(crate) fn start_source(app: AppHandle) {
                             return;
                         }
                         runtime.remote = Some(client.clone());
-                        runtime.timezone = capabilities["timezone"].as_str().unwrap_or("UTC").to_owned();
+                        runtime.timezone = capabilities["timezone"]
+                            .as_str()
+                            .unwrap_or("UTC")
+                            .to_owned();
                         note_server_clock(&mut runtime, &capabilities);
                         let _ = app.emit("connection-status", json!({"connected":true,"timezone":capabilities["timezone"],"serverNow":capabilities["serverNow"],"collectors":capabilities["collectors"]}));
                         break;
@@ -160,9 +167,10 @@ pub(crate) fn start_source(app: AppHandle) {
                 .to_path_buf();
             let service = Service::start(ServiceConfig {
                 usage_path: config::usage_path(&config),
-                magpie_host: config.magpie_host,
+                magpie_host: config.magpie_host.clone(),
                 cache_dir: cache,
                 include_unassociated: false,
+                history_scan_bytes: Some(config::history_scan_bytes(&config)),
             });
             {
                 let mut runtime = lock(&state);
@@ -236,11 +244,13 @@ fn source_error(app: &AppHandle, generation: u64, error: &str) {
     let _ = app.emit("route-update", &runtime.snapshot);
 }
 fn note_server_clock(runtime: &mut Runtime, value: &Value) {
-    if let Some(stamp) = value["serverNow"].as_str()
+    if let Some(stamp) = value["serverNow"]
+        .as_str()
         .or_else(|| value["collectedAt"].as_str())
         .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
     {
-        runtime.server_clock_offset_ms = stamp.timestamp_millis() - chrono::Utc::now().timestamp_millis();
+        runtime.server_clock_offset_ms =
+            stamp.timestamp_millis() - chrono::Utc::now().timestamp_millis();
     }
 }
 
@@ -296,7 +306,9 @@ fn accept_remote(app: &AppHandle, generation: u64, value: Value) {
 pub(crate) fn clear_local_detail_cache(app: &AppHandle) {
     let service = lock(&shared(app)).local.clone();
     if let Some(service) = service {
-        std::thread::spawn(move || { let _ = service.clear_detail_cache(); });
+        std::thread::spawn(move || {
+            let _ = service.clear_detail_cache();
+        });
     }
 }
 
@@ -440,7 +452,7 @@ pub(crate) async fn forget_connection(
             .connection
             .credential_ref
             .clone()
-            .unwrap_or_else(|| connection::credential_reference());
+            .unwrap_or_else(connection::credential_reference);
         let previous_key = remote::load_key(&reference).ok();
         remote::forget_key(&reference)?;
         config.connection.mode = "local".into();

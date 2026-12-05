@@ -129,6 +129,7 @@ impl App {
             magpie_host: config.magpie_host.clone(),
             cache_dir: config.data_dir.join("cache"),
             include_unassociated: true,
+            history_scan_bytes: None,
         });
         let (current, _) = watch::channel(Arc::new(Value::Null));
         let app = Arc::new(Self {
@@ -157,8 +158,14 @@ impl App {
         if self.shutdown.load(Ordering::Acquire) {
             return;
         }
-        let previous_revision = self.current.borrow().get("revision").and_then(Value::as_u64);
-        let Some(snapshot) = self.service.snapshot_if_changed(previous_revision) else { return };
+        let previous_revision = self
+            .current
+            .borrow()
+            .get("revision")
+            .and_then(Value::as_u64);
+        let Some(snapshot) = self.service.snapshot_if_changed(previous_revision) else {
+            return;
+        };
         let revision = snapshot.revision;
         let mut value = serde_json::to_value(snapshot.as_ref()).unwrap_or(Value::Null);
         self.scrub(&mut value);
