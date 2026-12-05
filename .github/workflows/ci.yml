@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend-and-metadata:
+    name: Frontend syntax, tests, and version sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Verify versions, asset queries, icon schema, and LICENSE
+        run: node scripts/check_version_sync.mjs
+
+      - name: Check JavaScript syntax
+        run: |
+          for file in ui/*.js; do
+            echo "Checking $file"
+            node --check "$file"
+          done
+
+      - name: Run frontend Node regression tests
+        run: |
+          for test_file in tests/*.cjs; do
+            echo "Running $test_file"
+            node "$test_file"
+          done
+
+  rust-core-and-server:
+    name: Rust fmt, clippy, and core/server tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust with rustfmt and clippy
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy core and server
+        run: cargo clippy -p magpie-hud-core -p magpie-hud-server --all-targets --locked -- -D warnings
+
+      - name: Test core and server
+        run: |
+          cargo test -p magpie-hud-core --locked
+          cargo test -p magpie-hud-server --locked
+
+  rust-desktop-windows:
+    name: Desktop clippy and tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust with clippy
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --target x86_64-pc-windows-msvc
+          rustup default stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy desktop crate
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Test desktop crate
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked

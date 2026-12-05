@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -29,6 +29,9 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
           rustup default stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
 
       - name: Test shared core on macOS
         run: cargo test -p magpie-hud-core --locked --target aarch64-apple-darwin
@@ -90,17 +93,54 @@ jobs:
           name = f'magpie-hud-{version}-macos-arm64'
           shutil.copy2(dmg, destination / f'{name}.dmg')
           subprocess.run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', str(app), str(destination / f'{name}.app.zip')], check=True)
+          shutil.copy2('LICENSE', destination / 'LICENSE')
           files = sorted(destination.iterdir())
-          (destination / 'SHA256SUMS.txt').write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in files))
+          sums = ''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in files)
+          (destination / 'SHA256SUMS.txt').write_text(sums)
+          (destination / 'SHA256SUMS-macos-arm64.txt').write_text(sums)
           with open(os.environ['GITHUB_ENV'], 'a') as output:
               output.write(f'ARTIFACT_NAME={name}\n')
+              output.write(f'APP_VERSION={version}\n')
+              output.write(f'APP_EXEC={exec_path}\n')
           print('Prepared download artifacts successfully.', flush=True)
           PY
+
+      - name: Smoke test app launch
+        run: |
+          set -e
+          "$APP_EXEC" &
+          APP_PID=$!
+          sleep 4
+          if ! kill -0 "$APP_PID" 2>/dev/null; then
+            echo "App exited prematurely during macOS smoke test"
+            exit 1
+          fi
+          kill "$APP_PID" || true
+          wait "$APP_PID" || true
+          echo "macOS smoke launch succeeded"
 
       - name: Upload app, disk image and checksums
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT_NAME }}
-          path: dist/*
+          path: |
+            dist/*.dmg
+            dist/*.app.zip
+            dist/LICENSE
+            dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish to GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          VER="${APP_VERSION}"
+          CHANGELOG=$(grep -E "^[0-9]{4}-[0-9]{2}-[0-9]{2} \| ${VER} \|" README.md | head -n 1 || true)
+          NOTES=$(printf "## Magpie HUD %s\n\n%s\n\n> **未签名构建提示**：当前 macOS 产物未进行 Developer ID 签名与 Apple 公证，首次打开可能触发 Gatekeeper 拦截。" "$TAG" "${CHANGELOG:-Release $TAG}")
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Magpie HUD $TAG" --notes "$NOTES" || gh release view "$TAG" >/dev/null 2>&1
+          fi
+          gh release upload "$TAG" "dist/${ARTIFACT_NAME}.dmg" "dist/${ARTIFACT_NAME}.app.zip" "dist/LICENSE" "dist/SHA256SUMS-macos-arm64.txt" --clobber

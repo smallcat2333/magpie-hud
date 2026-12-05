@@ -7,13 +7,13 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
-    name: Windows x64 executable
+    name: Windows x64 executable and NSIS installer
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       CARGO_TERM_COLOR: always
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-ci
@@ -27,30 +27,74 @@ jobs:
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
           rustup default stable
 
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
       - name: Test shared core
         run: cargo test -p magpie-hud-core --locked --target x86_64-pc-windows-msvc
 
       - name: Test desktop
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked --target x86_64-pc-windows-msvc
 
-      - name: Build executable
-        run: cargo build --manifest-path src-tauri/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version '2.12.3' --locked
+
+      - name: Build executable and NSIS installer
+        run: cargo tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis -- --locked
 
       - name: Prepare download
         shell: pwsh
         run: |
           $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          $name = "magpie-hud-$version-windows-x64.exe"
+          $exeName = "magpie-hud-$version-windows-x64.exe"
+          $nsisName = "magpie-hud-$version-windows-x64-setup.exe"
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Copy-Item "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/magpie-hud.exe" "dist/$name"
-          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $name" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          Copy-Item "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/magpie-hud.exe" "dist/$exeName"
+          $nsis = Get-ChildItem "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "NSIS installer not found under release/bundle/nsis" }
+          Copy-Item $nsis.FullName "dist/$nsisName"
+          Copy-Item "LICENSE" "dist/LICENSE"
+          $files = @($exeName, $nsisName, "LICENSE")
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $f"
+          }
+          $lines | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          Copy-Item "dist/SHA256SUMS.txt" "dist/SHA256SUMS-windows-x64.txt"
           "ARTIFACT_NAME=magpie-hud-$version-windows-x64" >> $env:GITHUB_ENV
+          "APP_VERSION=$version" >> $env:GITHUB_ENV
 
-      - name: Upload executable and checksum
+      - name: Upload executable, installer, license and checksum
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT_NAME }}
-          path: dist/*
+          path: |
+            dist/magpie-hud-*.exe
+            dist/LICENSE
+            dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish to GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = "$env:APP_VERSION"
+          $escaped = [regex]::Escape($ver)
+          $changelog = (Get-Content README.md | Where-Object { $_ -match "^\d{4}-\d{2}-\d{2}\s*\|\s*$escaped\s*\|" } | Select-Object -First 1)
+          $notes = @(
+            "## Magpie HUD $tag"
+            ""
+            $(if ($changelog) { $changelog } else { "Release $tag" })
+            ""
+            "> **未签名构建提示**：当前 Windows 产物未进行代码签名，首次运行可能触发 SmartScreen 提示；macOS 产物未签名/未公证，可能触发 Gatekeeper 拦截。"
+          ) -join "`n"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "Magpie HUD $tag" --notes $notes
+            if ($LASTEXITCODE -ne 0) { gh release view $tag *> $null }
+          }
+          gh release upload $tag "dist/magpie-hud-$ver-windows-x64.exe" "dist/magpie-hud-$ver-windows-x64-setup.exe" "dist/LICENSE" "dist/SHA256SUMS-windows-x64.txt" --clobber
