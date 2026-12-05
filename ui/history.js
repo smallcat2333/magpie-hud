@@ -394,8 +394,15 @@
     status.hidden = !status.textContent;
     const range = data.startDate && data.endDate ? `${data.startDate} — ${data.endDate}` : '最近 7 天';
     const requests = groups.reduce((sum, group) => sum + (group.requests || []).length, 0);
-    coverage.textContent = `${range} · ${groups.length} 组 ${requests} 次请求${data.byteLimited ? ' · 仅扫描末尾 4 MiB' : ''}${data.rowLimited ? ' · 还有更早记录' : ''}`;
-    coverage.title = `一行一组用户输入，×N 为组内请求数。Token 为最终日志条目；重试中间计费未合计。扫描 ${number(data.bytesScanned)} 字节。轮次仅在近期 trace 保留时可用，无记录的请求各自成组。`;
+    const budgetMb = Math.max(1, Math.round((Number(data.scanBudgetBytes) || 4 * 1024 * 1024) / (1024 * 1024)));
+    const coveredRange = data.coveredStartDate && data.coveredEndDate
+      ? (data.coveredStartDate === data.coveredEndDate ? data.coveredStartDate : `${data.coveredStartDate} — ${data.coveredEndDate}`)
+      : '';
+    const limitNote = data.byteLimited
+      ? ` · 仅扫末尾 ${budgetMb} MiB${coveredRange ? `（实际覆盖 ${coveredRange}）` : ''}`
+      : '';
+    coverage.textContent = `${range} · ${groups.length} 组 ${requests} 次请求${limitNote}${data.rowLimited ? ' · 还有更早记录' : ''}`;
+    coverage.title = `一行一组用户输入，×N 为组内请求数。Token 为最终日志条目（in + out + cache_read，不含 cache_write）；handed_on 重试中间尝试不计为独立请求。扫描 ${number(data.bytesScanned)} 字节。轮次仅在近期 trace 保留时可用，无记录的请求各自成组。`;
     more.hidden = !data.rowLimited || view.limit >= 200;
   }
 

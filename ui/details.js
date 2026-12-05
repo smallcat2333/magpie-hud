@@ -363,7 +363,7 @@
     const capacity=Math.max(8,Math.floor(w/12));
     if(!data.datasetId && view==='trend' && bins.length>capacity) {
       const span=Math.ceil(bins.length/capacity); plotted=[];
-      for(let i=0;i<bins.length;i+=span) {const part=bins.slice(i,i+span), rows=part.flatMap(b=>b.rows);plotted.push({key:part[0].key,label:`${part[0].label} — ${part.at(-1).label}`,rows,stats:aggregate(rows,viewCosts)});}
+      for(let i=0;i<bins.length;i+=span) {const part=bins.slice(i,i+span), rows=part.flatMap(b=>b.rows);plotted.push({key:part[0].key,label:`${part[0].label} — ${part[part.length-1].label}`,rows,stats:aggregate(rows,viewCosts)});}
     } else if(view!=='trend') plotted=bins.slice(0,16);
     const values=plotted.map(b=>metricValue(b.stats));
     const max=Math.max(0,...values.filter(v=>Number.isFinite(v)));

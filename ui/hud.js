@@ -73,7 +73,7 @@
 
   /** 按实际模型族选择随应用打包的图标，未知模型显示中性符号。 */
   function modelIcon(model) {
-    const name = model.toLowerCase();
+    const name = String(model || '').toLowerCase();
     const families = [
       ['typesafe', /(?:^|\/)jev(?:[-/]|$)|typesafe/],
       ['feishu', /feishu|lark|飞书/],
@@ -144,6 +144,7 @@
       ['grok', /grok/],
       ['gemini-color', /gemini/],
       ['deepseek-color', /deepseek/],
+      ['magpie', /magpie|^group\//],
     ];
     const match = families.find(([, pattern]) => pattern.test(name));
     return match ? match[0] : null;
@@ -193,7 +194,7 @@
     button.className = `route-card ${confirmedState(card.state)}${selectedCard === card.id ? ' selected' : ''}`;
     button.dataset.cardId = card.id;
     button.dataset.current = String(Boolean(card.current) && !linkStale());
-    button.setAttribute('role', 'listitem');
+    button.setAttribute('aria-pressed', String(selectedCard === card.id));
     const [symbol, state, status] = statusInfo(card);
     button.dataset.status = status;
     const tooltip = `${maskAccount(card.account)}\n${session.label}: ${session.id || '日志未提供会话 ID'}\n${card.model} · ${card.effort}\n${card.time} · ${card.detail}${card.error ? `\n${card.error}` : ''}`;
@@ -202,7 +203,9 @@
     const icon = document.createElement('span');
     icon.className = 'model-icon';
     const selecting = isLiveState(card.state) && card.account === '正在选择账号';
-    const family = modelIcon(card.model) || (/feishu|lark|飞书/i.test(card.provider || '') ? 'feishu' : null);
+    const family = modelIcon(card.model)
+      || (/feishu|lark|飞书/i.test(card.provider || '') ? 'feishu' : null)
+      || (/magpie/i.test(`${card.provider || ''} ${card.account || ''}`) ? 'magpie' : null);
     if (family) {
       const image = document.createElement('img');
       image.src = `icons/${family}.svg`;
@@ -636,7 +639,7 @@
   function renderStats(stats, scope, costError = snapshot.costError, historical = false) {
     const tokens = compact(stats.tokens);
     text('request-count', `${stats.requests} 次请求`);
-    metric('tokens-metric', 'daily-tokens', tokens, `Token · ${scope}\n当日 ${stats.tokens.toLocaleString('zh-CN')} Token；输入 + 输出 + 缓存读取，不含内部分类调用。`);
+    metric('tokens-metric', 'daily-tokens', tokens, `Token · ${scope}\n当日 ${stats.tokens.toLocaleString('zh-CN')} Token；输入 + 输出 + 缓存读取（不含 cache_write 重复叠加与内部分类调用，含重试中间计费 Token）。`);
     text('cost-status', costError ? (stats.cost == null ? '未读取' : '旧读数') : '');
     text('cost-unit', stats.cost == null ? '' : 'USD');
     text('cost-coverage', stats.cost == null ? (stats.unpricedRequests ? `${stats.unpricedRequests} 条未定价` : '等待 Magpie 费用') : `${stats.pricedRequests} 条已定价${stats.unpricedRequests ? ` · ${stats.unpricedRequests} 条未定价` : ''}${costError ? ' · 旧读数' : ''}`);
@@ -646,9 +649,9 @@
       `TPS · ${scope}\n${Number.isFinite(stats.tokensPerSecond) ? `${stats.tokensPerSecond.toFixed(3)} tok/s\n` : ''}${historical ? '所选日期全部有效请求' : sessionSpeedScope(scope)}加权输出速度 = Σ输出 Token / Σ(总耗时 − 首字耗时)；${stats.speedSamples} 条有效记录，不包含等待首字的时间。`);
     const cache = stats.cacheHitRate;
     metric('cache-metric', 'daily-cache', Number.isFinite(cache) ? `${(cache * 100).toFixed(1)}%` : '—',
-      `缓存命中率 · ${scope}\n${Number.isFinite(cache) ? `${(cache * 100).toFixed(3)}%` : '暂无有效缓存输入'}\n缓存读取 Token / (输入 Token + 缓存读取 Token)，按完成请求加权；不含输出与内部分类调用。`);
+      `缓存命中率 · ${scope}\n${Number.isFinite(cache) ? `${(cache * 100).toFixed(3)}%` : '暂无有效缓存输入'}\n缓存读取 Token / (输入 Token + 缓存读取 Token)，按完成请求加权；不含输出、cache_write 与内部分类调用。`);
     metric('calls-metric', 'daily-calls', String(stats.requests),
-      `调用次数 · ${scope}\n当日 ${stats.requests} 次已结束调用，含主会话和子 Agent，不含内部分类调用。`);
+      `调用次数 · ${scope}\n当日 ${stats.requests} 次最终请求，含主会话和子 Agent，与模型图/履历一致，不含内部分类与 handed_on 中间重试。`);
     const average = stats.costPerCall;
     metric('average-metric', 'daily-average', callCost(average), `单次调用费用 · ${scope}\n${Number.isFinite(average)
       ? `$${average.toFixed(8)} USD / 次 = Magpie 费用 / ${stats.pricedRequests} 次已定价调用（含内部分类），不计未定价调用。${costError ? '\n费用为旧读数' : ''}`
@@ -797,9 +800,17 @@
     agentOptions.style.maxHeight = `${Math.max(40, innerHeight - bounds.bottom - 13)}px`;
   }
 
+  function setActiveAgentOption(option) {
+    if (!option) return;
+    [...agentOptions.children].forEach(item => { item.tabIndex = item === option ? 0 : -1; });
+    if (option.id) agentSelector.setAttribute('aria-activedescendant', option.id);
+    option.focus();
+  }
+
   function closeAgentOptions(restoreFocus = false) {
     agentOptions.hidden = true;
     agentSelector.setAttribute('aria-expanded', 'false');
+    agentSelector.removeAttribute('aria-activedescendant');
     if (restoreFocus) agentSelector.focus();
   }
 
@@ -808,7 +819,8 @@
     agentOptions.hidden = false;
     agentSelector.setAttribute('aria-expanded', 'true');
     positionAgentOptions();
-    agentOptions.querySelector('[aria-selected="true"]').focus();
+    const selected = agentOptions.querySelector('[aria-selected="true"]') || agentOptions.firstElementChild;
+    setActiveAgentOption(selected);
   }
 
   function chooseAgent(agent) {
@@ -884,29 +896,50 @@
     });
     const entries = [];
     const readings = [];
-    for (const [key, { card, models }] of accounts) {
-      const candidates = (snapshot.quotas || []).filter(quota =>
-        quota.provider.toLowerCase() === card.provider.toLowerCase() &&
-        (quota.user ? quota.user === card.account
-          : quota.kind === 'balance' && quota.name === card.account
-            || quota.kind === 'plan' && quota.provider === 'opencode-go' && card.account === 'opencode.ai'));
-      if (candidates.length !== 1) continue;
-      const quota = candidates[0];
+    const shown = new Set();
+    const usedKeys = new Set();
+    const uniqueKey = base => {
+      if (!usedKeys.has(base)) { usedKeys.add(base); return base; }
+      let index = 2;
+      while (usedKeys.has(`${base}#${index}`)) index += 1;
+      const nextKey = `${base}#${index}`;
+      usedKeys.add(nextKey);
+      return nextKey;
+    };
+    const pushQuota = (key, card, models, quota) => {
+      if (shown.has(quota)) return;
+      shown.add(quota);
       const read = quota.readAt || quota.asOf;
       if (read && !Number.isNaN(Date.parse(read))) readings.push(new Date(read));
       const windows = quota.windows.length ? [...quota.windows].sort((a, b) => windowRank(a) - windowRank(b)) : [null];
-      entries.push({ key, card, models, quota, windows });
+      entries.push({ key: uniqueKey(key), card, models, quota, windows });
+    };
+    for (const [key, { card, models }] of accounts) {
+      const providerLower = card.provider.toLowerCase();
+      const candidates = (snapshot.quotas || []).filter(quota =>
+        quota.provider.toLowerCase() === providerLower &&
+        (quota.user ? quota.user === card.account
+          : quota.kind === 'balance' && quota.name === card.account
+            || quota.kind === 'plan' && quota.provider === 'opencode-go' && card.account === 'opencode.ai'));
+      if (candidates.length === 1) {
+        pushQuota(key, card, models, candidates[0]);
+        continue;
+      }
+      if (!candidates.length && providerLower) {
+        const prefix = `${providerLower}/`;
+        for (const quota of snapshot.quotas || []) {
+          if (!quota.provider.toLowerCase().startsWith(prefix)) continue;
+          const account = quota.user || quota.name || quota.provider;
+          const subKey = JSON.stringify([quota.provider.toLowerCase(), account, quota.name]);
+          pushQuota(subKey, { provider: quota.provider, account }, models, quota);
+        }
+      }
     }
     if (byId('quota-scope').value === 'all') {
-      const shown = new Set(entries.map(entry => entry.quota));
       for (const quota of snapshot.quotas || []) {
-        if (shown.has(quota)) continue;
         const account = quota.user || quota.name || quota.provider;
         const key = JSON.stringify([quota.provider.toLowerCase(), account, quota.name]);
-        const read = quota.readAt || quota.asOf;
-        if (read && !Number.isNaN(Date.parse(read))) readings.push(new Date(read));
-        entries.push({ key, card: { provider: quota.provider, account }, models: new Set(), quota,
-          windows: quota.windows.length ? [...quota.windows].sort((a, b) => windowRank(a) - windowRank(b)) : [null] });
+        pushQuota(key, { provider: quota.provider, account }, new Set(), quota);
       }
     }
     const orderKey = entries.map(entry => entry.key).join('\n');
@@ -980,7 +1013,7 @@
     const index = phase < 20_000 ? 0 : 1 + Math.floor((phase - 20_000) / 5_000);
     const span = windows[index];
     const name = span?.name || '额度';
-    const zcodeWindow = view.entry.quota.provider.toLowerCase() === 'zcode'
+    const zcodeWindow = /(?:^|\/)zcode$/i.test(view.entry.quota.provider)
       ? name.match(/^ZCode\s+(.+?)\s*[·•]\s*(.+)$/i) : null;
     const windowName = zcodeWindow ? `${zcodeWindow[1].replace(/\s+Dev Day$/i, '').replace(/\s+Plan$/i, '')} · ${zcodeWindow[2].replace(/^GLM-/i, '').replace(/-Flash$/i, 'F')}`
       : /^5\s*(hours?|h)$/i.test(name) ? '5h'
@@ -1045,14 +1078,22 @@
 
   /** 额度使用供应商品牌，不根据供应商背后的模型猜测图标。 */
   function quotaIcon(provider) {
-    const name = provider.toLowerCase().replace(/[-_\s]/g, '');
-    if (['codex', 'chatgpt', 'chatgptapi', 'openai'].includes(name)) return 'openai';
-    if (name.startsWith('workbuddy')) return 'workbuddy-color';
-    if (name === 'grok') return 'xai';
-    if (name === 'gemini') return 'geminicli-color';
-    if (name === 'copilot') return 'githubcopilot';
-    if (name === 'zcode') return 'zcode';
-    return modelIcon(provider);
+    const raw = String(provider || '').trim();
+    const leaf = raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw;
+    const resolve = value => {
+      const name = value.toLowerCase().replace(/[-_\s]/g, '');
+      if (['codex', 'chatgpt', 'chatgptapi', 'openai'].includes(name)) return 'openai';
+      if (name.startsWith('workbuddy')) return 'workbuddy-color';
+      if (name === 'grok') return 'xai';
+      if (name === 'gemini') return 'geminicli-color';
+      if (name === 'copilot') return 'githubcopilot';
+      if (name === 'zcode') return 'zcode';
+      return null;
+    };
+    const direct = resolve(leaf) || (leaf !== raw ? modelIcon(leaf) : null);
+    if (direct) return direct;
+    if (raw.toLowerCase().includes('magpie')) return 'magpie';
+    return resolve(raw) || modelIcon(raw);
   }
 
   /** 同一窗口的数值和文字共用口径；缺失读数不伪装为零。 */
@@ -1289,7 +1330,7 @@
     } else if (!quota.error && stale) stale.remove();
     if (stale) stale.removeAttribute('title');
     const family = quotaIcon(quota.provider);
-    view.item.dataset.namedWindow = String(quota.provider.toLowerCase() === 'zcode');
+    view.item.dataset.namedWindow = String(/(?:^|\/)zcode$/i.test(quota.provider));
     const iconPath = family ? `icons/${family}.${family === 'zcode' ? 'png' : 'svg'}` : '';
     if (family && view.image.getAttribute('src') !== iconPath) view.image.src = iconPath;
     view.image.hidden = !family;
@@ -1425,6 +1466,7 @@
     sessions.forEach(item => {
       const group = document.createElement('div');
       group.className = 'session-group';
+      group.setAttribute('role', 'listitem');
       group.dataset.sessionId = item.id;
       const children = subagentsForView(item, Boolean(session));
       const card = primaryCard(item);
@@ -1453,7 +1495,10 @@
     if (!session && hud.dataset.layout === 'wide') {
       const available = byId('route-area').clientHeight;
       while (sessions.length > 1 && routeList.scrollHeight > available) {
-        const index = sessions.findLastIndex(item => !sessionIsActive(item));
+        let index = -1;
+        for (let i = sessions.length - 1; i >= 0; i -= 1) {
+          if (!sessionIsActive(sessions[i])) { index = i; break; }
+        }
         if (index < 0) break;
         const [removed] = sessions.splice(index, 1);
         const group = [...routeList.children].find(element => element.dataset.sessionId === removed.id);
@@ -1954,8 +1999,8 @@
       if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
         event.preventDefault();
         openAgentOptions();
-        if (event.key === 'Home') agentOptions.firstElementChild?.focus();
-        if (event.key === 'End') agentOptions.lastElementChild?.focus();
+        if (event.key === 'Home') setActiveAgentOption(agentOptions.firstElementChild);
+        if (event.key === 'End') setActiveAgentOption(agentOptions.lastElementChild);
       }
     });
     agentOptions.addEventListener('click', event => {
@@ -1966,11 +2011,15 @@
       const options = [...agentOptions.children];
       const index = options.indexOf(document.activeElement);
       if (event.key === 'Escape') { event.preventDefault(); closeAgentOptions(true); }
+      else if (event.key === 'Enter' || event.key === ' ') {
+        const option = options[index];
+        if (option) { event.preventDefault(); chooseAgent(option.dataset.agent); }
+      }
       else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
         event.preventDefault();
         const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1
           : Math.max(0, Math.min(options.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)));
-        options[next]?.focus();
+        setActiveAgentOption(options[next]);
       }
     });
     document.addEventListener('pointerdown', event => {
@@ -2086,9 +2135,9 @@
     const element = byId(`${metric}-metric`);
     element.addEventListener('dblclick', () => openDetails(metric));
     element.addEventListener('keydown', event => {
-      if (event.key === 'Enter') { event.preventDefault(); openDetails(metric); }
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openDetails(metric); }
     });
-    element.setAttribute('aria-description', '双击或按 Enter 打开用量详情');
+    element.setAttribute('aria-description', '双击或按 Enter/空格 打开用量详情');
   });
 
   window.addEventListener('hud-stats-view', event => {

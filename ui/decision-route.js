@@ -32,10 +32,13 @@
   const ended = view => ['success', 'failed', 'cancelled'].includes(view.state);
   const scopeKey = view => JSON.stringify([view.session, view.subagentId || null]);
 
+  function lastOf(list) {
+    return list && list.length ? list[list.length - 1] : undefined;
+  }
   function icon(rule, model) {
     const held = rule?.state === 'held';
     const classifier = model || rule?.classifier;
-    const family = classifier && window.hudModelIcon?.(classifier.split('/').at(-1));
+    const family = classifier && (window.hudModelIcon?.(lastOf(classifier.split('/'))) || window.hudModelIcon?.(classifier));
     const element = node('span', 'decision-origin');
     element.dataset.origin = held ? 'reused' : classifier ? 'model' : 'unrecorded';
     const label = held ? '沿用轮初判定' : classifier ? `模型：${classifier}` : '判定模型未记录';
@@ -118,7 +121,7 @@
   }
   function decisionLabel(rule) {
     if (!rule) return '';
-    const model = (rule.classifier || '').split('/').at(-1);
+    const model = lastOf((rule.classifier || '').split('/'));
     if (rule.state === 'held') return model ? `沿用 ${model}` : '沿用轮初';
     if (rule.state === 'missing') return '轮初判定缺失';
     if (model) return rule.cached ? `${model} · 缓存` : model;
@@ -127,7 +130,7 @@
   function buildParts(view) {
     const recorded = Array.isArray(view.stages) ? view.stages : [];
     const attempts = !view.turnOpeningMissing && Array.isArray(view.attempts) ? view.attempts : [];
-    const actualChain = attempts.at(-1)?.groupChain || [];
+    const actualChain = lastOf(attempts)?.groupChain || [];
     const stages = actualChain.length ? actualChain.map((group, index) => {
       const evidence = recorded.find(stage => group.id && stage.group?.id === group.id
         || !group.id && group.ref && stage.group?.ref === group.ref);
@@ -167,7 +170,7 @@
     if (stages.length) {
       parts.push(stageNode(stages[0], 0));
       if (stages.length > 2 && capacity >= 5) parts.push(step('stage:fold', `另 ${stages.length - 2} 级`, '有序子组', '中间组路径', stages.slice(1, -1).flatMap(stage => [stage.group?.name || '组名未记录', ...ruleLines(stage.rule)]), null, '', 'fold'));
-      if (stages.length > 1) parts.push(stageNode(stages.at(-1), stages.length - 1));
+      if (stages.length > 1) parts.push(stageNode(lastOf(stages), stages.length - 1));
     } else parts.push(step('stage:unknown', '路径未记录', '等待路由证据', '路由过程未记录', ['此请求没有可用的组路径记录'], null, '', 'group'));
     const room = Math.max(1, capacity - parts.length);
     const visible = attempts.slice(-Math.min(2, room));
@@ -271,8 +274,9 @@
     return session ? { session, subagent: card.dataset.subagentId || null, label: card.dataset.historyLabel || '未命名会话' } : null;
   }
   function previewDecision(scope) {
-    return [...known.values()].filter(item => item.session === scope.session && (item.subagentId || null) === scope.subagent)
-      .sort((a, b) => (a.startedMs || 0) - (b.startedMs || 0) || a.id.localeCompare(b.id)).at(-1);
+    const matched = [...known.values()].filter(item => item.session === scope.session && (item.subagentId || null) === scope.subagent)
+      .sort((a, b) => (a.startedMs || 0) - (b.startedMs || 0) || a.id.localeCompare(b.id));
+    return lastOf(matched);
   }
   routes.addEventListener('pointerover', event => {
     const card = event.target.closest('.route-card'); if (!card || card.contains(event.relatedTarget)) return;
@@ -352,8 +356,9 @@
     const eligible = decisions.filter(item => item?.id && (allSelected || allowed.has(item.session)));
     latest = new Map(eligible.map(item => [item.id, item]));
     const candidates = eligible.filter(item => item.active !== false).sort((a, b) => (a.startedMs || 0) - (b.startedMs || 0) || a.id.localeCompare(b.id));
-    const candidate = candidates.at(-1) || [...eligible].sort((a, b) =>
-      (a.startedMs || 0) - (b.startedMs || 0) || a.id.localeCompare(b.id)).at(-1);
+    const fallbackSorted = [...eligible].sort((a, b) =>
+      (a.startedMs || 0) - (b.startedMs || 0) || a.id.localeCompare(b.id));
+    const candidate = lastOf(candidates) || lastOf(fallbackSorted);
     if (current && !allSelected && !allowed.has(current.session)) { current = null; pending = null; clearTimeout(timer); }
     if (current) current = known.get(current.id) || { ...current, state: ended(current) ? current.state : 'unknown', active: false };
     if (!current) {

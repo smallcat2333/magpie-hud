@@ -67,7 +67,7 @@
 .hud[data-layout] .quota-window{grid-template-columns:2em minmax(0,1fr) 32px}
 .hud[data-layout] .quota-item[data-balance-only="true"] .quota-window{grid-template-columns:2em minmax(0,1fr)}
 .quota-item[data-balance-only="true"] .quota-window strong{min-width:0;overflow:hidden;text-overflow:ellipsis;text-align:left}
-.quota-meta:has(.quota-stale){grid-template-columns:minmax(0,1fr) auto auto}
+.quota-item[data-stale="true"] .quota-meta{grid-template-columns:minmax(0,1fr) auto auto}
 /* 细线对比周期时间与已用比例，伸出色条上下各 2px。 */
 .quota-track{position:relative;overflow:visible}
 .quota-fill{border-radius:4px;max-width:100%;transition:background-color 480ms ease}
@@ -170,8 +170,8 @@
 .metric-digit-new{display:inline-block;line-height:inherit}
 .metric-readable{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .motion-exit{contain:layout style;pointer-events:none!important}
-/* 状态流动保持原速；减少动态效果只关闭入场强调，不改变持续状态动画的节奏。 */
-@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}.quota-fill,.quota-time-marker{transition:none}}
+/* 减少动态效果时停止持续连线流动与加载旋转，以静态虚线保留活跃状态区分。 */
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}.quota-fill,.quota-time-marker{transition:none}.branch.running,.branch.waiting,.route-active.flowing,.request-spinner{animation:none!important}.branch.running,.branch.waiting,.route-active.flowing{stroke-dasharray:4 4}}
 /* Agent 菜单用小图标保留身份，窄窗将筛选与窗口按钮放在第二行。 */
 .agent-select{display:flex;align-items:center;gap:6px;flex:0 1 182px;min-width:94px;max-width:182px;height:28px;padding:0 7px;border:1px solid #555761;border-radius:5px;background:var(--raised);font-size:11px;text-align:left}
 .agent-caption{color:var(--muted);flex-shrink:0}.agent-value{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.agent-arrow{margin-left:auto;color:var(--muted)}

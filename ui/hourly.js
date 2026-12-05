@@ -179,7 +179,7 @@
         // 新整点从已有末端延伸，不清空历史线段或重新描线。
         if (nextPoints.length >= oldPoints.length && oldPoints.length) {
           const from = nextPoints.map((point, index) => index < oldPoints.length - 1 ? point
-            : `${point[0]}${oldPoints.at(-1).slice(1)}`).join(' ');
+            : `${point[0]}${oldPoints[oldPoints.length - 1].slice(1)}`).join(' ');
           if (nextPoints.every((point, index) => index >= oldPoints.length || point[0] === oldPoints[index][0])) {
             window.hudMotion.animate(line, [{ d: `path("${from}")` }, { d: `path("${line.getAttribute('d')}")` }], 480);
           }

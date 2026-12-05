@@ -146,17 +146,23 @@
   }
   function updateSpace() {
     layoutFrame = 0;
-    const forceShow = innerHeight > 900;
+    const wide = document.getElementById('hud').dataset.layout === 'wide';
+    const style = getComputedStyle(sidebar);
+    const gap = parseFloat(style.rowGap) || 0;
+    const paddingBottom = parseFloat(style.paddingBottom) || 0;
+    const sidebarBottom = sidebar.getBoundingClientRect().bottom;
+    const quotaRect = quota.getBoundingClientRect();
+    const combined = sidebarBottom - quotaRect.top - paddingBottom;
+    const reserved = sidebar.dataset.modelUsageReserved === 'true';
+    const forceShow = innerHeight > 900 || (wide && combined >= (reserved ? 245 : 260));
     sidebar.dataset.modelUsageReserved = String(forceShow);
-    if (!forceShow && document.getElementById('hud').dataset.layout !== 'wide') {
+    if (!forceShow && !wide) {
       section.hidden = true;
       closeTooltip();
       return;
     }
-    const style = getComputedStyle(sidebar);
-    const gap = parseFloat(style.rowGap) || 0;
-    const available = sidebar.getBoundingClientRect().bottom - quota.getBoundingClientRect().bottom - gap - (parseFloat(style.paddingBottom) || 0);
-    // 高于 900px 必须显示；较矮窗口仍按剩余空间判断。
+    const available = sidebarBottom - quotaRect.bottom - gap - paddingBottom;
+    // 预留模式必须显示（额度区内部滚动）；较矮窗口仍按剩余空间判断。
     const show = forceShow || (section.hidden ? available >= 180 : available >= 170);
     if (section.hidden === show) {
       section.hidden = !show;
