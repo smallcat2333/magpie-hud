@@ -1,8 +1,5 @@
-//! 枚举 Windows 显示器的物理像素工作区，排除任务栏；不以整屏边界冒充可用区域。
-
 use crate::placement::PhysicalRect;
 
-/// 枚举全部工作区。回调只复制 GetMonitorInfoW 的 rcWork，不修改系统布局。
 pub fn work_areas() -> Vec<PhysicalRect> {
     #[cfg(windows)]
     {
@@ -12,7 +9,7 @@ pub fn work_areas() -> Vec<PhysicalRect> {
             EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
         };
         let mut output = Vec::new();
-        /// 把一块显示器的真实工作区写入枚举器持有的向量。
+
         unsafe extern "system" fn callback(
             monitor: HMONITOR,
             _: HDC,

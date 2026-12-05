@@ -1,7 +1,5 @@
 'use strict';
 
-// 页面只通过 HudData 取数。桌面壳的 invoke 仍进 Tauri；浏览器走同源 /api/v1。
-// 壳操作（拖动、缩放、置顶、隐藏、关闭、打开详情窗）不经过这里。
 (() => {
   const shell = Boolean(window.__TAURI__?.core?.invoke);
   const preview = !shell && new URLSearchParams(location.search).get('preview') === '1';
@@ -18,8 +16,7 @@
   let capabilities = null;
   let serverToday = '';
   let serverTimeZone = '';
-  // serverNow 是后端采集时刻（RFC3339/毫秒），用于校准客户端时钟偏差；
-  // 缺省按实时 Date.now，偏差只在远端返回后生效。
+
   let serverNowOffset = 0;
   let serverNowKnown = false;
   let stale = false;
@@ -49,8 +46,6 @@
     return serverToday;
   }
 
-  // 服务器时钟校准：远端收集时刻与本地接收时刻相减，作为客户端时钟偏差。
-  // 只接受有限时间戳；无效值不改变既有校准。
   function noteServerNow(value) {
     let stamp = null;
     if (typeof value === 'number' && Number.isFinite(value)) stamp = value;
@@ -59,14 +54,14 @@
       if (Number.isFinite(parsed)) stamp = parsed;
     }
     if (stamp === null) return;
-    // 服务器时间戳减去本地接收时刻，得到本地相对服务器的偏移。
+
     serverNowOffset = stamp - Date.now();
     serverNowKnown = true;
   }
 
   function noteClockSource(payload) {
     if (!payload || typeof payload !== 'object') return;
-    // 支持多种字段名；capabilities 与快照信封都可能携带采集时刻。
+
     for (const key of ['serverNow', 'serverTime', 'now', 'collectedAt', 'time']) {
       if (payload[key] !== undefined) { noteServerNow(payload[key]); break; }
     }
@@ -102,7 +97,6 @@
     emit('stale', value);
   }
 
-  // 桌面连接或浏览器实例变化时递增 generation，在途查询不得再写回。
   function noteSource(payload, force = false) {
     const body = payload && typeof payload === 'object' ? payload : {};
     const known = ['instanceId', 'bootId', 'mode', 'remoteUrl'].some(key => body[key] != null && String(body[key]) !== '');
@@ -126,7 +120,6 @@
     });
   }
 
-  // 先按 instanceId/bootId 分代，再按 revision 丢掉重复和更旧的信封。
   function deliver(env, notify) {
     if (!env || typeof env !== 'object' || !env.snapshot || typeof env.snapshot !== 'object') return false;
     const instanceId = env.instanceId == null ? '' : String(env.instanceId);
@@ -144,7 +137,7 @@
       lastRevision = rev;
     }
     envelope = env;
-    // 信封自己的 serverNow/collectedAt 比快照内部字段更可靠。
+
     if (typeof env.timezone === 'string' && env.timezone) serverTimeZone = env.timezone;
     noteClockSource(env);
     noteSnapshotDate(env.snapshot);
@@ -193,7 +186,7 @@
 
   function browserInvoke(command, args) {
     if (!/^[a-z][a-z0-9_]*$/.test(command)) throw fail('未知查询');
-    // 浏览器走分页概览；旧版服务端没有该命令时给出明确升级提示。
+
     const mapped = command === 'query_usage_details' ? 'query_usage_details_overview' : command;
     return postJson(`/api/v1/query/${mapped}`, args ?? {}).catch(error => {
       if (mapped !== command && /未知查询/.test(String(error?.message || ''))) {
@@ -275,7 +268,7 @@
         if (es === stream) es = null;
         await requireLogin();
       }
-    } catch { /* 断线保留已有数据，事件源会自行重连。 */ }
+    } catch {   }
   }
 
   function ensureLoginForm() {
@@ -424,7 +417,7 @@
       const state = await desktopInvoke('startup_state');
       noteDesktopState(state);
       if (state?.snapshot) emit('route-update', state.snapshot);
-    } catch { /* 后端随后的 route-update 仍会补上。 */ }
+    } catch {   }
   }
 
   async function serverTodayValue() {
@@ -541,7 +534,7 @@
     noteToday,
     serverToday: serverTodayValue,
     timeZone() { return serverTimeZone; },
-    // 校准后的服务器毫秒时刻；未知服务器时间时等于 Date.now()。
+
     now,
     get serverNowKnown() { return serverNowKnown; },
     connectionError() { return connectionError; },

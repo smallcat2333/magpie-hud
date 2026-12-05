@@ -1,4 +1,3 @@
-//! 独立详情查询：本地账本统计配对网关逐请求定价，不占用实时游标。
 use crate::{live, usage};
 use chrono::{DateTime, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
@@ -80,7 +79,6 @@ pub fn parse_range(start: &str, end: &str) -> Result<(NaiveDate, NaiveDate), Str
     Ok((a, b))
 }
 
-/// 与前端一致的筛选条件；空集合表示不限制。按筛选缩小逐请求费用的匹配范围。
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DetailFilters {
@@ -141,7 +139,7 @@ pub fn query_mode(
     if rows.len() > 200_000 {
         return Err("所选范围超过 20 万条请求，请缩小日期范围".into());
     }
-    // 先按筛选缩小行集，费用匹配随之收窄；网关分页从最新往前，已筛选的近期请求可以提前结束扫描。
+
     rows.retain(|row| {
         let account_key = serde_json::to_string(&[&row.provider, &row.account]).unwrap_or_default();
         filters.matches(row, &account_key)
@@ -182,7 +180,6 @@ pub fn query_mode(
     Ok(data)
 }
 
-/// 仅当全部待匹配行共有同一非空字段时下推过滤；多账号仍读取并核对完整集合。
 fn pricing_scope(rows: &[usage::UsageDetailRow]) -> String {
     let Some(first) = rows.first() else {
         return String::new();
@@ -217,7 +214,6 @@ fn pricing_scope(rows: &[usage::UsageDetailRow]) -> String {
     query
 }
 
-/// 只反序列化统计/身份字段，不接收正文、凭据或错误原文。
 #[derive(Deserialize)]
 struct PricePage {
     period: String,
@@ -290,8 +286,6 @@ impl PricedRequest {
     }
 }
 
-/// 分页期间可能新增请求：按精确身份去重，不把重叠页重复收费。
-/// 无法配对、定价冲突或未返回的请求保持未知；不借用会话/模型合计补齐。
 fn match_request_costs<F>(
     rows: &[usage::UsageDetailRow],
     period: &str,
@@ -319,7 +313,7 @@ where
             false,
         );
     }
-    // 缺少子身份的网关行只能匹配唯一候选，不能把某个子请求的费用猜给根请求。
+
     let mut without_child: HashMap<String, Option<&usage::UsageDetailRow>> = HashMap::new();
     for row in rows {
         if let Some(key) = usage::identity_without_subagent(&row.id) {
@@ -354,7 +348,7 @@ where
             warnings.push("逐请求费用分页范围不匹配，该页未采用".into());
             break;
         }
-        // 有界扫描；多留一页容纳读取过程中前端新增的请求。
+
         let limit = *scan_limit.get_or_insert(page.total.saturating_add(500).min(250_000));
         let count = page.rows.len();
         for priced in page.rows {
@@ -379,7 +373,6 @@ where
                     e.insert(Some(priced));
                 }
                 std::collections::hash_map::Entry::Occupied(mut e) => {
-                    // 身份与用量已核对；接口补齐子身份不算价格冲突。
                     if !e
                         .get()
                         .as_ref()
@@ -446,7 +439,7 @@ where
 pub struct ModelCostData {
     pub date: String,
     pub ledger_revision: u64,
-    /// 接口、分页或读取预算出错时，不用这次不完整结果覆盖旧费用。
+
     pub fetch_failed: bool,
     pub rows: Vec<ModelCostRow>,
     pub warnings: Vec<String>,
@@ -463,7 +456,6 @@ pub struct ModelCostRow {
     pub unmatched: u64,
 }
 
-/// 费用只在前端请求时查询回环网关，按原始日志行精确匹配并只返回模型/强度合计。
 pub fn model_costs(
     rows: Vec<usage::UsageDetailRow>,
     host: &str,
@@ -525,7 +517,6 @@ fn summarize_model_costs(
     }
 }
 
-/// 按当前来源、调用方精确匹配后返回小时费用；没有可定价请求的非空小时保持未知。
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HourlyPrice {
@@ -683,7 +674,7 @@ fn parse_cycles(bytes: &[u8]) -> Result<(Vec<Cycle>, bool), String> {
                         .is_some_and(|(before, after)| after > before + 1.0);
                     let nearby = (start - previous.start).abs() <= 10 * 60 * 1000
                         && (end - previous.end).abs() <= 10 * 60 * 1000;
-                    // 相近边界且没有额度回升时视为时间校准；额度回升仍保留为独立重置。
+
                     if same || overlap && !replenished && nearby {
                         previous.start = start;
                         previous.end = end;
@@ -691,7 +682,7 @@ fn parse_cycles(bytes: &[u8]) -> Result<(Vec<Cycle>, bool), String> {
                         previous.remaining = remaining;
                         continue;
                     }
-                    // 迟到的旧周期读数不能再创建一个重叠周期。
+
                     if start < previous.start {
                         continue;
                     }
@@ -853,7 +844,7 @@ mod tests {
         assert!(warnings.is_empty());
         assert_eq!(costs.len(), 1);
         assert_eq!(costs[0].cost, 0.4);
-        // 同页重复不重复计费；同身份不同金额拒绝采用。
+
         let (costs, _) = request_costs(&rows, period, |offset| {
             Ok(PricePage {
                 period: period.into(),

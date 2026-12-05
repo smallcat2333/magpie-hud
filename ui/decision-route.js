@@ -1,6 +1,5 @@
 'use strict';
 
-// 规则段是已记录的有序决策；尝试段只展示实际发生的请求，不模拟内部分类进度。
 (() => {
   const root = document.getElementById('decision-route');
   const heading = document.getElementById('decision-session');
@@ -324,7 +323,7 @@
       if (!item.turnKey) { result.set(item.id, item); continue; }
       let turn = turns.get(item.turnKey);
       if (!turn) turn = { opening: item, latest: item };
-      // 轮初请求可继续补齐自己的尝试；后续工具调用不能覆盖轮初决策。
+
       if (turn.opening.id === item.id || (!item.continuation &&
           (turn.opening.continuation || (item.startedMs || 0) < (turn.opening.startedMs || 0)))) turn.opening = item;
       if (turn.latest.id === item.id || (item.startedMs || 0) > (turn.latest.startedMs || 0)

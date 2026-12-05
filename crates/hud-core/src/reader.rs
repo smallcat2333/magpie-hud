@@ -1,4 +1,3 @@
-//! 日志游标、账本及统计底稿使用独立锁。持有此锁时不得取得 Runtime 锁。
 use crate::{
     tail::LogCursor,
     usage::{RouteSnapshot, UsageLedger},
@@ -18,7 +17,7 @@ struct SnapshotKey {
 pub struct ReadUpdate {
     pub base: Arc<RouteSnapshot>,
     pub error: Option<String>,
-    /// 用量日志缺失；供服务按缺失而不是一般读取错误归类健康通道。
+
     pub missing: bool,
 }
 
@@ -37,7 +36,6 @@ impl LogReader {
         }
     }
 
-    /// Runtime 发布 reader 前已完成首次读取；日期与同锁内账本保持一致。
     pub fn date(&self) -> &str {
         &self.cached.as_ref().expect("日志 reader 尚未初始化").1.date
     }
@@ -112,7 +110,7 @@ mod tests {
         let path = directory.join("usage.jsonl");
         let day = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
         let row = json!({"route_id":1,"t":"2026-11-06T12:00:00","session":"sample","status":200,"in":10,"out":20});
-        // 带本地偏移，避免测试依赖机器时区。
+
         let mut row = row;
         row["t"] = json!(format!(
             "2026-11-06T12:00:00{}",
@@ -124,7 +122,7 @@ mod tests {
         assert_eq!(first.daily.requests, 1);
         let cached = reader.update_for_day(&path, "h", None, day).base;
         assert!(Arc::ptr_eq(&first, &cached));
-        // 重复行及半行都不重建，完整坏行必须更新警告。
+
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
@@ -142,7 +140,7 @@ mod tests {
         writeln!(file).unwrap();
         let bad = reader.update_for_day(&path, "h", None, day).base;
         assert_eq!(bad.state, "warning");
-        // 当日外的旧行仍能更新最早日期，即使 ledger revision 未增长。
+
         let mut old = row.clone();
         old["t"] = json!(format!(
             "2026-11-01T12:00:00{}",

@@ -15,30 +15,25 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
-
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 SW_MINIMIZE = 6
 WM_CLOSE = 0x0010
-
 
 class RECT(ctypes.Structure):
     """物理像素矩形。"""
 
     _fields_ = [(name, wintypes.LONG) for name in ("left", "top", "right", "bottom")]
 
-
 class POINT(ctypes.Structure):
     """屏幕位置。"""
 
     _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
 
-
 class MONITORINFO(ctypes.Structure):
     """显示器和工作区矩形。"""
 
     _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", RECT), ("rcWork", RECT), ("dwFlags", wintypes.DWORD)]
-
 
 def configure_signatures():
     """声明完整句柄签名，并统一为物理坐标。"""
@@ -69,7 +64,6 @@ def configure_signatures():
         function.restype = result
     user32.SetProcessDPIAware()
 
-
 def main_window(pid):
     """只匹配本次启动进程的 Tauri 窗口；启动未就绪时返回 None。"""
     found = []
@@ -91,7 +85,6 @@ def main_window(pid):
         raise AssertionError(f"本进程有多个产品窗口：{found}")
     return found[0] if found else None
 
-
 def wait_for(predicate, timeout, message):
     """等待条件就绪；编程错误不作为暂态吞掉。"""
     deadline = time.monotonic() + timeout
@@ -102,14 +95,12 @@ def wait_for(predicate, timeout, message):
         time.sleep(0.1)
     raise AssertionError(message)
 
-
 def placement(hwnd):
     """读取实际外框，不读取最小化窗口的哨兵位置作历史值。"""
     rectangle = RECT()
     if not user32.GetWindowRect(hwnd, ctypes.byref(rectangle)):
         raise ctypes.WinError(ctypes.get_last_error())
     return {"x": rectangle.left, "y": rectangle.top, "width": rectangle.right - rectangle.left, "height": rectangle.bottom - rectangle.top}
-
 
 def read_window(path):
     """配置写盘期间允许短暂读取失败。"""
@@ -126,7 +117,6 @@ def read_window(path):
     except (OSError, json.JSONDecodeError):
         return None
 
-
 def close_process(process):
     """只关闭本脚本启动的产品窗口，失败时结束同一个子进程。"""
     if process.poll() is not None:
@@ -139,7 +129,6 @@ def close_process(process):
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait(timeout=5)
-
 
 UIA_SCRIPT = r'''param([long]$Hwnd, [string]$Action, [string]$Name)
 $ErrorActionPreference = 'Stop'
@@ -168,7 +157,6 @@ if ($Action -eq 'taskbar') {
 }
 '''
 
-
 def uia(script, hwnd, action, name=""):
     """通过系统辅助功能读取任务栏或点击实际按钮，所有错误都令验证失败。"""
     quote = lambda value: "'" + str(value).replace("'", "''") + "'"
@@ -181,13 +169,12 @@ def uia(script, hwnd, action, name=""):
         raise AssertionError(result.stderr.decode("utf-8", "replace"))
     return json.loads(result.stdout.decode("utf-8-sig"))
 
-
 def menu_action(script, hwnd, name):
     """向本次副本的 WebView 投递鼠标消息，实际打开并点击 HTML 右键菜单。"""
     bounds = placement(hwnd)
     user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, 0x0003)
     user32.SetForegroundWindow(hwnd)
-    time.sleep(1.2)  # 原生窗口可见早于 WebView 完成加载和绑定事件。
+    time.sleep(1.2)
     point = POINT(bounds["x"] + bounds["width"] * 2 // 3, bounds["y"] + min(180, bounds["height"] - 70))
     webview = user32.WindowFromPoint(point)
     assert webview == hwnd or user32.IsChild(hwnd, webview), "右键命中其他窗口，停止操作"
@@ -204,7 +191,6 @@ def menu_action(script, hwnd, name):
     user32.PostMessageW(webview, 0x0201, 1, coordinates)
     time.sleep(0.05)
     user32.PostMessageW(webview, 0x0202, 0, coordinates)
-
 
 def main():
     """验证真正的 release 窗口与菜单，并重启副本核对位置恢复。"""
@@ -252,7 +238,7 @@ def main():
 
         saved = wait_for(moved_saved, 5, "移动缩放后未保存正常位置")
         report["movedAndSaved"] = saved
-        # 不等 250ms 写盘，立即最小化仍须保存刚移动到的位置。
+
         moved["x"] += 23
         moved["y"] += 17
         user32.SetWindowPos(hwnd, None, moved["x"], moved["y"], moved["width"], moved["height"], 0x0014)
@@ -267,7 +253,7 @@ def main():
         restored = placement(hwnd)
         assert all(abs(restored[key] - value) <= 2 for key, value in moved.items()), restored
         report["restoredAfterRestart"] = restored
-        # 最后一次移动之后立即关闭，关闭路径必须同步保存。
+
         moved["x"] += 19
         user32.SetWindowPos(hwnd, None, moved["x"], moved["y"], moved["width"], moved["height"], 0x0014)
         close_process(process)
@@ -294,7 +280,6 @@ def main():
         print(json.dumps(report, ensure_ascii=False))
     finally:
         close_process(process)
-
 
 if __name__ == "__main__":
     configure_signatures()

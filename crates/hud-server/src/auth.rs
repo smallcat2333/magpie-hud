@@ -1,6 +1,3 @@
-//! HUD credentials are independent from Magpie API keys. Only SHA-256 checksums
-//! of 256-bit random secrets are persisted. Revocation is checked on every request
-//! and by open SSE streams; browser sessions never contain the original key.
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

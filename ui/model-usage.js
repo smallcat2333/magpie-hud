@@ -1,6 +1,5 @@
 'use strict';
 
-// 今日账本的模型分布；费用仅在选中该口径时按需查询。
 (() => {
   const section = document.getElementById('model-usage');
   const sidebar = document.querySelector('.sidebar');
@@ -10,7 +9,7 @@
   const table = document.getElementById('model-usage-table-body');
   const tooltip = document.getElementById('model-usage-tooltip');
   const ns = 'http://www.w3.org/2000/svg';
-  // 固定色序：蓝、橙、青绿、紫、玫红、青、柠绿、琥珀、蓝紫、浅粉；灰色仅用于合并项，模型切换口径时保持同色。
+
   const colors = ['#3987e5', '#d95926', '#199e70', '#9085e9', '#d55181', '#4cb8d8', '#a9c93f', '#f4a340', '#b48ef0', '#e58cd0'];
   const effortColors = { low: '#9ccfff', medium: '#8dd7b0', high: '#e6cf89', xhigh: '#f2b17c', max: '#ef97ab', ultra: '#e4acdf', none: '#969aa5' };
   const effortOrder = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
@@ -25,7 +24,7 @@
     if (text !== undefined) element.textContent = text;
     return element;
   };
-  // 模型和强度的 TPS 均用有效输出量 / 生成时长；面积用各自 TPS 的相对比例。
+
   const speed = item => item.generationMs > 0 ? item.outputTokens * 1000 / item.generationMs : null;
   const measure = item => {
     const value = mode === 'cost' ? item.cost : mode === 'speed'
@@ -68,10 +67,10 @@
       addAmounts(getEffort(model, effortLabel(row.effort)), row);
     }
     if (mode === 'cost' && costState.hasData) {
-      // 后端已按会话别名和来源精确筛选，再按模型与强度合计。
+
       for (const row of costState.rows) {
         const name = (row.model || '').trim() || '服务模型未提供';
-        // 费用与账本分开合计，未匹配的数据保留未知覆盖量。
+
         if (!models.has(name)) models.set(name, makeEmpty(name));
         const model = models.get(name);
         const expense = { cost: row.cost, priced: row.priced, unpriced: row.unpriced, unmatched: row.unmatched };
@@ -83,7 +82,7 @@
   }
   function sumModels(items) {
     const result = makeEmpty('其他');
-    // 已合并的组继续展平，悬停时展示每个真实模型及其强度。
+
     result.members = items.flatMap(item => item.members.length ? item.members : [item]);
     for (const item of result.members) {
       addAmounts(result, item);
@@ -97,7 +96,7 @@
     if (!colorsByModel.has(name)) colorsByModel.set(name, colors[colorsByModel.size] || '#696f79');
     return colorsByModel.get(name);
   }
-  // 按面积二分；优先保留每个能单独展示的模型，其余汇入同一个“其他”。
+
   function rectangles(items, x, y, width, height) {
     if (!items.length || width <= 0 || height <= 0) return [];
     if (items.length === 1) return [{ item: items[0], x, y, width, height }];
@@ -110,7 +109,7 @@
     }
     const first = items.slice(0, split), second = items.slice(split);
     const ratio = first.reduce((sum, item) => sum + measure(item), 0) / total;
-    // 最后一条过窄时沿另一方向分割，仍保留精确面积。
+
     let horizontal = width >= height;
     const span = horizontal ? width : height;
     const cross = horizontal ? height : width;
@@ -138,7 +137,7 @@
         const candidate = visible[visible.length - 1];
         smallest = rects.find(rect => rect.item === candidate);
       }
-      // 最后一个小组可能不足 20px，保留真实面积并提供键盘访问。
+
       if (!smallest || visible.length <= 1) return rects;
       visible = visible.filter(item => item !== smallest.item);
       combined.push(smallest.item);
@@ -162,7 +161,7 @@
       return;
     }
     const available = sidebarBottom - quotaRect.bottom - gap - paddingBottom;
-    // 预留模式必须显示（额度区内部滚动）；较矮窗口仍按剩余空间判断。
+
     const show = forceShow || (section.hidden ? available >= 180 : available >= 170);
     if (section.hidden === show) {
       section.hidden = !show;
@@ -227,7 +226,7 @@
       const svg = document.createElementNS(ns, 'svg'); svg.classList.add('model-usage-donut'); svg.setAttribute('viewBox', '0 0 84 84'); svg.setAttribute('aria-hidden', 'true');
       const background = document.createElementNS(ns, 'circle'); background.setAttribute('cx', '42'); background.setAttribute('cy', '42'); background.setAttribute('r', '31'); background.setAttribute('fill', 'none'); background.setAttribute('stroke', '#525862'); background.setAttribute('stroke-width', '10'); svg.append(background);
       const legend = node('div', 'model-usage-legend');
-      // 强度速度的占比以各强度 TPS 之和为分母；模型整体 TPS 仍按输出/时长加权。
+
       const effortTotal = items.reduce((sum, item) => sum + measure(item), 0);
       let offset = 0;
       const circumference = 2 * Math.PI * 31;
@@ -300,7 +299,7 @@
       plot.replaceChildren(node('div', 'model-usage-empty', message));
       closeTooltip(); return;
     }
-    // 清理上一次空/加载状态，再按当前尺寸计算比例。
+
     plot.querySelector('.model-usage-empty')?.remove();
     sorted.forEach(item => colorFor(item.name));
     const rects = layoutModels(sorted, plot.clientWidth, plot.clientHeight);
@@ -351,7 +350,8 @@
     render();
     return pending;
   }
-  setInterval(loadCosts, 30000);
+  setInterval(() => { if (!document.hidden) loadCosts(); }, 30000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) loadCosts(); });
   section.querySelectorAll('[data-model-mode]').forEach(button => button.addEventListener('click', () => {
     mode = button.dataset.modelMode;
     section.querySelectorAll('[data-model-mode]').forEach(other => other.setAttribute('aria-pressed', String(other === button)));

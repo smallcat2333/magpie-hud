@@ -1,5 +1,3 @@
-//! Rust-only HUD connection. Viewing credentials never leave this module except
-//! for the key initially entered by the user; settings return only a presence bit.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -14,7 +12,6 @@ use std::{
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ConnectionConfig {
-    /// "local" is the backwards-compatible default.
     pub mode: String,
     pub remote_url: String,
     pub credential_ref: Option<String>,
@@ -30,14 +27,14 @@ impl Default for ConnectionConfig {
 }
 
 pub struct RemoteClient {
-    client: reqwest::blocking::Client,
-    stream: reqwest::blocking::Client,
+    client: ureq::Agent,
+    stream: ureq::Agent,
     base: String,
     key: String,
 }
 impl RemoteClient {
     pub fn new(base: &str, key: String) -> Result<Arc<Self>, String> {
-        let url = reqwest::Url::parse(base.trim()).map_err(|_| "HUD 地址格式无效")?;
+        let url = url::Url::parse(base.trim()).map_err(|_| "HUD 地址格式无效")?;
         let loopback = matches!(
             url.host_str(),
             Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
@@ -55,23 +52,18 @@ impl RemoteClient {
         if key.trim().is_empty() {
             return Err("请填写 HUD 查看密钥".into());
         }
-        let build = || {
-            reqwest::blocking::Client::builder()
-                .connect_timeout(Duration::from_secs(5))
-                .redirect(reqwest::redirect::Policy::none())
+        let build = |timeout: Duration| {
+            ureq::Agent::new_with_config(
+                ureq::Agent::config_builder()
+                    .timeout_connect(Some(Duration::from_secs(5)))
+                    .timeout_global(Some(timeout))
+                    .max_redirects(0)
+                    .http_status_as_error(false)
+                    .build(),
+            )
         };
-        // Pricing may paginate for up to 90 seconds in the service; leave room
-        // for log scanning and serialization as well. Streams use a separate cap.
-        let client = build()
-            .timeout(Duration::from_secs(150))
-            .build()
-            .map_err(|_| "无法初始化 HTTPS 客户端")?;
-        // Reopen the stream periodically to bound cancellation latency. Every
-        // subscription starts with a full snapshot, so no replay log is needed.
-        let stream = build()
-            .timeout(Duration::from_secs(45))
-            .build()
-            .map_err(|_| "无法初始化 HTTPS 客户端")?;
+        let client = build(Duration::from_secs(150));
+        let stream = build(Duration::from_secs(45));
         Ok(Arc::new(Self {
             client,
             stream,
@@ -81,19 +73,23 @@ impl RemoteClient {
     }
     fn response(
         &self,
-        client: &reqwest::blocking::Client,
+        client: &ureq::Agent,
         path: &str,
         args: Option<&Value>,
-    ) -> Result<reqwest::blocking::Response, String> {
-        let request = if let Some(args) = args {
-            client.post(format!("{}{path}", self.base)).json(args)
+    ) -> Result<ureq::http::Response<ureq::Body>, String> {
+        let url = format!("{}{path}", self.base);
+        let auth = format!("Bearer {}", self.key);
+        let response = if let Some(args) = args {
+            let payload = serde_json::to_vec(args).map_err(|_| "查询参数无法编码")?;
+            client
+                .post(&url)
+                .header("Authorization", &auth)
+                .content_type("application/json")
+                .send(payload)
         } else {
-            client.get(format!("{}{path}", self.base))
-        };
-        let response = request
-            .bearer_auth(&self.key)
-            .send()
-            .map_err(|_| "无法连接远端 HUD，请检查网络、证书和服务器状态")?;
+            client.get(&url).header("Authorization", &auth).call()
+        }
+        .map_err(|_| "无法连接远端 HUD，请检查网络、证书和服务器状态")?;
         match response.status().as_u16() {
             200 => Ok(response),
             401 | 403 => Err("HUD 查看密钥无效、已撤销或访问被拒绝".into()),
@@ -130,9 +126,7 @@ impl RemoteClient {
         }
         Ok(value)
     }
-    /// A streaming connection has a bounded lifetime so a stopped source never
-    /// leaves an unbounded blocked worker. The server sends a full state on every
-    /// reconnect, making this safe even without an event replay buffer.
+
     pub fn subscribe(
         self: Arc<Self>,
         stop: Arc<AtomicBool>,
@@ -165,13 +159,13 @@ impl RemoteClient {
         let response = self.response(&self.stream, "/api/v1/events", None)?;
         if !response
             .headers()
-            .get(reqwest::header::CONTENT_TYPE)
+            .get("content-type")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream"))
         {
             return Err("远端未提供实时事件流".into());
         }
-        let mut reader = BufReader::new(response.take(64 * 1024 * 1024));
+        let mut reader = BufReader::new(response.into_body().into_reader().take(64 * 1024 * 1024));
         let mut line = String::new();
         let mut event = String::new();
         let mut data = String::new();
@@ -227,16 +221,17 @@ impl RemoteClient {
 }
 const MAX_QUERY_BYTES: u64 = 16 * 1024 * 1024;
 
-fn read_json(response: reqwest::blocking::Response) -> Result<Value, String> {
-    // Details now travel as an overview plus bounded pages. Keep a transport
-    // ceiling for other DTOs, but report oversize separately from malformed JSON.
+fn read_json(response: ureq::http::Response<ureq::Body>) -> Result<Value, String> {
     if response
-        .content_length()
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
         .is_some_and(|len| len > MAX_QUERY_BYTES)
     {
         return Err("远端查询结果过大，请缩小日期范围或使用分页详情".into());
     }
-    decode_json(response)
+    decode_json(response.into_body().into_reader())
 }
 
 fn decode_json(reader: impl Read) -> Result<Value, String> {

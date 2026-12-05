@@ -1,5 +1,3 @@
-//! 全局小时费用使用网关原生序列；会话没有序列，只记录之后的真实累计增量。
-
 use crate::telemetry::Usage;
 use crate::usage::{DailyStats, RouteSnapshot};
 use chrono::{DateTime, Local, Timelike};
@@ -21,11 +19,12 @@ struct Counter {
 }
 
 impl Counter {
-    fn observe(&mut self, cost: f64, calls: u64, unpriced: u64, now: &DateTime<Local>) {
+    fn observe(&mut self, cost: f64, calls: u64, unpriced: u64, now: &DateTime<Local>) -> bool {
         if !cost.is_finite() || cost < 0.0 || unpriced > calls || calls > 0 && calls == unpriced {
             self.previous = None;
-            return;
+            return false;
         }
+        let before = self.hours;
         let hour = now.hour() as usize;
         let stamp = now.timestamp_millis();
         match self.previous {
@@ -40,7 +39,6 @@ impl Counter {
                     .with_timezone(&Local);
                 let crossed = old_time.hour() != now.hour();
                 if crossed {
-                    // 轮询跨整点的最后几秒无法精确拆分，以读到增量的小时记录并明确部分观测。
                     self.hours[old_time.hour() as usize].partial = true;
                 }
                 let bucket = &mut self.hours[hour];
@@ -49,7 +47,6 @@ impl Counter {
                 bucket.cost = Some(bucket.cost.unwrap_or(0.0) + (cost - old_cost));
             }
             _ => {
-                // 首次/重启/断线/累计回退只建立基线，绝不把离线期间金额记到当前小时。
                 if calls == 0
                     && cost == 0.0
                     && self
@@ -69,6 +66,7 @@ impl Counter {
             }
         }
         self.previous = Some((cost, calls, stamp));
+        self.hours != before
     }
 
     fn apply(&self, stats: &mut DailyStats) {
@@ -135,7 +133,6 @@ impl HourlyCosts {
         }
     }
 
-    /// 服务端注入缓存文件。未调用时桌面仍回退到配置目录旁的 hourly-cost.json。
     pub fn bind_cache(&mut self, path: PathBuf) {
         self.mode = CacheMode::Bound;
         if self.path.as_ref() != Some(&path) {
@@ -144,21 +141,21 @@ impl HourlyCosts {
         }
     }
 
-    /// 没有缓存目录时只保留内存，不创建桌面配置目录。
     pub fn disable_persistence(&mut self) {
         self.mode = CacheMode::Off;
         self.path = None;
         self.loaded = false;
     }
 
-    /// 缓存仅包含当日会话小时金额和会话 ID，不保存账号、请求或正文。
-    pub fn observe(&mut self, usage: &Usage, now: DateTime<Local>, host: &str) {
+    pub fn observe(&mut self, usage: &Usage, now: DateTime<Local>, host: &str) -> bool {
+        let mut changed = false;
         if !self.loaded {
             match self.mode {
                 CacheMode::Off => {
                     self.loaded = true;
                     if self.error.is_none() {
                         self.error = Some("小时金额缓存目录未配置，暂停写入".into());
+                        changed = true;
                     }
                 }
                 CacheMode::Lazy | CacheMode::Bound => {
@@ -169,27 +166,29 @@ impl HourlyCosts {
                     let mut loaded = Self::load(path, host);
                     loaded.error = loaded.error.take().or(previous);
                     *self = loaded;
+                    changed = true;
                 }
             }
         }
         let Some(day) = DateTime::parse_from_rfc3339(&usage.since)
             .ok()
-            .map(|time| time.with_timezone(&Local).date_naive())
+            .map(|time| crate::usage::local_date_time(&time).0)
         else {
-            return;
+            return changed;
         };
         if day != now.date_naive() {
-            return;
+            return changed;
         }
         let date = day.to_string();
+        let mut dirty = false;
         if self.history.date != date {
             self.history = History {
                 date,
                 host: self.history.host.clone(),
                 ..Default::default()
             };
+            dirty = true;
         }
-        let before = serde_json::to_vec(&self.history).ok();
         let mut unique = HashSet::new();
         let duplicates: HashSet<_> = usage
             .sessions
@@ -213,20 +212,23 @@ impl HourlyCosts {
             if session.id.is_empty() || duplicates.contains(session.id.as_str()) {
                 continue;
             }
-            self.history
-                .sessions
-                .entry(session.id.clone())
-                .or_default()
-                .observe(session.cost, session.calls, session.unpriced, &now);
-        }
-        let after = serde_json::to_vec(&self.history).ok();
-        if before != after {
-            if let Some((path, bytes)) = self.path.as_ref().zip(after) {
-                self.error = persist(path, &bytes)
-                    .err()
-                    .map(|error| format!("小时金额缓存保存失败：{error}"));
+            let existed = self.history.sessions.contains_key(&session.id);
+            let counter = self.history.sessions.entry(session.id.clone()).or_default();
+            if counter.observe(session.cost, session.calls, session.unpriced, &now) || !existed {
+                dirty = true;
             }
         }
+        if dirty {
+            changed = true;
+            if let Some(path) = self.path.as_ref() {
+                if let Ok(bytes) = serde_json::to_vec(&self.history) {
+                    self.error = persist(path, &bytes)
+                        .err()
+                        .map(|error| format!("小时金额缓存保存失败：{error}"));
+                }
+            }
+        }
+        changed
     }
 
     pub fn apply(&self, view: &mut RouteSnapshot, usage: &Usage) {
@@ -253,7 +255,7 @@ pub(crate) fn apply_gateway_series_for_day(
             continue;
         };
         let local = time.with_timezone(&Local);
-        // 网关的 time 已带本地偏移；用其自身日期与目标日期比较，避免时区二次换算。
+
         if time.date_naive() != target_day || !item.cost.is_finite() || item.cost < 0.0 {
             continue;
         }

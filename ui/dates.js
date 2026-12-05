@@ -1,6 +1,5 @@
 'use strict';
 
-// 日期只控制六项统计与小时图；路由、额度与当日增量账本继续独立刷新。
 (() => {
   const byId = id => document.getElementById(id);
   const hud = byId('hud');
@@ -88,7 +87,7 @@
       if (live.projectHistory) view = { ...live.projectHistory(shown), historical: true };
     }
     if (view) window.dispatchEvent(new CustomEvent('hud-stats-view', { detail: view }));
-    // 没有读数时仍保留版式；失败不显示成零，也不把上一个日期的数据当成所选日。
+
     document.querySelector('.daily dl').inert = historical && !shown;
     hud.dataset.statsUnavailable = String(historical && !shown);
     if (loading) setStatus(`正在读取 ${date}…`);
@@ -104,7 +103,7 @@
     if (!pending.has(date)) {
       const task = window.HudData.preview
         ? Promise.resolve().then(() => {
-          // 仅显式预览接受外部 fixture，产品不生成任何演示统计。
+
           if (!window.hudDatePreviewQuery) throw new Error('预览尚未注入历史数据');
           return window.hudDatePreviewQuery(date);
         })
@@ -360,7 +359,7 @@
       select(latestDate());
     }
   });
-  // 仅在离开窗口五分钟后再次聚焦时回到今天，阅读历史时不突然跳页。
+
   window.addEventListener('blur', () => { blurredAt = Date.now(); });
   window.addEventListener('focus', () => {
     if (selectedDate && blurredAt !== null && Date.now() - blurredAt >= 5 * 60_000) select(latestDate());

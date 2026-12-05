@@ -1,22 +1,14 @@
-//! Windows 显示器工作区与悬浮窗边界计算。
-//!
-//! 输入坐标统一使用物理像素；调用 Tauri 前再按目标显示器缩放转换为逻辑像素。
-//! 约束目标是整窗位于任务栏之外的工作区，支持负坐标和小于窗口的工作区。
-
-/// 物理像素矩形。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhysicalRect {
-    /// 左边界。
     pub x: i32,
-    /// 上边界。
+
     pub y: i32,
-    /// 宽度。
+
     pub width: u32,
-    /// 高度。
+
     pub height: u32,
 }
 
-/// 选择与窗口重叠面积最大的显示器；没有重叠时选择距离窗口中心最近的工作区。
 pub fn monitor_for_window(window: PhysicalRect, monitors: &[PhysicalRect]) -> Option<PhysicalRect> {
     let center_x = window.x.saturating_add(window.width as i32 / 2);
     let center_y = window.y.saturating_add(window.height as i32 / 2);
@@ -39,9 +31,6 @@ pub fn monitor_for_window(window: PhysicalRect, monitors: &[PhysicalRect]) -> Op
         })
 }
 
-/// 把窗口限制在工作区内。
-///
-/// 工作区足够大时只移动位置；窗口更大时从工作区原点开始并缩小到可用边界。
 pub fn constrain(window: PhysicalRect, work_area: PhysicalRect) -> PhysicalRect {
     let width = window.width.min(work_area.width.max(1));
     let height = window.height.min(work_area.height.max(1));
@@ -59,7 +48,6 @@ pub fn constrain(window: PhysicalRect, work_area: PhysicalRect) -> PhysicalRect 
     }
 }
 
-/// 判断点是否位于矩形内，右边界和下边界不包含。
 fn contains(rect: &PhysicalRect, x: i32, y: i32) -> bool {
     x >= rect.x
         && y >= rect.y
@@ -84,7 +72,6 @@ fn overlap_area(first: PhysicalRect, second: PhysicalRect) -> u64 {
     }
 }
 
-/// 计算点到矩形的平方距离；矩形内距离为 0。
 fn distance_squared(rect: &PhysicalRect, x: i32, y: i32) -> i64 {
     let dx = if x < rect.x {
         rect.x - x
@@ -103,7 +90,6 @@ fn distance_squared(rect: &PhysicalRect, x: i32, y: i32) -> i64 {
 mod tests {
     use super::*;
 
-    /// 验证负坐标、跨屏选择、任务栏工作区和小工作区缩小。
     #[test]
     fn clamps_negative_and_small_work_areas() {
         let left = PhysicalRect {

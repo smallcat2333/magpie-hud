@@ -1,11 +1,20 @@
-//! Codex 名称索引；只读取 id/thread_name 元数据，正文行缓冲与每轮 I/O 均有预算。
+use serde::Deserialize;
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs::{File, Metadata},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::SystemTime,
 };
+
+#[derive(Deserialize)]
+struct CodexRow<'a> {
+    #[serde(borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    thread_name: Option<Cow<'a, str>>,
+}
 
 const SCAN_BYTES: u64 = 1024 * 1024;
 const LINE_BYTES: usize = 64 * 1024;
@@ -38,7 +47,6 @@ impl CodexTitles {
         }
         match std::fs::metadata(path) {
             Ok(meta) if meta.is_file() => {
-                // 未变化且追平时完全不读取内容；半行由 pending 保留，等追加后继续。
                 if self.modified != meta.modified().ok()
                     || self.created != meta.created().ok()
                     || self.observed_len != meta.len()
@@ -48,7 +56,7 @@ impl CodexTitles {
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.reset(path),
-            _ => {} // 暂时不可读时保留最后有效名称与游标，下次重试。
+            _ => {}
         }
         self.names.clone()
     }
@@ -107,6 +115,13 @@ impl CodexTitles {
 
     fn feed(&mut self, bytes: &[u8]) {
         for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
+            let complete = segment.last() == Some(&b'\n');
+            if complete && !self.skipping && self.pending.is_empty() {
+                if segment.len() <= LINE_BYTES {
+                    self.ingest_row(segment);
+                }
+                continue;
+            }
             if !self.skipping {
                 if self.pending.len() + segment.len() <= LINE_BYTES {
                     self.pending.extend_from_slice(segment);
@@ -115,18 +130,24 @@ impl CodexTitles {
                     self.skipping = true;
                 }
             }
-            if segment.last() == Some(&b'\n') {
+            if complete {
                 if !self.skipping {
-                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&self.pending) {
-                        if let (Some(id), Some(name)) =
-                            (value["id"].as_str(), value["thread_name"].as_str())
-                        {
-                            self.names.insert(id.into(), name.into());
+                    if let Ok(row) = serde_json::from_slice::<CodexRow<'_>>(&self.pending) {
+                        if let (Some(id), Some(name)) = (row.id, row.thread_name) {
+                            self.names.insert(id.into_owned(), name.into_owned());
                         }
                     }
                 }
                 self.pending.clear();
                 self.skipping = false;
+            }
+        }
+    }
+
+    fn ingest_row(&mut self, line: &[u8]) {
+        if let Ok(row) = serde_json::from_slice::<CodexRow<'_>>(line) {
+            if let (Some(id), Some(name)) = (row.id, row.thread_name) {
+                self.names.insert(id.into_owned(), name.into_owned());
             }
         }
     }
@@ -178,7 +199,7 @@ mod tests {
         assert_eq!(names["other"], "Other");
         assert!(index.bytes_read <= 512 + 100);
         drop(file);
-        // 等长重写仍保留同一个文件句柄身份，强制不同修改时间使检查不依赖时钟精度。
+
         let same_length = first.replace("First", "Third");
         std::fs::write(&path, first).unwrap();
         index.scan(&path);

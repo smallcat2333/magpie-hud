@@ -1,5 +1,3 @@
-//! 历史日期、月份热力与桌面命令共用的只读查询。扫描口径由账本开关决定。
-
 use crate::{http, live, telemetry, usage};
 use chrono::{Datelike, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
@@ -55,7 +53,6 @@ struct CachedDayStats {
     view: DateStatsView,
 }
 
-/// 历史日统计缓存。只在费用读取成功时写入，不占用实时账本。
 #[derive(Default)]
 pub struct HistoryCache {
     days: HashMap<NaiveDate, CachedDayStats>,
@@ -155,7 +152,6 @@ pub fn assemble_day(
     }
 }
 
-/// 严格校验 `YYYY-MM-DD`。非零填充和未来日期在扫描前拒绝。
 pub fn parse_date(input: &str, today: NaiveDate) -> Result<NaiveDate, String> {
     let day = NaiveDate::parse_from_str(input.trim(), "%Y-%m-%d")
         .map_err(|_| "日期格式无效，应为 YYYY-MM-DD".to_string())?;
@@ -168,7 +164,6 @@ pub fn parse_date(input: &str, today: NaiveDate) -> Result<NaiveDate, String> {
     Ok(day)
 }
 
-/// 流式扫描单日并读取回环网关费用。`classify_http` 只用于无界面服务。
 pub fn fetch_day(
     path: &Path,
     host: &str,
@@ -251,7 +246,6 @@ pub fn month_usage(
     })
 }
 
-/// 严格校验 `YYYY-MM` 并给出当月闭区间；格式多余零填充和未来月份都在扫描前拒绝。
 pub fn parse_month(
     input: &str,
     today: NaiveDate,

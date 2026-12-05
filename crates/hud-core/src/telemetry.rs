@@ -1,5 +1,3 @@
-//! 只读 Magpie 额度与定价用量；账号精确关联，额度、余额、美元费用各保留自身单位。
-
 use crate::usage::{AgentStats, RouteSnapshot};
 use serde::{Deserialize, Serialize};
 
@@ -45,8 +43,7 @@ pub struct Quotas {
     pub data: Vec<Quota>,
 }
 
-/// 用量页包含内部路由调用；保留其费用口径，不从日志拼凑或推算模型单价。
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, PartialEq)]
 pub struct Usage {
     #[serde(default)]
     pub period: String,
@@ -55,14 +52,13 @@ pub struct Usage {
     pub cost: f64,
     #[serde(default)]
     pub unpriced: u64,
-    /// 全局小时费用；网关没有会话级序列，不能据此拆分会话。
     #[serde(default, rename = "series")]
     pub hourly: Vec<HourlyCost>,
     #[serde(default)]
     pub sessions: Vec<SessionCost>,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, PartialEq)]
 pub struct HourlyCost {
     pub time: String,
     pub cost: f64,
@@ -70,7 +66,7 @@ pub struct HourlyCost {
     pub unpriced: u64,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, PartialEq)]
 pub struct SessionCost {
     pub id: String,
     pub calls: u64,
@@ -79,7 +75,6 @@ pub struct SessionCost {
     pub unpriced: u64,
 }
 
-/// 读取和使用时间都由网关返回；失联时保留最后读数，并明确标记旧数据。
 #[derive(Default)]
 pub struct Telemetry {
     pub quotas: Vec<Quota>,
@@ -90,7 +85,6 @@ pub struct Telemetry {
 }
 
 impl Telemetry {
-    /// 全局小时费用直接取网关序列；会话序列不存在，只记录之后的真实累计增量。
     pub fn bind_cache(&mut self, path: std::path::PathBuf) {
         self.hourly.bind_cache(path);
     }
@@ -99,14 +93,16 @@ impl Telemetry {
         self.hourly.disable_persistence();
     }
 
-    pub fn update_usage(&mut self, usage: Usage, host: &str) {
-        self.hourly.observe(&usage, chrono::Local::now(), host);
+    pub fn update_usage(&mut self, usage: Usage, host: &str) -> bool {
+        let hourly_changed = self.hourly.observe(&usage, chrono::Local::now(), host);
+        let error_changed = self.cost_error != self.hourly.error;
         self.cost_error = self.hourly.error.clone();
+        let usage_changed = self.usage.as_ref() != Some(&usage);
         self.usage = Some(usage);
+        hourly_changed || error_changed || usage_changed
     }
 
-    /// 网关成功返回也可能有单个账号的供应商错误；留住该账号上次有效窗口。
-    pub fn update_quotas(&mut self, mut next: Vec<Quota>) {
+    pub fn update_quotas(&mut self, mut next: Vec<Quota>) -> bool {
         for quota in &mut next {
             if quota.error.is_none() {
                 continue;
@@ -125,8 +121,10 @@ impl Telemetry {
                 }
             }
         }
+        let changed = self.quotas != next || self.quota_error.is_some();
         self.quotas = next;
         self.quota_error = None;
+        changed
     }
 
     pub fn apply(&self, view: &mut RouteSnapshot) {
@@ -134,50 +132,61 @@ impl Telemetry {
         view.quota_error = self.quota_error.clone();
         view.cost_error = self.cost_error.clone();
         let Some(usage) = &self.usage else { return };
-        // 跨日时不能把昨天缓存的金额盖到今天；费用由下一次独立轮询补齐。
         let day = chrono::DateTime::parse_from_rfc3339(&usage.since)
             .ok()
-            .map(|time| time.with_timezone(&chrono::Local).date_naive().to_string());
+            .map(|time| crate::usage::local_date_time(&time).0.to_string());
         if day.as_deref() != Some(&view.date) {
             view.cost_error = Some("等待 Magpie 当日费用刷新".into());
             return;
         }
         fill_cost(&mut view.daily, usage.calls, usage.cost, usage.unpriced);
         self.hourly.apply(view, usage);
+        let session_index = unique_session_costs(&usage.sessions);
         for session in &mut view.sessions {
-            let mut matches = usage.sessions.iter().filter(|cost| cost.id == session.id);
-            if let Some(cost) = matches.next() {
-                if matches.next().is_none() {
-                    fill_cost(&mut session.daily, cost.calls, cost.cost, cost.unpriced);
-                }
+            if let Some(Some(cost)) = session_index.get(session.id.as_str()) {
+                fill_cost(&mut session.daily, cost.calls, cost.cost, cost.unpriced);
             }
         }
-        apply_agent_usage(&mut view.agent_stats, usage);
+        apply_agent_usage_indexed(&mut view.agent_stats, &session_index);
     }
 }
 
 fn fill_cost(stats: &mut crate::usage::DailyStats, calls: u64, cost: f64, unpriced: u64) {
     if cost.is_finite() && cost >= 0.0 && unpriced <= calls {
-        // 所有请求未定价时 0 只是缺价格的结果，不能显示为真实零费用。
         let priced = calls - unpriced;
         stats.cost = (calls == 0 || priced > 0).then_some(cost);
         stats.priced_requests = priced;
         stats.unpriced_requests = unpriced;
-        // 分母是网关已定价调用，包含日志排除的内部路由；不是 JSONL 完成行数。
+
         stats.cost_per_call = (priced > 0).then_some(cost / priced as f64);
     }
 }
 
-/// 只在该来源分组自己的每个会话都有唯一、有效的网关费用时填写金额。
-/// 缺一个会话、ID 重复或费用字段无效都保持未知，不用全局今日费用分摊。
-pub fn apply_agent_usage(groups: &mut [AgentStats], usage: &Usage) {
-    let mut counts = std::collections::HashMap::<&str, usize>::new();
-    for session in &usage.sessions {
+fn unique_session_costs(
+    sessions: &[SessionCost],
+) -> std::collections::HashMap<&str, Option<&SessionCost>> {
+    let mut index = std::collections::HashMap::with_capacity(sessions.len());
+    for session in sessions {
         if session.id.is_empty() {
             continue;
         }
-        *counts.entry(session.id.as_str()).or_default() += 1;
+        index
+            .entry(session.id.as_str())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(session));
     }
+    index
+}
+
+pub fn apply_agent_usage(groups: &mut [AgentStats], usage: &Usage) {
+    let session_index = unique_session_costs(&usage.sessions);
+    apply_agent_usage_indexed(groups, &session_index);
+}
+
+fn apply_agent_usage_indexed(
+    groups: &mut [AgentStats],
+    session_index: &std::collections::HashMap<&str, Option<&SessionCost>>,
+) {
     let mut owners = std::collections::HashMap::<String, usize>::new();
     for group in groups.iter() {
         for id in &group.cost_sessions {
@@ -198,9 +207,7 @@ pub fn apply_agent_usage(groups: &mut [AgentStats], usage: &Usage) {
         let mut unpriced = 0_u64;
         let mut covered = true;
         for session_id in &group.cost_sessions {
-            let unique = counts.get(session_id.as_str()).copied() == Some(1);
-            let matched = usage.sessions.iter().find(|item| item.id == *session_id);
-            match matched.filter(|_| unique) {
+            match session_index.get(session_id.as_str()).copied().flatten() {
                 Some(item)
                     if item.cost.is_finite()
                         && item.cost >= 0.0
@@ -220,7 +227,6 @@ pub fn apply_agent_usage(groups: &mut [AgentStats], usage: &Usage) {
     }
 }
 
-/// 将网关指定日期区间（YYYY-MM-DD..YYYY-MM-DD）的费用与 24 小时序列写入单日统计。
 pub fn apply_day_usage(
     stats: &mut crate::usage::DailyStats,
     day: chrono::NaiveDate,
@@ -247,7 +253,6 @@ pub fn apply_day_usage(
     Ok(())
 }
 
-/// 历史日期的全局费用与来源分组费用共用一次网关校验。校验失败时两者都保持未知。
 pub fn apply_history_usage(
     daily: &mut crate::usage::DailyStats,
     groups: &mut [AgentStats],
@@ -283,7 +288,7 @@ mod tests {
         assert_eq!(view.daily.cost, Some(1.25));
         assert_eq!(view.daily.priced_requests, 3);
         assert_eq!(view.daily.cost_per_call, Some(1.25 / 3.0));
-        assert_eq!(view.daily.requests, 0); // 费用覆盖不会改写完成账本
+        assert_eq!(view.daily.requests, 0);
         view.date = (now.date_naive() + chrono::Duration::days(1)).to_string();
         view.daily.cost = None;
         view.daily.cost_per_call = None;

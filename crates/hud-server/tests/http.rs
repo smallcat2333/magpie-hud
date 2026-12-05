@@ -19,7 +19,7 @@ async fn authentication_origin_and_sse_revocation_work_end_to_end() {
     let private_error = "private upstream diagnostic payload";
     let row = serde_json::json!({"t":chrono::Local::now().to_rfc3339(),"session":"failed-session","providerAccount":"test@example.test","agent":"claude","model":"group/test","status":400,"err":private_error});
     std::fs::write(&log, format!("{row}\n")).unwrap();
-    // Use a closed ephemeral port, never the user's local Magpie gateway.
+
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let magpie_host = reservation.local_addr().unwrap().to_string();
     drop(reservation);

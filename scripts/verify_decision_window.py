@@ -21,7 +21,6 @@ state = {'pid': 901, 'seq': 1, 'ids': [41], 'routes': [], 'active': []}
 requests = {'trace': 0, 'concurrency': 0}
 lock = threading.Lock()
 
-
 def route():
     return {'id': 41, 'session': 'decision-fixture', 'agent': 'claude-desktop', 'time': now,
             'done': False, 'group': {'id': 'auto', 'name': '自动', 'routing': 'order',
@@ -34,7 +33,6 @@ def route():
                      'when': ['PRIVATE-EXPRESSION']},
             'tries': [{'id': 'one', 'model': 'model-a', 'effort': 'high', 'done': True, 'status': 503},
                       {'id': 'two', 'model': 'model-b', 'effort': 'high', 'done': False}]}
-
 
 class Gateway(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -66,7 +64,6 @@ class Gateway(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
-
 
 def main():
     parser = argparse.ArgumentParser()
@@ -174,7 +171,6 @@ def main():
             process.kill()
         server.shutdown()
         server.server_close()
-
 
 if __name__ == '__main__':
     main()

@@ -13,7 +13,6 @@ import websocket
 
 ROOT = Path(__file__).resolve().parents[1]
 
-
 class CDP:
     """通过本次测试显式开启的 WebView2 调试端口检查实际窗口，不触碰 Magpie。"""
     def __init__(self, url):
@@ -40,13 +39,11 @@ class CDP:
             time.sleep(.015)
         raise AssertionError(f"DOM condition timed out: {expression}")
 
-
 def record(number, account, status=200, session="session-alpha", **extra):
     """创建脱敏样本；t 代表请求开始时刻，route_id 提供稳定唯一键。"""
     data = {"route_id": number, "t": (datetime.datetime.now().astimezone() + datetime.timedelta(seconds=number)).isoformat(), "session": session, "agent": "claude-desktop", "providerAccount": account, "provider": "codex", "model": "gpt-6.1-sol", "req": "group/smart-split", "effort": "xhigh", "status": status, "in": 100, "out": 100, "cache_read": 800, "ms": 3000, "ttft_ms": 1000}
     data.update(extra)
     return data
-
 
 def append(path, data):
     """只写临时测试日志，并刷新到磁盘，供文件监视验收。"""
@@ -54,7 +51,6 @@ def append(path, data):
         stream.write(json.dumps(data) + "\n")
         stream.flush()
         os.fsync(stream.fileno())
-
 
 def main():
     """启动真实应用，驱动会话选择和失败恢复，最后关闭隔离实例。"""
@@ -98,7 +94,7 @@ def main():
         client.wait("document.querySelectorAll('.route-card').length === 2 && document.getElementById('daily-tokens').textContent === '2K'")
         elapsed = (time.perf_counter() - append_started) * 1000
         assert elapsed < 500, f"file-to-render {elapsed:.1f}ms exceeds 500ms"
-        assert client.evaluate("document.getElementById('daily-cost').textContent") == "未定价"  # Credits 仍保留在账本，但不冒充美元费用。
+        assert client.evaluate("document.getElementById('daily-cost').textContent") == "未定价"
         append(path, record(3, "failed@example.com"))
         client.wait("document.querySelectorAll('.route-card.recovered').length === 1")
         assert client.evaluate("document.querySelectorAll('.route-card.failed').length") == 0
@@ -112,7 +108,7 @@ def main():
         assert client.evaluate("document.getElementById('stats-scope').textContent") == "未命名会话"
         assert client.evaluate("document.querySelectorAll('.note-row').length") == 2
         assert client.evaluate("document.querySelector('.card-copy').children.length") == 4
-        # 半行不渲染；补换行后才计入，重复触发不重复统计。
+
         partial = json.dumps(record(5, "other@example.com", session="session-beta"))
         with path.open("a", encoding="utf-8") as stream:
             stream.write(partial)
@@ -137,7 +133,7 @@ def main():
             try:
                 client.evaluate("setTimeout(() => window.__TAURI__.webviewWindow.getCurrentWebviewWindow().close(), 100)")
             except (websocket.WebSocketException, OSError):
-                pass  # 窗口已关闭时调试连接可以先于命令应答消失。
+                pass
             finally:
                 client.socket.close()
         try:
@@ -145,7 +141,6 @@ def main():
         except subprocess.TimeoutExpired:
             process.terminate()
             process.wait(timeout=5)
-
 
 if __name__ == "__main__":
     main()

@@ -17,14 +17,14 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Start the collector, web UI and authenticated API (the default).
+    #[command(about = "Start the collector, web UI and authenticated API (the default).")]
     Serve,
-    /// Manage HUD viewing keys. These are NOT Magpie model API keys.
+    #[command(about = "Manage HUD viewing keys. These are NOT Magpie model API keys.")]
     Key {
         #[command(subcommand)]
         command: KeyCommand,
     },
-    /// Print a sample configuration; edit paths before using it.
+    #[command(about = "Print a sample configuration; edit paths before using it.")]
     ConfigExample,
 }
 #[derive(Subcommand)]
@@ -88,8 +88,6 @@ fn execute() -> Result<(), String> {
             }
         }
         Command::Serve => {
-            // chrono::Local uses the process timezone. Set it before constructing
-            // the Tokio runtime or spawning any collector thread.
             if let Some(tz) = &config.timezone {
                 std::env::set_var("TZ", tz);
             }

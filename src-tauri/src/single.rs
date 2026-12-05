@@ -1,7 +1,3 @@
-//! 启动单实例检查：第二个实例唤醒已运行窗口并退出。
-
-/// 已有实例运行时唤醒它并返回 true；否则返回 false 继续正常启动。
-/// Windows 使用命名互斥锁并唤醒可见或隐藏到托盘的主窗口；macOS/Linux 使用配置目录文件锁防多开。
 pub fn raise_existing_instance() -> bool {
     #[cfg(windows)]
     {
@@ -32,7 +28,6 @@ fn acquire_unix_instance_lock() -> bool {
     };
     match file.try_lock() {
         Ok(()) => {
-            // 保持句柄存活直到进程退出，内核自动释放锁。
             std::mem::forget(file);
             false
         }
@@ -54,7 +49,6 @@ fn raise_windows_instance() -> bool {
         WM_USER,
     };
 
-    // 同一路径的实例独占互斥锁；名字含反斜杠在 Windows 内核里是合法对象名。
     let current_exe = std::env::current_exe()
         .ok()
         .map(|path| path.to_string_lossy().replace('\\', "|"))
@@ -67,7 +61,6 @@ fn raise_windows_instance() -> bool {
         Err(_) => false,
     };
     if !already_running {
-        // 拿到互斥锁：我们是第一个实例，hold 住让后续实例发现。
         std::mem::forget(handle);
         return false;
     }
@@ -77,7 +70,6 @@ fn raise_windows_instance() -> bool {
         }
     }
 
-    // 收集同名 exe 的其他进程，尽量唤醒其主窗口（含隐藏到托盘的窗口）；即使唤醒失败也必须退出，禁止双实例写配置。
     let own_pid = std::process::id();
     let own_name = std::env::current_exe()
         .ok()
@@ -115,7 +107,6 @@ fn raise_windows_instance() -> bool {
         return true;
     }
 
-    // 优先命中可见窗口；若主窗口隐藏在托盘中，再按标题命中隐藏主窗口。
     extern "system" fn find_window(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
         unsafe {
             let (targets, visible_hits, hidden_hits) =

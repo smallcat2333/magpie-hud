@@ -1,13 +1,13 @@
 [package]
 name = "magpie-hud"
-version = "1.0.34"
+version = "1.0.35"
 description = "只读监视 Magpie 路由结果的桌面悬浮窗"
 authors = ["smallcat_SY"]
 edition = "2021"
 
 [lib]
 name = "magpie_hud_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2.6.3", features = [] }
@@ -16,10 +16,9 @@ tauri-build = { version = "2.6.3", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hud-core = { package = "magpie-hud-core", path = "../crates/hud-core" }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 tauri = { version = "2.11.3", features = ["tray-icon", "macos-private-api"] }
-notify = "8"
-ureq = { version = "3", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+url = "2"
 chrono = { version = "0.4", features = ["serde"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

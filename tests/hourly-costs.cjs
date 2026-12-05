@@ -7,7 +7,7 @@ const path = require('node:path');
 function panel(options = {}) {
   const elements = new Map(), handlers = {}, calls = [], timers = new Map();
   let now = options.now ?? 100_000, timerId = 0;
-  // 模拟 UTC 客户端；服务器时区另外从 HudData 传入。
+
   class Clock extends Date { static now() { return now; } getHours() { return this.getUTCHours(); } }
   class Element {
     constructor() { this.children = []; this.hidden = false; }

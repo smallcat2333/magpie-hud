@@ -1,5 +1,3 @@
-//! 无界面采集服务。HTTP 在锁外读取，快照刷新在锁内；不提供界面，也不回调事件。
-
 use crate::{details, history, http, live, query, telemetry, usage};
 use chrono::Local;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
@@ -7,8 +5,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -55,25 +53,29 @@ struct Core {
     magpie_host: String,
     include_unassociated: bool,
     history_scan_bytes: u64,
-    /// 账本与游标单独加锁。日志线程先拿这把锁读文件，再拿 Core 锁替换底稿，
-    /// 避免实时刷新被整文件扫描堵住，也避免反序加锁死锁。
+
     reader: Arc<Mutex<crate::reader::LogReader>>,
-    /// 不含活动、额度及通道故障的完成记录底稿。
+
     base: Arc<usage::RouteSnapshot>,
     live: live::LiveState,
     telemetry: telemetry::Telemetry,
-    /// 发布用原子快照；改动时整份替换，读者不复制也能拿到一致视图。
+
     snapshot: Arc<usage::RouteSnapshot>,
     history: query::HistoryCache,
     health: Health,
-    /// 实时/日志通道的独立故障状态；只把当前仍存在的故障写进快照。
+
     channels: crate::health::Health,
     detail_store: Arc<crate::detail_view::DetailStore>,
-    quota_refresh: Option<SyncSender<()>>,
+    quota_signal: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    rev_signal: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl Core {
-    fn new(config: &ServiceConfig) -> Self {
+    fn new(
+        config: &ServiceConfig,
+        quota_signal: Arc<(Mutex<(bool, bool)>, Condvar)>,
+        rev_signal: Arc<(Mutex<u64>, Condvar)>,
+    ) -> Self {
         let mut reader = crate::reader::LogReader::new(Local::now().date_naive());
         reader
             .ledger
@@ -109,22 +111,23 @@ impl Core {
             health: Health::default(),
             channels,
             detail_store: Arc::new(crate::detail_view::DetailStore::default()),
-            quota_refresh: None,
+            quota_signal,
+            rev_signal,
         };
         core.note_log(log_error, missing);
         core.refresh();
         core
     }
 
-    /// 只叠加最新活动、额度与通道故障。文件读取在 reader 锁内完成，不在这里。
     fn refresh(&mut self) {
         let mut snapshot = (*self.base).clone();
         if snapshot.date == self.snapshot.date
             && snapshot.daily.requests > self.snapshot.daily.requests
         {
-            if let Some(sender) = &self.quota_refresh {
-                let _ = sender.try_send(());
-            }
+            let (lock, cv) = &*self.quota_signal;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.1 = true;
+            cv.notify_one();
         }
         self.live.apply(&mut snapshot);
         self.telemetry.apply(&mut snapshot);
@@ -132,11 +135,18 @@ impl Core {
         snapshot.revision = self.snapshot.revision;
         if snapshot != *self.snapshot {
             snapshot.revision = self.snapshot.revision + 1;
+            let next_rev = snapshot.revision;
             self.snapshot = Arc::new(snapshot);
+            let (lock, cv) = &*self.rev_signal;
+            let mut rev = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *rev = next_rev;
+            cv.notify_all();
         }
     }
 
-    fn note_log(&mut self, error: Option<String>, missing: bool) {
+    fn note_log(&mut self, error: Option<String>, missing: bool) -> bool {
+        let prev_available = self.health.logs.available;
+        let prev_error = self.health.logs.error.clone();
         if error.is_some() {
             self.health.logs.fail("无法读取用量日志");
             self.channels.set(
@@ -153,18 +163,26 @@ impl Core {
             self.health.logs.succeed();
             self.channels.set(crate::health::Source::UsageLog, None);
         }
+        prev_available != self.health.logs.available || prev_error != self.health.logs.error
     }
 }
 
 pub struct Service {
     inner: Mutex<Core>,
     stop: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    quota_signal: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    rev_signal: Arc<(Mutex<u64>, Condvar)>,
+    log_wake: Mutex<Option<mpsc::Sender<notify::Result<notify::Event>>>>,
     joins: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Service {
     pub fn start(config: ServiceConfig) -> Arc<Self> {
-        let mut core = Core::new(&config);
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let quota_signal = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let rev_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let mut core = Core::new(&config, Arc::clone(&quota_signal), Arc::clone(&rev_signal));
         if live::gateway_url(&config.magpie_host).is_err() {
             let message = "实时路由地址必须是本机回环 HTTP 地址和端口";
             core.health.trace.fail(message);
@@ -175,6 +193,10 @@ impl Service {
         let service = Arc::new(Self {
             inner: Mutex::new(core),
             stop: Arc::new(AtomicBool::new(false)),
+            stop_signal,
+            quota_signal,
+            rev_signal,
+            log_wake: Mutex::new(None),
             joins: Mutex::new(Vec::new()),
         });
         if let Ok(base) = live::gateway_url(&config.magpie_host) {
@@ -189,13 +211,10 @@ impl Service {
         (*self.snapshot_arc()).clone()
     }
 
-    /// 共享原子快照：读者序列化 `Arc::as_ref()`，不再深拷贝整份 RouteSnapshot。
     pub fn snapshot_arc(&self) -> Arc<usage::RouteSnapshot> {
         Arc::clone(&self.lock().snapshot)
     }
 
-    /// 仅在 revision 变化时返回新快照。`previous` 为 None 时视为未发布过，总是返回当前。
-    /// 服务端发布循环用它在空转时完全避开克隆与序列化。
     pub fn snapshot_if_changed(
         &self,
         previous_revision: Option<u64>,
@@ -205,6 +224,36 @@ impl Service {
             Some(previous) if previous == snapshot.revision => None,
             _ => Some(snapshot),
         }
+    }
+
+    pub fn wait_snapshot_if_changed(
+        &self,
+        previous_revision: Option<u64>,
+        timeout: Duration,
+    ) -> Option<Arc<usage::RouteSnapshot>> {
+        if let Some(snapshot) = self.snapshot_if_changed(previous_revision) {
+            return Some(snapshot);
+        }
+        let Some(prev) = previous_revision else {
+            return Some(self.snapshot_arc());
+        };
+        let (lock, cv) = &*self.rev_signal;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + timeout;
+        while *guard == prev && !self.stop.load(Ordering::Acquire) {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next_guard, waited) = cv
+                .wait_timeout(guard, left)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if waited.timed_out() {
+                break;
+            }
+        }
+        drop(guard);
+        self.snapshot_if_changed(previous_revision)
     }
 
     pub fn health(&self) -> Value {
@@ -218,8 +267,6 @@ impl Service {
         })
     }
 
-    /// 服务支持的可选能力。`detailsPaged` 表示提供 `query_usage_details_overview` +
-    /// `query_usage_details_view` 的后端分页协议；`timezone` 给调用方用于展示对齐。
     pub fn capabilities(&self) -> Value {
         json!({
             "features": { "detailsPaged": true },
@@ -251,7 +298,7 @@ impl Service {
                 let args: HistoryArgs = parse_args(args)?;
                 serde_json::to_value(self.route_history(args)?)
             }
-            // 旧协议：返回完整 DetailData（含全部请求行）。保留给 protocolVersion 1 客户端。
+
             "query_usage_details" => {
                 let args: DetailArgs = parse_args(args)?;
                 let (path, host, include) = {
@@ -272,8 +319,7 @@ impl Service {
                     true,
                 )?)
             }
-            // 分页协议：原始请求与费用组留在后端缓存，只回摘要；前端再发
-            // query_usage_details_view 取一页。供 features.detailsPaged=true 的客户端。
+
             "query_usage_details_overview" => {
                 let args: DetailArgs = parse_args(args)?;
                 let (path, host, include) = {
@@ -316,6 +362,29 @@ impl Service {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        {
+            let (lock, cv) = &*self.stop_signal;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        {
+            let (lock, cv) = &*self.quota_signal;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).0 = true;
+            cv.notify_all();
+        }
+        {
+            let (lock, cv) = &*self.rev_signal;
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cv.notify_all();
+        }
+        if let Some(sender) = self
+            .log_wake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = sender.send(Ok(notify::Event::default()));
+        }
         let joins =
             std::mem::take(&mut *self.joins.lock().unwrap_or_else(|error| error.into_inner()));
         for join in joins {
@@ -457,8 +526,6 @@ impl Service {
         ))
     }
 
-    /// 小时金额按来源精确匹配逐请求定价。所选日期是当日时优先用账本内行，
-    /// 历史日期改为扫描该日日志，统计跟随所选日期而不是强制今天。
     fn hourly_costs(&self, args: HourlyCostArgs) -> Result<details::HourlyCostData, String> {
         let source_key = args.source_key.trim();
         if source_key.is_empty() {
@@ -496,22 +563,17 @@ impl Service {
         self.lock().include_unassociated
     }
 
-    /// 详情数据集的进程内缓存句柄；视图分页在锁外完成。
     pub fn detail_store(&self) -> Arc<crate::detail_view::DetailStore> {
         Arc::clone(&self.lock().detail_store)
     }
 
-    /// 关闭本地详情窗口时清空缓存并推进 epoch，迟到的插入会被拒绝。
-    /// 只清本进程的 store，远端服务的缓存不受影响。
     pub fn clear_detail_cache(&self) -> Result<(), String> {
         self.detail_store().clear()
     }
 
     fn spawn_collectors(self: &Arc<Self>, base: String) {
-        let (quota_sender, quota_receiver) = mpsc::sync_channel(1);
-        self.lock().quota_refresh = Some(quota_sender);
         self.spawn(self.trace_loop(base.clone()));
-        self.spawn(self.quota_loop(base.clone(), quota_receiver));
+        self.spawn(self.quota_loop(base.clone()));
         self.spawn(self.usage_loop(base.clone()));
         self.spawn(self.concurrency_loop(base));
     }
@@ -520,10 +582,13 @@ impl Service {
         let path = self.lock().usage_path.clone();
         let shared = self.clone_handle();
         let stop = Arc::clone(&self.stop);
+        let stop_signal = Arc::clone(&self.stop_signal);
+        let (sender, receiver) = mpsc::channel();
+        *self.log_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender.clone());
         self.spawn(move || {
-            let (sender, receiver) = mpsc::channel();
             let mut watcher: Option<RecommendedWatcher> = None;
             let mut watch_error: Option<String> = None;
+            let mut last_watch_error: Option<String> = None;
             let mut retry_at = Instant::now();
             loop {
                 if stop.load(Ordering::Acquire) {
@@ -555,7 +620,12 @@ impl Service {
                     }
                     retry_at = Instant::now() + Duration::from_secs(5);
                 }
-                match receiver.recv_timeout(Duration::from_secs(1)) {
+                let wait_slice = if watcher.is_some() {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(1)
+                };
+                match receiver.recv_timeout(wait_slice) {
                     Ok(Ok(event)) => {
                         let relevant = event
                             .paths
@@ -591,7 +661,7 @@ impl Service {
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         watch_error = Some("文件监视不可用".into());
                         watcher = None;
-                        if !sleep_interruptible(&stop, Duration::from_secs(1)) {
+                        if !sleep_interruptible(&stop_signal, Duration::from_secs(1)) {
                             break;
                         }
                     }
@@ -600,19 +670,20 @@ impl Service {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                {
+                let watch_changed = watch_error != last_watch_error;
+                if watch_changed {
+                    last_watch_error = watch_error.clone();
                     let mut core = shared.lock();
                     core.channels
                         .set(crate::health::Source::Watcher, watch_error.clone());
                 }
-                shared.refresh_log();
+                shared.refresh_log(watch_changed);
             }
             drop(watcher);
         });
     }
 
-    /// 先在 reader 锁内读日志，释放后再拿 Core 锁替换底稿。两把锁不交叉持有。
-    fn refresh_log(&self) {
+    fn refresh_log(&self, force_refresh: bool) {
         let (reader, path, host) = {
             let core = self.lock();
             (
@@ -626,14 +697,18 @@ impl Service {
             .unwrap_or_else(|error| error.into_inner())
             .update(&path, &host, None);
         let mut core = self.lock();
+        let base_changed = !Arc::ptr_eq(&core.base, &update.base);
         core.base = update.base;
-        core.note_log(update.error, update.missing);
-        core.refresh();
+        let log_changed = core.note_log(update.error, update.missing);
+        if base_changed || log_changed || force_refresh {
+            core.refresh();
+        }
     }
 
     fn spawn_titles(self: &Arc<Self>) {
         let shared = self.clone_handle();
         let stop = Arc::clone(&self.stop);
+        let stop_signal = Arc::clone(&self.stop_signal);
         self.spawn(move || {
             let mut titles = live::Titles::default();
             let mut cli_titles = live::CliTitles::default();
@@ -672,17 +747,22 @@ impl Service {
                         last_children = Instant::now();
                     }
                     let mut core = shared.lock();
-                    core.live.names = names.clone();
-                    core.live.aliases = aliases.clone();
-                    core.live.child_labels = child_labels.clone();
-                    core.refresh();
+                    let changed = core.live.names != names
+                        || core.live.aliases != aliases
+                        || core.live.child_labels != child_labels;
+                    if changed {
+                        core.live.names = names.clone();
+                        core.live.aliases = aliases.clone();
+                        core.live.child_labels = child_labels.clone();
+                        core.refresh();
+                    }
                 }
                 let pause = if titles.catching_up() {
                     Duration::from_millis(100)
                 } else {
                     Duration::from_millis(500)
                 };
-                if !sleep_interruptible(&stop, pause) {
+                if !sleep_interruptible(&stop_signal, pause) {
                     break;
                 }
             }
@@ -692,6 +772,7 @@ impl Service {
     fn trace_loop(self: &Arc<Self>, base: String) -> impl FnOnce() + Send + 'static {
         let shared = self.clone_handle();
         let stop = Arc::clone(&self.stop);
+        let stop_signal = Arc::clone(&self.stop_signal);
         move || {
             let agent = http::client(Duration::from_secs(30));
             while !stop.load(Ordering::Acquire) {
@@ -710,12 +791,15 @@ impl Service {
                     }
                     Err(error) => {
                         let mut core = shared.lock();
+                        let changed = core.health.trace.available
+                            || core.health.trace.error.as_deref() != Some(error.as_str());
                         core.health.trace.fail(error.clone());
-                        // 只把 trace 通道的故障写进快照；并发/额度/用量通道的故障各自保留。
                         core.channels.set(crate::health::Source::Trace, Some(error));
-                        core.refresh();
+                        if changed {
+                            core.refresh();
+                        }
                         drop(core);
-                        if !sleep_interruptible(&stop, Duration::from_secs(2)) {
+                        if !sleep_interruptible(&stop_signal, Duration::from_secs(2)) {
                             break;
                         }
                     }
@@ -724,13 +808,11 @@ impl Service {
         }
     }
 
-    fn quota_loop(
-        self: &Arc<Self>,
-        base: String,
-        quota_receiver: Receiver<()>,
-    ) -> impl FnOnce() + Send + 'static {
+    fn quota_loop(self: &Arc<Self>, base: String) -> impl FnOnce() + Send + 'static {
         let shared = self.clone_handle();
         let stop = Arc::clone(&self.stop);
+        let stop_signal = Arc::clone(&self.stop_signal);
+        let quota_signal = Arc::clone(&self.quota_signal);
         move || {
             let agent = http::client(Duration::from_secs(5));
             while !stop.load(Ordering::Acquire) {
@@ -742,25 +824,31 @@ impl Service {
                 );
                 {
                     let mut core = shared.lock();
-                    match quotas {
+                    let changed = match quotas {
                         Ok(quotas) => {
-                            core.telemetry.update_quotas(quotas.data);
                             core.health.quotas.succeed();
+                            core.telemetry.update_quotas(quotas.data)
                         }
                         Err(error) => {
+                            let changed =
+                                core.telemetry.quota_error.as_deref() != Some(error.as_str());
                             core.telemetry.quota_error = Some(error.clone());
                             core.health.quotas.fail(error);
+                            changed
                         }
+                    };
+                    if changed {
+                        core.refresh();
                     }
-                    core.refresh();
                 }
                 let wait = Duration::from_secs(60).saturating_sub(started.elapsed());
-                match recv_interruptible(&quota_receiver, &stop, wait) {
+                match wait_quota_signal(&quota_signal, wait) {
                     Recv::Signal => {
-                        if !sleep_interruptible(&stop, Duration::from_secs(2)) {
+                        if !sleep_interruptible(&stop_signal, Duration::from_secs(2)) {
                             break;
                         }
-                        while quota_receiver.try_recv().is_ok() {}
+                        let (lock, _) = &*quota_signal;
+                        lock.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
                     }
                     Recv::Timeout => {}
                     Recv::Stop => break,
@@ -772,6 +860,7 @@ impl Service {
     fn usage_loop(self: &Arc<Self>, base: String) -> impl FnOnce() + Send + 'static {
         let shared = self.clone_handle();
         let stop = Arc::clone(&self.stop);
+        let stop_signal = Arc::clone(&self.stop_signal);
         let host = self.lock().magpie_host.clone();
         move || {
             let agent = http::client(Duration::from_secs(5));
@@ -784,20 +873,25 @@ impl Service {
                 );
                 {
                     let mut core = shared.lock();
-                    match usage {
+                    let changed = match usage {
                         Ok(usage) => {
-                            core.telemetry.update_usage(usage, &host);
                             core.health.usage.succeed();
+                            core.telemetry.update_usage(usage, &host)
                         }
                         Err(error) => {
+                            let changed =
+                                core.telemetry.cost_error.as_deref() != Some(error.as_str());
                             core.telemetry.cost_error = Some(error.clone());
                             core.health.usage.fail(error);
+                            changed
                         }
+                    };
+                    if changed {
+                        core.refresh();
                     }
-                    core.refresh();
                 }
                 if !sleep_interruptible(
-                    &stop,
+                    &stop_signal,
                     Duration::from_secs(5).saturating_sub(started.elapsed()),
                 ) {
                     break;
@@ -809,6 +903,7 @@ impl Service {
     fn concurrency_loop(self: &Arc<Self>, base: String) -> impl FnOnce() + Send + 'static {
         let shared = self.clone_handle();
         let stop = Arc::clone(&self.stop);
+        let stop_signal = Arc::clone(&self.stop_signal);
         move || {
             let agent = http::client(Duration::from_secs(2));
             while !stop.load(Ordering::Acquire) {
@@ -819,24 +914,34 @@ impl Service {
                 );
                 {
                     let mut core = shared.lock();
-                    match result {
+                    let changed = match result {
                         Ok(activity) => {
+                            let changed = core.live.activity != activity
+                                || core.live.error.is_some()
+                                || !core.health.concurrency.available;
                             core.live.activity = activity;
                             core.live.error = None;
                             core.health.concurrency.succeed();
                             core.channels.set(crate::health::Source::Concurrency, None);
+                            changed
                         }
                         Err(error) => {
+                            let changed = !core.live.activity.active.is_empty()
+                                || core.live.error.as_deref() != Some(error.as_str())
+                                || core.health.concurrency.available;
                             core.live.activity = live::Activity::default();
                             core.live.error = Some(error.clone());
                             core.health.concurrency.fail(error.clone());
                             core.channels
                                 .set(crate::health::Source::Concurrency, Some(error));
+                            changed
                         }
+                    };
+                    if changed {
+                        core.refresh();
                     }
-                    core.refresh();
                 }
-                if !sleep_interruptible(&stop, Duration::from_millis(500)) {
+                if !sleep_interruptible(&stop_signal, Duration::from_millis(500)) {
                     break;
                 }
             }
@@ -861,7 +966,6 @@ impl Service {
         self.inner.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    /// 测试用：直接写入通道故障并刷新快照，验证恢复互不影响。
     #[cfg(test)]
     fn test_set_channel(&self, source: crate::health::Source, error: Option<&str>) {
         let mut core = self.lock();
@@ -894,33 +998,48 @@ enum Recv {
     Stop,
 }
 
-fn recv_interruptible(receiver: &Receiver<()>, stop: &AtomicBool, wait: Duration) -> Recv {
+fn wait_quota_signal(signal: &(Mutex<(bool, bool)>, Condvar), wait: Duration) -> Recv {
+    let (lock, cv) = signal;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let deadline = Instant::now() + wait;
     loop {
-        if stop.load(Ordering::Acquire) {
+        if guard.0 {
             return Recv::Stop;
+        }
+        if guard.1 {
+            guard.1 = false;
+            return Recv::Signal;
         }
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
             return Recv::Timeout;
         };
-        match receiver.recv_timeout(left.min(Duration::from_millis(200))) {
-            Ok(()) => return Recv::Signal,
-            Err(mpsc::RecvTimeoutError::Timeout) if left > Duration::from_millis(200) => {}
-            Err(mpsc::RecvTimeoutError::Timeout) => return Recv::Timeout,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Recv::Stop,
+        let (next_guard, waited) = cv
+            .wait_timeout(guard, left)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next_guard;
+        if waited.timed_out() && !guard.0 && !guard.1 {
+            return Recv::Timeout;
         }
     }
 }
 
-fn sleep_interruptible(stop: &AtomicBool, wait: Duration) -> bool {
+fn sleep_interruptible(signal: &(Mutex<bool>, Condvar), wait: Duration) -> bool {
+    let (lock, cv) = signal;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let deadline = Instant::now() + wait;
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        if stop.load(Ordering::Acquire) {
-            return false;
+    while !*guard {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let (next_guard, waited) = cv
+            .wait_timeout(guard, left)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next_guard;
+        if waited.timed_out() {
+            break;
         }
-        std::thread::sleep(left.min(Duration::from_millis(100)));
     }
-    !stop.load(Ordering::Acquire)
+    !*guard
 }
 
 #[derive(Deserialize)]
@@ -974,7 +1093,7 @@ struct ModelCostArgs {
     session: Option<String>,
     #[serde(default)]
     source_key: Option<String>,
-    /// 历史日期：指定时改为扫描该日日志，统计跟随所选日期而不是强制今天。
+
     #[serde(default)]
     date: Option<String>,
 }
@@ -1108,7 +1227,7 @@ mod tests {
         assert!(error.contains("路由轨迹"), "{error}");
         assert!(error.contains("活跃请求"), "{error}");
         let failed_revision = failed.revision;
-        // trace 恢复，并发故障必须保留。
+
         service.test_set_channel(crate::health::Source::Trace, None);
         let recovered = service.snapshot_arc();
         assert!(recovered.revision > failed_revision, "故障变化应发布新快照");
@@ -1121,7 +1240,7 @@ mod tests {
         service.test_set_channel(crate::health::Source::Concurrency, None);
         let clear = service.snapshot_arc();
         assert!(clear.error.is_none(), "全部恢复后快照不再带故障");
-        // 空转时不发布新快照，也不复制。
+
         assert!(service.snapshot_if_changed(Some(clear.revision)).is_none());
         let again = service.snapshot_if_changed(None).unwrap();
         assert!(Arc::ptr_eq(&clear, &again));

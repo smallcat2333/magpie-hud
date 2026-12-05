@@ -2,3 +2,13 @@
 resolver = "2"
 members = ["src-tauri", "crates/hud-core", "crates/hud-server"]
 default-members = ["src-tauri"]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.release.package.magpie-hud-core]
+opt-level = 3

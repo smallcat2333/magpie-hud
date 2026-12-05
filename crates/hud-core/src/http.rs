@@ -1,10 +1,7 @@
-//! 回环网关读取。服务端只保留分类后的短错误，不带回上游正文或请求路径。
-
 use serde::de::DeserializeOwned;
 use std::io::ErrorKind;
 use std::time::Duration;
 
-/// 分类后的网关失败。文本不含 URL、响应正文或本地路径。
 pub fn classify_ureq(error: ureq::Error) -> String {
     match error {
         ureq::Error::StatusCode(code) => format!("网关返回 HTTP {code}"),
@@ -25,8 +22,6 @@ pub fn classify_ureq(error: ureq::Error) -> String {
     }
 }
 
-/// 读取 JSON。`classify` 为假时保留桌面端原有的详细错误文本。
-/// 两条路径共用 8 MiB 上限、成功状态校验与回环地址解析，分类只改变错误文本。
 pub fn read_json<T: DeserializeOwned>(
     agent: &ureq::Agent,
     url: &str,
@@ -35,7 +30,7 @@ pub fn read_json<T: DeserializeOwned>(
     if !classify {
         return crate::live::read_json(agent, url);
     }
-    // 分类路径同样只接受回环地址，避免服务端把配置里的远端地址发出去。
+
     if !is_loopback_url(url) {
         return Err("实时路由地址必须是本机回环 HTTP 地址和端口".into());
     }
@@ -55,7 +50,6 @@ pub fn read_json<T: DeserializeOwned>(
     serde_json::from_str(&body).map_err(|_| "响应格式无效".to_string())
 }
 
-/// 只允许解析后落到回环的 http URL，与 `live::gateway_url` 同一规则。
 fn is_loopback_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("http://") else {
         return false;

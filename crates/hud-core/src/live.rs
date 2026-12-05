@@ -1,6 +1,3 @@
-//! 只读 Magpie 活跃请求/路由与本地会话标题；进行中数据只覆盖展示，不计入已完成账本。
-//! 接口契约来自 yetone/magpie 的 gateway/{active,trace}.go 与 sessions/desktop_titles.go。
-
 use crate::usage::{DailyStats, Note, RouteCard, RouteSnapshot, SessionView};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
@@ -11,7 +8,6 @@ use std::time::Duration;
 
 const FIRST_RESPONSE_WAIT_MS: u64 = 15_000;
 
-/// 路由长轮询的增量响应；ids 是当前保留集合，用于移除已淘汰请求。
 #[derive(Default, Deserialize)]
 pub struct TraceUpdate {
     pub seq: i64,
@@ -22,7 +18,6 @@ pub struct TraceUpdate {
     pub routes: Vec<LiveRoute>,
 }
 
-/// 只接收展示需要的路由字段，不保存 prompt、响应正文或密钥。
 #[derive(Clone, Default, Deserialize)]
 pub struct LiveRoute {
     pub id: i64,
@@ -30,10 +25,10 @@ pub struct LiveRoute {
     pub session: String,
     #[serde(default)]
     pub agent: String,
-    /// 只取工作目录标记，识别 Desktop 临时辅助 fork；不读取该目录内容。
+
     #[serde(default)]
     pub folder: String,
-    /// 子 Agent 身份。与 usage.jsonl 的 subagent 相同；根请求没有该字段。
+
     #[serde(default, rename = "subagentId")]
     pub subagent_id: String,
     #[serde(default)]
@@ -45,36 +40,35 @@ pub struct LiveRoute {
     pub first_text: Option<u64>,
     #[serde(default)]
     pub kind: String,
-    /// 入口组；子组及其归属只用于把选中尝试映射回实际组链。
+
     #[serde(default)]
     pub group: Option<RouteGroup>,
     #[serde(default)]
     pub order: Option<Vec<Candidate>>,
     #[serde(default)]
     pub tries: Option<Vec<Attempt>>,
-    /// 请求开始时间（Route.Time）；履历用它把 trace 与日志行按时间对齐。
+
     #[serde(default)]
     pub time: Option<String>,
-    /// 路由终态 HTTP 状态；done 但无状态不能推断成功。
+
     #[serde(default)]
     pub status: Option<i64>,
-    /// 响应报告模型（Route.Served）；与请求发送模型分开，不互相冒充。
+
     #[serde(default)]
     pub served: String,
-    /// 组规则判定的白名单摘要；when 表达式等其余字段不接收。
+
     #[serde(default)]
     pub rule: Option<TraceRule>,
-    /// 嵌套组判定，只保留组身份与规则白名单。
+
     #[serde(default)]
     pub nested: Vec<TraceNestedRule>,
 }
 
 #[derive(Clone, Default, Deserialize)]
 pub struct TraceNestedRule {
-    /// 上游 NestedRule.group：子组的 id 或 ref，用来精确关联，不按组名匹配。
     #[serde(default)]
     pub group: String,
-    /// 上游给的组名只作反序列化兼容；展示名取精确匹配到的子组，不用它匹配。
+
     #[serde(default)]
     #[allow(dead_code)]
     pub name: String,
@@ -82,16 +76,8 @@ pub struct TraceNestedRule {
     pub rule: Option<TraceRule>,
 }
 
-/// 规则判定摘要：规则目标（use）、判定强度（pick）与本轮命中的意图（classified.intent）。
-/// turn 是该请求所在用户输入（轮）的序号；
-/// held=true 表示本请求是该轮开始后追加的后续请求，沿用轮初判定、自身不触发分类；
-/// grown=true 表示同一轮内因上下文超出模型容量而重新判定，仍属同一输入；
-/// waits=true 也是同轮续行，只是网关未持有该轮初判定（或规则已变更）；
-/// compact 表示请求体被识别为 Agent 自身的会话压缩，不属于任何用户输入。
-/// 上游仅对配置了规则的组给出 rule，普通单账号路由没有 turn 可言。
 #[derive(Clone, Default, Deserialize)]
 pub struct TraceRule {
-    /// 命中的规则序号，从 1 起；显式 0 表示没有任何规则命中，缺字段则为未知。
     #[serde(default)]
     pub n: Option<i64>,
     #[serde(default, rename = "use")]
@@ -100,10 +86,10 @@ pub struct TraceRule {
     pub pick: String,
     #[serde(default)]
     pub turn: Option<i64>,
-    /// 规则优先目标当前无人可接，组按没有该规则来路由。
+
     #[serde(default)]
     pub unready: bool,
-    /// 优先目标无人可接时，实际先走的替代成员。
+
     #[serde(default)]
     pub instead: String,
     #[serde(default)]
@@ -118,15 +104,11 @@ pub struct TraceRule {
     pub classified: TraceClassified,
 }
 
-/// 意图分类结果；只取本轮命中的意图与置信度，不导出候选清单。
-/// after 是分类器被告知的上一轮意图：本轮意图为空时可作沿用线索。
-/// fallback=previous 表示分类失败沿用了上一轮意图，展示时应标注非本轮实测。
 #[derive(Clone, Default, Deserialize)]
 pub struct TraceClassified {
-    /// 实际分类器的模型标识，不预设具体供应商或模型。
     #[serde(default)]
     pub by: String,
-    /// 判定函数总耗时（毫秒）；缺失不当作零。
+
     #[serde(default)]
     pub ms: Option<i64>,
     #[serde(default)]
@@ -141,7 +123,6 @@ pub struct TraceClassified {
     pub fallback: String,
 }
 
-/// 组链信息只保留组身份、已知选择策略与直接子组，不读取成员账号或规则。
 #[derive(Clone, Default, Deserialize)]
 pub struct RouteGroup {
     #[serde(default)]
@@ -150,14 +131,13 @@ pub struct RouteGroup {
     pub reference: String,
     #[serde(default)]
     pub name: String,
-    /// 已知选择策略的结构字符串：order / rotate / usage，或空。
+
     #[serde(default)]
     pub routing: String,
     #[serde(default)]
     pub subs: Vec<RouteSubgroup>,
 }
 
-/// 子组通过 `in` 指回父组；`via` 出现在候选行，值是子组的 id 或 ref。
 #[derive(Clone, Default, Deserialize)]
 pub struct RouteSubgroup {
     #[serde(default)]
@@ -166,15 +146,14 @@ pub struct RouteSubgroup {
     pub reference: String,
     #[serde(default)]
     pub name: String,
-    /// 已知选择策略的结构字符串：order / rotate / usage，或空。
+
     #[serde(default)]
     pub routing: String,
-    /// 该子组所在的父组 id；用来核验父子关系，不按组名推断。
+
     #[serde(default, rename = "in")]
     pub parent: String,
 }
 
-/// 路由候选的账号归属，仅按尝试 id 精确匹配。
 #[derive(Clone, Default, Deserialize)]
 pub struct Candidate {
     pub id: String,
@@ -185,15 +164,14 @@ pub struct Candidate {
     pub model: String,
     #[serde(default)]
     pub who: String,
-    /// 该候选实际经过的子组 id（通常是直接子组，不含父组）。
+
     #[serde(default)]
     pub via: Vec<String>,
-    /// 组成员固定强度；与 Try.fixed 对应，不是拟合后的实际 effort。
+
     #[serde(default)]
     pub fixed: String,
 }
 
-/// 当前尝试用于显示真实模型、强度以及是否已结束。
 #[derive(Clone, Default, Deserialize)]
 pub struct Attempt {
     pub id: String,
@@ -203,8 +181,7 @@ pub struct Attempt {
     pub effort: String,
     #[serde(default)]
     pub fixed: String,
-    /// 上游语义：Effort 是本轮判定的强度选择（代替 Agent 原始强度），
-    /// 不表示该尝试最终胜出；胜出证据以终态尝试与日志交叉核对为准。
+
     #[serde(default)]
     pub picked: bool,
     #[serde(default)]
@@ -213,20 +190,18 @@ pub struct Attempt {
     pub status: Option<i64>,
     #[serde(default, rename = "firstText")]
     pub first_text: Option<u64>,
-    /// 响应报告模型；与发送模型分开。
+
     #[serde(default)]
     pub served: String,
 }
 
-/// concurrency 完整快照，空列表表示当前没有请求。
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq)]
 pub struct Activity {
     #[serde(default)]
     pub active: Vec<Active>,
 }
 
-/// upstream 可能等待首字或正在输出，不能据此声称已收到流式 Token。
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq)]
 pub struct Active {
     pub id: i64,
     #[serde(default)]
@@ -245,26 +220,23 @@ pub struct Active {
     pub route: i64,
 }
 
-/// 履历折叠所需的轮次元数据；按 route_id 累积，trace 淘汰后仍可把日志行归到输入组。
-/// time_ms 保留请求开始时间：网关重启会复用 route_id，只有 id 不够判定同一请求。
 #[derive(Clone, Debug)]
 pub struct TurnRecord {
     pub session: String,
-    /// 子 Agent ID；根请求为空。轮次序号按各自会话线独立计数。
+
     pub subagent: String,
     pub turn: i64,
-    /// 该轮开始后追加的后续请求，沿用轮初判定。
+
     pub held: bool,
     pub intent: String,
     pub after: String,
     pub sure: Option<f64>,
-    /// 上游 fallback 标记；previous 表示意图是沿用上一轮而非本轮实测。
+
     pub fallback: String,
-    /// 请求开始时间（本地毫秒），与日志 t 对齐用。
+
     pub time_ms: i64,
 }
 
-/// 判定区只发送路由白名单；不包含请求正文、规则表达式、候选账号或原始错误。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DecisionRuleView {
@@ -277,18 +249,17 @@ pub struct DecisionRuleView {
     pub confidence: Option<f64>,
     pub target: Option<String>,
     pub effort: Option<String>,
-    /// 命中的规则序号：正数是命中，显式 0 是未命中，缺字段为未知。
+
     pub n: Option<i64>,
-    /// 该请求所在用户输入的轮次序号；普通单账号路由没有轮次。
+
     pub turn: Option<i64>,
-    /// 规则优先目标当前无人可接。
+
     pub unready: bool,
-    /// 优先目标无人可接时记录的替代目标。
+
     pub instead: Option<String>,
     pub state: String,
 }
 
-/// 已确认的组身份；routing 只保留已知策略结构字符串，不读取配置。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DecisionGroupView {
@@ -299,35 +270,31 @@ pub struct DecisionGroupView {
     pub routing: Option<String>,
 }
 
-/// 判定上下文的一个阶段：按上游记录顺序排列，不是该请求的实际执行路径。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DecisionStageView {
-    /// 稳定阶段键：根组为 root，嵌套组带序号与精确身份。
     pub key: String,
     pub group: DecisionGroupView,
     pub rule: Option<DecisionRuleView>,
-    /// 该阶段只是入口顺序上的判定上下文，不表示请求按此顺序经过这些组。
+
     pub context: String,
-    /// 组身份已用 id/ref 精确关联，且父子关系有证据；否则为假，不能当成路径的一环。
+
     pub confirmed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DecisionAttemptView {
-    /// 该请求内的尝试序号，从 1 起，包含模型未记录的尝试。
     pub ordinal: i64,
     pub model: String,
     pub effort: Option<String>,
     pub state: String,
-    /// 该次尝试自己确认的组链，不借用其它尝试的路径。
+
     pub group_chain: Vec<DecisionGroupView>,
-    /// 公共前缀在未知层级截断，后续路径不能唯一确认。
+
     pub path_incomplete: bool,
 }
 
-/// 计划尝试顺序的一项；只保留序号、模型与固定强度，不发送账号或供应商。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DecisionCandidateItem {
@@ -336,7 +303,6 @@ pub struct DecisionCandidateItem {
     pub fixed: Option<String>,
 }
 
-/// 计划尝试顺序，不是已经发生的尝试；超出上限的项只计数量。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DecisionCandidatePlan {
@@ -348,64 +314,59 @@ pub struct DecisionCandidatePlan {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DecisionView {
-    /// 网关进程与路由组成的稳定身份；不使用用户输入内容作为标识。
     pub id: String,
     pub session: String,
     pub label: String,
     pub subagent: Option<String>,
     pub subagent_id: Option<String>,
     pub started_ms: Option<i64>,
-    /// 明确用户轮次的身份；包含网关、原始会话、子项与入口组，不靠正文推测。
+
     pub turn_key: Option<String>,
     pub user_turn: Option<i64>,
     pub continuation: bool,
     pub active: bool,
     pub state: String,
-    /// 活跃请求的等待原因；非等待或已结束时为 null。
+
     pub wait_reason: Option<String>,
-    /// 活跃请求的网关阶段白名单；已结束时不发送。
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
     pub rules: Vec<DecisionRuleView>,
     pub route_groups: Vec<String>,
-    /// 根组与嵌套组的有序阶段，按上游原序。
+
     pub stages: Vec<DecisionStageView>,
     pub attempts: Vec<DecisionAttemptView>,
-    /// 计划尝试顺序；没有候选时不发送。
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidate_plan: Option<DecisionCandidatePlan>,
 }
 
-/// 累积的轮次索引上限；超出后按 route_id 递增顺序淘汰最旧条目。
 const TURN_HISTORY_CAP: usize = 8192;
 
-/// 实时状态与已完成用量独立；短暂失联保留最后状态，由通道健康状态明确标注过期。
 #[derive(Default)]
 pub struct LiveState {
     pub seq: i64,
     pid: u32,
     routes: BTreeMap<i64, LiveRoute>,
-    /// trace 淘汰后仍记住已确认的辅助会话，避免完成卡再次出现。
+
     auxiliary_sessions: HashSet<String>,
-    /// 按输入折叠履历所需的轮次元数据；网关重启清空（route_id 空间随之重置）。
+
     turn_history: BTreeMap<i64, TurnRecord>,
     pub activity: Activity,
     pub names: HashMap<String, String>,
-    /// 同一 Desktop 会话的历史 CLI ID 映射到当前规范 ID；只来自标题元数据里的显式关联。
-    /// 显示名相同但无此关联的独立会话不会被合并。
+
     pub aliases: HashMap<String, String>,
-    /// 子 Agent 可读短标签，键是精确的 (父会话, 子 ID)。
+
     pub child_labels: HashMap<(String, String), String>,
     pub error: Option<String>,
 }
 
 impl LiveState {
-    /// 合并增量，服务重启或序号回退时清理旧数据。
     pub fn update(&mut self, update: TraceUpdate) {
         if self.pid != update.pid || update.seq < self.seq {
             self.routes.clear();
             self.turn_history.clear();
-            // 已确认网关重启时，旧进程的 activity 不能与新 route_id 配对。
+
             if self.pid != 0 {
                 self.activity = Activity::default();
             }
@@ -426,8 +387,6 @@ impl LiveState {
         }
     }
 
-    /// 记录用户输入（轮）内的请求序号；标题生成/压缩等辅助调用自成一个合成轮，
-    /// 与真实输入无关，不参与折叠，否则会把标题行并进用户输入组。
     fn remember_turn(&mut self, route: &LiveRoute) {
         if !route.kind.is_empty() || desktop_auxiliary(route) {
             return;
@@ -461,10 +420,7 @@ impl LiveState {
         );
     }
 
-    /// 用活跃请求覆盖展示，不改账本中的次数、费用与当日 Token。
     pub fn apply(&self, view: &mut RouteSnapshot) {
-        // Desktop 起标题等辅助任务会用临时 fork ID 发请求，但没有父级关联。
-        // 不把它画成独立会话；账本与来源统计仍保留真实消耗。
         let auxiliary_sessions: HashSet<_> = self
             .routes
             .values()
@@ -475,9 +431,7 @@ impl LiveState {
             !auxiliary_sessions.contains(session.id.as_str())
                 && !self.auxiliary_sessions.contains(&session.id)
         });
-        // 账本卡没有完整链，按精确请求身份复用同一条已结束 trace；route_id 只
-        // 是网关重启后会复用的序号，必须再核对会话、子 Agent 与开始时间才补链
-        // 和响应报告模型，不能把相邻请求的数据借过来。
+
         for session in &mut view.sessions {
             let session_id = session.id.clone();
             for card in session
@@ -514,7 +468,7 @@ impl LiveState {
         }
         let mut active_sessions = HashSet::new();
         let mut child_sessions = HashSet::new();
-        // 根上轮只取根卡片；子 Agent 上轮按子 ID 单独保存，互不混用。
+
         let previous_metrics: HashMap<_, _> = view
             .sessions
             .iter()
@@ -551,7 +505,7 @@ impl LiveState {
             if route.is_some_and(|r| r.kind == "routing" || desktop_auxiliary(r)) {
                 continue;
             }
-            // concurrency 不含子 Agent 身份；等 trace 到齐再挂卡，不能把未知请求先当根请求。
+
             if route.is_none() {
                 continue;
             }
@@ -563,12 +517,11 @@ impl LiveState {
             } else {
                 &active.session
             };
-            // 没有会话身份的请求无法正确归属，实时阶段也不显示。
+
             if session_id.is_empty() {
                 continue;
             }
             if let Some(route) = route {
-                // activity 与 trace 的身份不一致且没有显式别名时，不猜测归属。
                 if !route.session.is_empty()
                     && (active.session.is_empty()
                         || self.canonical(&active.session) == self.canonical(&route.session))
@@ -590,7 +543,7 @@ impl LiveState {
             let retrying = !settling && attempt.is_some_and(|a| a.done);
             let first_response_seen = route.is_some_and(|r| r.first_text.is_some())
                 || attempt.is_some_and(|a| a.first_text.is_some());
-            // Magpie 不实时发布首字；15 秒只表示首字状态仍未确认，不声称上游没有输出。
+
             let slow_first_response = !settling
                 && !retrying
                 && active.phase == "upstream"
@@ -701,7 +654,7 @@ impl LiveState {
             };
             if child.is_some() {
                 child_sessions.insert(session_id.to_owned());
-                // 子请求并进父会话，不新开一行，所以不会改写父会话已有的网关密钥。
+
                 if let Some(session) = view.sessions.iter_mut().find(|s| s.id == session_id) {
                     if let Some(existing) = session
                         .subagents
@@ -738,7 +691,6 @@ impl LiveState {
             }
             if let Some(session) = view.sessions.iter_mut().find(|s| s.id == session_id) {
                 if active_sessions.insert(session_id.to_owned()) {
-                    // 父会话自己的进行中请求直接盖住同会话更早的根卡片，不再并列旧的失败或取消尝试。
                     session.routes.clear();
                     session.agent = display_agent(&active.agent);
                     session.request = active.model.clone();
@@ -747,8 +699,7 @@ impl LiveState {
                 session.routes.insert(0, card);
             } else {
                 active_sessions.insert(session_id.to_owned());
-                // 进行中请求的 usage 记录尚未写入，网关密钥还不可知。沿用该会话已完成记录的密钥，
-                // 不能留空：空密钥在来源列表里会被显示成「本机」，请求一完成又跳回真实密钥。
+
                 let (caller_key_id, caller_key_name) = known_caller(view, session_id);
                 view.sessions.push(SessionView {
                     id: session_id.into(),
@@ -815,7 +766,7 @@ impl LiveState {
                 }
             }
         }
-        // 稳定排序保持原完成顺序，活跃会话始终优先可见。
+
         view.sessions
             .sort_by_key(|s| !(active_sessions.contains(&s.id) || child_sessions.contains(&s.id)));
         let aliases_changed = self.suppress_alias_roots(view);
@@ -823,7 +774,7 @@ impl LiveState {
         if let Some(session) = view.sessions.first() {
             view.notes = session.notes.clone();
         }
-        // 别名行被隐藏后，活跃计数仍按实际可见会话统计，避免“N 个请求中”虚高。
+
         let visible: HashSet<_> = view
             .sessions
             .iter()
@@ -849,7 +800,6 @@ impl LiveState {
         }
     }
 
-    /// 单个活跃主请求或子请求的实时决策，不混入内部分类器请求。
     fn decision_view(&self, route: &LiveRoute, active: &Active, session: &str) -> DecisionView {
         let stages = decision_stages(route);
         let rules = stages
@@ -941,11 +891,6 @@ impl LiveState {
         }
     }
 
-    /// 同一 Desktop 会话可能轮换 CLI ID：当前 ID 成功后，历史 ID 的取消/失败根卡
-    /// 仍在账本里各自成行。只按标题元数据的显式关联归并，不以显示名相同推断。
-    /// 当前规范 ID 的新成功根或进行中根是权威展示，会盖住历史别名里更早的根；
-    /// 历史别名自己的进行中根只覆盖其它历史别名，不反压当前 ID 的成功。
-    /// 没有其它可见内容的空别名行被移除，额度来源并入存活行，统计口径不变。
     fn suppress_alias_roots(&self, view: &mut RouteSnapshot) -> bool {
         if self.aliases.is_empty() {
             return false;
@@ -968,7 +913,7 @@ impl LiveState {
                 .copied()
                 .filter(|index| Some(*index) != canonical_index)
                 .collect();
-            // 当前 ID 的成功/活跃根：按完成时刻覆盖历史别名的更早根。
+
             let canonical_marks: Vec<_> = canonical_index
                 .into_iter()
                 .flat_map(|index| view.sessions[index].routes.iter())
@@ -990,7 +935,7 @@ impl LiveState {
                     }
                 }
             }
-            // 历史别名之间的进行中根覆盖更早的根；成功行是另一条结论，不在此被删除。
+
             for &source in &priors {
                 let active: Vec<_> = view.sessions[source]
                     .routes
@@ -1024,8 +969,7 @@ impl LiveState {
                 .routes
                 .retain(|card| !ids.contains(&card.id));
         }
-        // 先收集历史别名的额度来源，再移除空行；统计与子 Agent 身份不搬移。
-        // 即使别名行仍有子 Agent 内容而保留，额度来源也归到当前 ID，避免账号额度随旧行漂移。
+
         let mut quota_moves = Vec::new();
         let mut removed = HashSet::new();
         for members in groups.values() {
@@ -1054,7 +998,7 @@ impl LiveState {
                 }
             }
         }
-        // 有子 Agent 内容的别名行不会被移除，额度来源仍并入当前 ID，旧行不再保留副本。
+
         for (keeper, source, quota_routes) in quota_moves {
             for card in quota_routes {
                 let duplicate = view.sessions[keeper]
@@ -1065,7 +1009,6 @@ impl LiveState {
                             && existing.account == card.account
                     });
                 match duplicate {
-                    // 同一账号以日志追加顺序的新旧为准，保留较新的一条。
                     Some(index)
                         if card.updated_at.as_deref()
                             > view.sessions[keeper].quota_routes[index]
@@ -1093,30 +1036,23 @@ impl LiveState {
         true
     }
 
-    /// 历史 CLI ID 归到标题元数据声明的当前 ID；没有显式关联时保持自身。
     fn canonical<'a>(&'a self, id: &'a str) -> &'a str {
         self.aliases.get(id).map(String::as_str).unwrap_or(id)
     }
 
-    /// 仅当 trace 与账本卡指向同一请求时才允许借用其链与响应模型。
-    /// 校验会话（按显式别名归一）、子 Agent 身份与请求开始时刻；
-    /// route_id 只是重启可复用的序号，单独不能证明同一请求。
     fn trace_matches_card(&self, route: &LiveRoute, session_id: &str, card: &RouteCard) -> bool {
-        // 会话身份：卡片原始会话（history_session 或会话视图 ID）与 trace 原始会话
-        // 经同一别名规则归一后须相等；归并不靠展示名猜测。
         let card_session = card.history_session.as_deref().unwrap_or(session_id);
         if !route.session.is_empty()
             && self.canonical(&route.session) != self.canonical(card_session)
         {
             return false;
         }
-        // 子 Agent 身份：卡片有子身份时 trace 必须完全一致；根卡片不能借子请求 trace。
+
         let card_child = card.subagent_id.as_deref().unwrap_or("");
         if card_child != route.subagent_id.trim() {
             return false;
         }
-        // 开始时刻：卡片保留请求时刻（本地 HH:MM:SS），trace 开始时间落到同一秒才吻合；
-        // 两侧任一缺失不视为证据不足，因为 route_id + 会话 + 子身份已收窄到唯一请求。
+
         if let (Some(route_time), card_time) = (route.time.as_deref(), card.time.as_str()) {
             if !route_time.is_empty() && card_time != "--:--:--" {
                 return match DateTime::parse_from_rfc3339(route_time) {
@@ -1130,7 +1066,6 @@ impl LiveState {
         true
     }
 
-    /// 把历史 CLI ID 的模型用量归到当前规范会话，前端选中展示 ID 时不会漏计。
     fn fold_model_usage(&self, view: &mut RouteSnapshot) {
         if self.aliases.is_empty() {
             return;
@@ -1166,7 +1101,6 @@ impl LiveState {
         view.model_usage = folded;
     }
 
-    /// 未找到标题时明确未命名；UUID 只保留在数据身份与悬停提示中。
     fn name(&self, id: &str) -> String {
         self.names.get(id).cloned().unwrap_or_else(|| {
             if id.is_empty() {
@@ -1177,7 +1111,6 @@ impl LiveState {
         })
     }
 
-    /// 有元数据短标签时用它；否则退回「子 Agent」加 ID 前缀。
     fn child_label(&self, session: &str, child: &str) -> String {
         self.child_labels
             .get(&(session.to_owned(), child.to_owned()))
@@ -1187,56 +1120,50 @@ impl LiveState {
     }
 }
 
-/// 履历查询的实时请求摘要；只有 trace 已确认会话/子身份的请求才会出现。
 #[derive(Clone, Debug)]
 pub struct LiveHistoryRoute {
     pub route_id: i64,
-    /// trace 侧的原始会话 ID。
+
     pub session: String,
-    /// 子 Agent ID；根请求为空。
+
     pub subagent: String,
-    /// trace 的请求开始时间；不可解析时为 None，合并时无法与日志对齐。
+
     pub started_ms: Option<i64>,
-    /// 终态尝试的发送模型与强度。
+
     pub model: String,
     pub effort: String,
-    /// 候选归属的账号与供应商；无法唯一认领时为空。
+
     pub account: String,
     pub provider: String,
-    /// 响应报告模型（终态尝试优先，回退路由级）。
+
     pub served: String,
-    /// 已确认的组链；复用 route_chain 的歧义处理，不拼候选全集。
+
     pub route_groups: Vec<String>,
     pub rule_target: Option<String>,
     pub rule_effort: Option<String>,
-    /// 本轮命中的意图摘要与置信度；仅实时 trace 保留期内可用。
+
     pub rule_intent: Option<String>,
     pub rule_sure: Option<f64>,
-    /// trace 记录的终态 HTTP 状态；与日志状态冲突说明不是同一请求。
+
     pub status: Option<i64>,
-    /// running / waiting / awaiting_usage（done 但日志未到）。
+
     pub phase: &'static str,
-    /// 只有近期的 done trace 才在日志未到时单独成行；更早的只用于补全已匹配日志行。
+
     pub eligible_overlay: bool,
 }
 
-/// 履历查询的会话范围：根查询给显式别名家族，子查询精确到原始父会话＋子 ID。
 #[derive(Debug)]
 pub struct HistoryScope {
-    /// 日志按原始会话 ID 匹配的集合（查询 ID 与其显式别名双向闭包）。
     pub family: HashSet<String>,
     pub routes: Vec<LiveHistoryRoute>,
-    /// 当前范围内的轮次索引（route_id → 输入序号等）；trace 淘汰后仍可折叠日志行。
+
     pub turns: HashMap<i64, TurnRecord>,
 }
 
-/// done 的 trace 若一直等不到 usage 记录，只保留最近 10 分钟，避免永久挂起。
 const HISTORY_SETTLE_MS: i64 = 10 * 60_000;
 
 impl LiveState {
-    /// 按需提取履历的实时部分；不克隆整个 routes，也不把未确认身份的请求当根请求。
     pub fn history_scope(&self, session: &str, subagent: Option<&str>) -> HistoryScope {
-        // 显式别名家族：历史 CLI ID → 当前规范 ID，双向闭包；同名标题不建立关联。
         let canonical = self.aliases.get(session).cloned();
         let mut family = HashSet::new();
         family.insert(session.to_owned());
@@ -1256,9 +1183,8 @@ impl LiveState {
             }
             let child = route.subagent_id.trim();
             match subagent {
-                // 子履历严格按原始父会话 ID 匹配，不把别名家族里其它会话的子请求搬过来。
                 Some(wanted) if route.session != session || child != wanted => continue,
-                // 根履历覆盖显式别名家族，并排除子请求。
+
                 None if !family.contains(&route.session) || !child.is_empty() => continue,
                 _ => {}
             }
@@ -1270,8 +1196,7 @@ impl LiveState {
                 .as_deref()
                 .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
                 .map(|time| time.timestamp_millis());
-            // done 的 trace 始终保留，供已匹配的日志行补组链与规则；
-            // 只有近期的才在日志未到时单独成行，避免陈旧 trace 永久挂起。
+
             let terminal = route.tries.as_deref().unwrap_or_default().last();
             let candidate = terminal.and_then(|attempt| selected_candidate(route, attempt));
             let activity = self.activity.active.iter().find(|active| {
@@ -1338,7 +1263,7 @@ impl LiveState {
             });
         }
         routes.sort_by_key(|route| std::cmp::Reverse(route.route_id));
-        // 轮次索引按同一范围规则过滤：根查询覆盖别名家族的根请求，子查询精确到该子线。
+
         let turns = self
             .turn_history
             .iter()
@@ -1356,7 +1281,6 @@ impl LiveState {
     }
 }
 
-/// 履历实时行的阶段：done=等待用量；其余按 concurrency 相同口径区分等待与运行。
 fn history_phase(route: &LiveRoute, activity: Option<&Active>) -> &'static str {
     if route.done {
         return "awaiting_usage";
@@ -1440,7 +1364,6 @@ fn decision_rule(group: &str, rule: &TraceRule) -> DecisionRuleView {
     }
 }
 
-/// 网关阶段白名单；slot / rpm / upstream 原样保留，其余一律 unknown。
 fn decision_phase(active: &Active) -> &'static str {
     match active.phase.as_str() {
         "slot" => "slot",
@@ -1450,7 +1373,6 @@ fn decision_phase(active: &Active) -> &'static str {
     }
 }
 
-/// 活跃请求的等待原因，与 history_phase 的 15 秒口径一致；非等待时为 null。
 fn decision_wait_reason(route: &LiveRoute, active: &Active) -> Option<&'static str> {
     if history_phase(route, Some(active)) != "waiting" {
         return None;
@@ -1471,13 +1393,10 @@ fn decision_wait_reason(route: &LiveRoute, active: &Active) -> Option<&'static s
     }
 }
 
-/// 已知选择策略只认结构字符串；其它值（含配置内容）一律不外发。
 fn known_routing(value: &str) -> Option<String> {
     matches!(value, "order" | "rotate" | "usage").then(|| value.to_owned())
 }
 
-/// 根组与嵌套组按上游记录顺序组成判定上下文，不表示实际执行路径。
-/// 嵌套组只按 id/ref 精确关联；父子关系必须有证据才算确认，同名不匹配。
 fn decision_stages(route: &LiveRoute) -> Vec<DecisionStageView> {
     let Some(group) = route
         .group
@@ -1501,7 +1420,7 @@ fn decision_stages(route: &LiveRoute) -> Vec<DecisionStageView> {
         context: "recorded".to_owned(),
         confirmed: true,
     }];
-    // 只跟踪从根组开始、父子关系连续有证据的那一条；断掉之后不再确认。
+
     let mut parent = group.id.trim().to_owned();
     let mut lineage = !parent.is_empty();
     for (index, nested) in route.nested.iter().enumerate() {
@@ -1539,7 +1458,6 @@ fn decision_stages(route: &LiveRoute) -> Vec<DecisionStageView> {
     stages
 }
 
-/// 子组身份只认 id 或 ref；身份缺失、重复或组名不唯一时不关联。
 fn exact_subgroup<'a>(group: &'a RouteGroup, identity: &str) -> Option<&'a RouteSubgroup> {
     let identity = identity.trim();
     if identity.is_empty() {
@@ -1553,8 +1471,6 @@ fn exact_subgroup<'a>(group: &'a RouteGroup, identity: &str) -> Option<&'a Route
     matched.next().is_none().then_some(subgroup)
 }
 
-/// 一次尝试自己确认的组链：入口组加上该尝试候选 via 的公共前缀。
-/// 认不出候选、父子证据缺失、层级未知或多条路径只剩公共前缀时，都标记不能唯一确认。
 fn decision_attempt_chain(route: &LiveRoute, attempt: &Attempt) -> (Vec<DecisionGroupView>, bool) {
     let Some(group) = route
         .group
@@ -1569,7 +1485,7 @@ fn decision_attempt_chain(route: &LiveRoute, attempt: &Attempt) -> (Vec<Decision
         name: group.name.clone(),
         routing: known_routing(&group.routing),
     };
-    // 有尝试但认不出唯一候选：路径无法确认，只保留入口组。
+
     let Some(candidate) = selected_candidate(route, attempt) else {
         return (vec![root], true);
     };
@@ -1600,7 +1516,7 @@ fn decision_attempt_chain(route: &LiveRoute, attempt: &Attempt) -> (Vec<Decision
                 incomplete = true;
                 break;
             }
-            // 任一侧没有身份，或 in 与已确认的父组不符，都不能核验父子关系。
+
             if parent.is_empty()
                 || subgroup.parent.is_empty()
                 || subgroup.parent != parent
@@ -1629,7 +1545,7 @@ fn decision_attempt_chain(route: &LiveRoute, attempt: &Attempt) -> (Vec<Decision
             .zip(path)
             .take_while(|(left, right)| left.id == right.id && left.reference == right.reference)
             .count();
-        // 其它路径比公共前缀更长或分叉：前缀之后不能唯一确认。
+
         if length < path.len() || length < common.len() {
             incomplete = true;
         }
@@ -1640,7 +1556,6 @@ fn decision_attempt_chain(route: &LiveRoute, attempt: &Attempt) -> (Vec<Decision
     (chain, incomplete)
 }
 
-/// 计划尝试顺序最多展开 12 项；只保留序号、模型与固定强度。
 fn candidate_plan(route: &LiveRoute) -> Option<DecisionCandidatePlan> {
     let order = route.order.as_deref().filter(|order| !order.is_empty())?;
     let total = order.len() as i64;
@@ -1661,7 +1576,6 @@ fn candidate_plan(route: &LiveRoute) -> Option<DecisionCandidatePlan> {
     })
 }
 
-/// 精确识别 Desktop 的临时辅助工作目录，普通 fork/未命名短请求不受影响。
 fn desktop_auxiliary(route: &LiveRoute) -> bool {
     if route.agent != "claude-desktop" || !route.subagent_id.is_empty() {
         return false;
@@ -1675,10 +1589,6 @@ fn desktop_auxiliary(route: &LiveRoute) -> bool {
             .is_some_and(|name| name.strip_prefix("fork-").is_some_and(|id| !id.is_empty()))
 }
 
-/// 尝试 ID 是失败后休息的键，不是独立账号键。当前登录账号的键是 provider，
-/// 同组里该账号的每个模型都会复用它；其余账号是 `provider@user`，多密钥是 `provider#key`。
-/// 模型和成员原始固定强度共同定位；否则仅当 provider 与账号完全一致时认领。
-/// 不用拟合后的 effort 反推 fixed，任一身份不同就不猜。
 fn selected_candidate<'a>(route: &'a LiveRoute, attempt: &Attempt) -> Option<&'a Candidate> {
     if attempt.id.is_empty() {
         return None;
@@ -1722,9 +1632,6 @@ fn selected_candidate<'a>(route: &'a LiveRoute, attempt: &Attempt) -> Option<&'a
     identity
 }
 
-/// via 按路径顺序列出子组 id/ref，映射成组名后前置入口组。
-/// 同一账号与模型可能同时出现在多个路径上，只展示这些候选路径的共同前缀；
-/// 无法确认子组时仍保留 trace 明确给出的入口组，不把候选全集拼成实际路径。
 fn route_chain(
     route: &LiveRoute,
     attempt: Option<&Attempt>,
@@ -1758,7 +1665,6 @@ fn route_chain(
         .map(|row| {
             let mut path = Vec::new();
             for via in &row.via {
-                // 未知层级之后的路径不再确认，但已确认的父级仍有效。
                 let Some(subgroup) = group
                     .subs
                     .iter()
@@ -1787,7 +1693,6 @@ fn route_chain(
     chain
 }
 
-/// 已结束的 trace 优先用被选中尝试；多次尝试无法确认时只展示入口组。
 fn trace_served(route: &LiveRoute) -> String {
     let tries = route.tries.as_deref().unwrap_or_default();
     tries
@@ -1813,7 +1718,6 @@ fn trace_chain(route: &LiveRoute) -> Vec<String> {
     route_chain(route, attempt, candidate)
 }
 
-/// 活跃卡的更新时间跟随 Magpie 报告的已用时长；开始时间无效或结果超出日期范围时留空。
 fn updated_at(start: DateTime<chrono::FixedOffset>, elapsed_ms: u64) -> Option<String> {
     let elapsed = i64::try_from(elapsed_ms).ok()?;
     let finished = start.timestamp_millis().checked_add(elapsed)?;
@@ -1821,14 +1725,10 @@ fn updated_at(start: DateTime<chrono::FixedOffset>, elapsed_ms: u64) -> Option<S
         .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
 }
 
-/// 根卡的请求时序标记：完成卡是真实完成时刻，活跃卡是 start + 已用时长。
-/// 同一 Desktop 会话跨 CLI ID 只比较这个时刻，旧快照或无更新时间时不隐藏。
 fn root_mark(card: &RouteCard) -> Option<DateTime<chrono::FixedOffset>> {
     DateTime::parse_from_rfc3339(card.updated_at.as_deref()?).ok()
 }
 
-/// 进行中请求还没有 usage 记录，网关密钥未知。只沿用这个会话自己已完成记录里的密钥；
-/// 同名来源可能是另一台机器的另一个密钥，不能拿来填。没有记录就保持空字符串。
 fn known_caller(view: &RouteSnapshot, session_id: &str) -> (String, String) {
     view.sessions
         .iter()
@@ -1843,7 +1743,6 @@ fn known_caller(view: &RouteSnapshot, session_id: &str) -> (String, String) {
         .unwrap_or_default()
 }
 
-/// 来源文案与日志口径一致。
 fn display_agent(agent: &str) -> String {
     if agent == "claude-desktop" {
         "Claude Desktop".into()
@@ -1852,13 +1751,11 @@ fn display_agent(agent: &str) -> String {
     }
 }
 
-/// 没有元数据时只给通用标签和短 ID，不展示会话正文。
 pub(crate) fn fallback_child_label(id: &str) -> String {
     let short: String = id.chars().take(8).collect();
     format!("子 Agent {short}")
 }
 
-/// 子 Agent 元数据只取短任务名，不读取 prompt、正文或密钥。
 #[derive(Clone, Default, Deserialize)]
 struct ChildMeta {
     #[serde(default)]
@@ -1867,17 +1764,15 @@ struct ChildMeta {
     name: String,
 }
 
-/// 缓存单个子 Agent 元数据文件。短暂写坏时保留上次有效标签，删除则移除。
 #[derive(Default)]
 pub struct ChildTitles {
     files: HashMap<PathBuf, (std::time::SystemTime, u64, Option<String>)>,
-    /// 父会话目录。有未知会话时才重建，并按标题刷新节拍重试。
+
     parents: HashMap<String, PathBuf>,
     retry_missing: bool,
 }
 
 impl ChildTitles {
-    /// 只查当天快照里出现的父会话和子 ID。
     pub fn scan(
         &mut self,
         wanted: &HashSet<(String, String)>,
@@ -1888,7 +1783,6 @@ impl ChildTitles {
         self.scan_root(Some(&root), wanted)
     }
 
-    /// 在指定 projects 根下按精确父会话和子 ID 读取短标签。
     pub fn scan_root(
         &mut self,
         root: Option<&Path>,
@@ -1976,7 +1870,6 @@ impl ChildTitles {
     }
 }
 
-/// 建立父会话到目录的索引。同一 UUID 出现在不同目录时不猜测，整项留空。
 fn index_parent_dirs(root: &Path) -> HashMap<String, PathBuf> {
     let mut parents: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut remember = |name: String, path: PathBuf| {
@@ -2026,7 +1919,6 @@ fn index_parent_dirs(root: &Path) -> HashMap<String, PathBuf> {
         .collect()
 }
 
-/// 优先用短任务描述；只有元数据真有 name 字段时才用它。
 fn child_meta_label(meta: ChildMeta) -> Option<String> {
     let description = meta
         .description
@@ -2039,12 +1931,10 @@ fn child_meta_label(meta: ChildMeta) -> Option<String> {
         .or((!name.is_empty()).then_some(name))
 }
 
-/// 会话目录名只接受 UUID 形态，拒绝路径分隔。
 fn safe_session_id(id: &str) -> bool {
     !id.is_empty() && id.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-')
 }
 
-/// 文件名只接受子 ID 本身，拒绝路径分隔和父目录跳转。
 fn safe_child_id(id: &str) -> bool {
     !id.is_empty()
         && id
@@ -2052,7 +1942,6 @@ fn safe_child_id(id: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
 }
 
-/// 从当日会话快照收集需要查标签的精确父子对。
 pub fn wanted_children(view: &RouteSnapshot) -> HashSet<(String, String)> {
     let mut wanted = HashSet::new();
     for session in &view.sessions {
@@ -2070,7 +1959,6 @@ pub fn wanted_children(view: &RouteSnapshot) -> HashSet<(String, String)> {
     wanted
 }
 
-/// 实时接口仅允许回环 HTTP，避免读取配置地址时向远端发出请求。
 pub fn gateway_url(host: &str) -> Result<String, String> {
     let authority = host
         .strip_prefix("http://")
@@ -2084,7 +1972,7 @@ pub fn gateway_url(host: &str) -> Result<String, String> {
                 return None;
             }
             let port = port.parse::<u16>().ok().filter(|port| *port > 0)?;
-            // localhost 固定到 IPv4 回环，不经 hosts/DNS 解析。
+
             let ip = if *prefix == "[::1]:" {
                 "[::1]"
             } else {
@@ -2095,7 +1983,6 @@ pub fn gateway_url(host: &str) -> Result<String, String> {
     address.ok_or_else(|| "实时路由地址必须是本机回环 HTTP 地址和端口".into())
 }
 
-/// 创建绕过代理的回环客户端；超时覆盖最长 25 秒的路由长轮询。
 pub fn client(timeout: Duration) -> ureq::Agent {
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -2106,10 +1993,8 @@ pub fn client(timeout: Duration) -> ureq::Agent {
     )
 }
 
-/// JSON 响应最多 8 MiB，避免依赖 HTTP 库的隐式默认值。分类与详细两条读取路径共用。
 pub(crate) const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
 
-/// 读取外部 JSON；网络、状态码、大小及字段错误向界面报告。
 pub fn read_json<T: serde::de::DeserializeOwned>(
     agent: &ureq::Agent,
     url: &str,
@@ -2130,7 +2015,6 @@ pub fn read_json<T: serde::de::DeserializeOwned>(
     serde_json::from_str(&body).map_err(|e| format!("实时路由字段无效：{e}"))
 }
 
-/// Desktop 显式身份；只反序列化标题及其关联 ID，不读取消息、凭据和正文。
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DesktopTitle {
@@ -2147,7 +2031,6 @@ struct DesktopTitle {
     title: String,
 }
 
-/// 自定义 Agent 只提供会话 ID 与短标题，不读取对话正文。
 #[derive(Clone, Deserialize)]
 struct CustomTitleFile {
     version: u32,
@@ -2249,7 +2132,6 @@ impl CustomTitles {
     }
 }
 
-/// Claude Code 的显式标题行；消息正文从不参与命名。
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CliTitleRow {
@@ -2267,7 +2149,6 @@ struct CliTitleCursor {
     title: Option<String>,
 }
 
-/// 仅扫描当前快照的精确会话文件；缓存完整行偏移，追加时只处理新行。
 #[derive(Default)]
 pub struct CliTitles {
     files: HashMap<PathBuf, CliTitleCursor>,
@@ -2318,7 +2199,6 @@ impl CliTitles {
     }
 }
 
-/// 有界逐行读取：超长正文直接跳过，只反序列化显式 custom-title 元数据。
 fn read_cli_titles(path: &Path, id: &str, cursor: &mut CliTitleCursor) -> std::io::Result<()> {
     use std::io::{BufRead, Seek, SeekFrom};
     const MAX_TITLE_LINE: usize = 16 * 1024;
@@ -2373,17 +2253,15 @@ fn read_cli_titles(path: &Path, id: &str, cursor: &mut CliTitleCursor) -> std::i
     Ok(())
 }
 
-/// 缓存未变的标题文件；外部文件短暂写坏时保留上次有效标题，删除则移除。
 #[derive(Default)]
 pub struct Titles {
     files: HashMap<PathBuf, (std::time::SystemTime, u64, DesktopTitle)>,
     codex: crate::title_index::CodexTitles,
-    /// 显式 CLI ID 关联；与显示名无关，只描述同一个 Desktop 会话的身份轮换。
+
     aliases: HashMap<String, String>,
 }
 
 impl Titles {
-    /// 与 Magpie 相同：当前 ID 优先历史 ID；同优先级冲突不随意认领名称。
     pub fn scan(&mut self, roots: &[PathBuf]) -> HashMap<String, String> {
         let codex = std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
@@ -2467,7 +2345,7 @@ impl Titles {
         }
         self.files.retain(|path, _| found.contains(path));
         self.aliases = alias_links(self.files.values().map(|(_, _, title)| title));
-        // Codex 同一 ID 的最新完整索引行覆盖此前名称，保留既有跨来源优先级。
+
         result.extend(
             self.codex
                 .scan(codex)
@@ -2481,21 +2359,15 @@ impl Titles {
             .collect()
     }
 
-    /// 大索引尚未追平时，后台线程缩短补扫间隔；不改变并发请求轮询节拍。
     pub fn catching_up(&self) -> bool {
         self.codex.catching_up()
     }
 
-    /// 最近一次扫描得到的显式 CLI 身份关联；只做展示归一，不改变账本或统计。
     pub fn aliases(&self) -> HashMap<String, String> {
         self.aliases.clone()
     }
 }
 
-/// 同一 Desktop 会话的显式 ID 关联：当前 CLI ID、未归档 ID、清空前的 ID 和
-/// 历史 CLI ID 都归到 `cliSessionId`；没有当前 ID 时依次用未归档 ID 和
-/// `local_` 会话 ID。一个 ID 被多个 Desktop 会话声明时视为冲突，不猜测归属；
-/// 显示名不参与判断。
 fn alias_links<'a>(titles: impl Iterator<Item = &'a DesktopTitle>) -> HashMap<String, String> {
     let mut claims = HashMap::<&str, HashSet<&str>>::new();
     let mut canonical_ids = HashSet::<&str>::new();
@@ -2521,8 +2393,6 @@ fn alias_links<'a>(titles: impl Iterator<Item = &'a DesktopTitle>) -> HashMap<St
         .into_iter()
         .chain(title.prior_cli_session_ids.iter())
         {
-            // 一个 ID 同时是另一个 Desktop 会话的当前 ID 时，说明身份已被重新分配给
-            // 独立会话，不能再当历史别名归并。
             if alias.is_empty()
                 || alias == canonical
                 || !safe_session_id(alias)
@@ -2546,7 +2416,6 @@ fn alias_links<'a>(titles: impl Iterator<Item = &'a DesktopTitle>) -> HashMap<St
         .collect()
 }
 
-/// 精确身份映射，同级重名争议留空；不依赖 UUID 前缀猜测。
 fn add_title(names: &mut HashMap<String, (u8, String)>, id: &str, title: &str, rank: u8) {
     if id.is_empty() {
         return;
@@ -2565,7 +2434,6 @@ fn add_title(names: &mut HashMap<String, (u8, String)>, id: &str, title: &str, r
     }
 }
 
-/// 只列目录，不跟随文件加载未知内容。
 fn directories(path: &Path) -> Vec<PathBuf> {
     fs::read_dir(path)
         .into_iter()
@@ -2576,7 +2444,6 @@ fn directories(path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Desktop 官方版和第三方供应商版的本机数据目录。
 pub fn desktop_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for var in ["LOCALAPPDATA", "APPDATA"] {
@@ -2653,8 +2520,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// 完成卡从同 route_id 的 trace 补组链，但保留日志算出的完成时间；
-    /// 没有同 id 的 trace 时保持空链并继续显示完成时间。
     #[test]
     fn completed_card_reuses_trace_chain_without_renewing_time() {
         let now = Local::now();
@@ -2708,7 +2573,6 @@ mod tests {
         assert_eq!(card.route_groups, vec!["自动", "干活"]);
         assert_eq!(card.updated_at, baseline_time, "复用组链不得改写完成时间");
 
-        // 同会话但 route_id 不匹配的 trace 不能被借用。
         live.routes.clear();
         live.routes.insert(
             70,
@@ -2732,7 +2596,6 @@ mod tests {
         assert_eq!(card.updated_at, baseline_time);
     }
 
-    /// route_id 相同但会话、子 Agent 或开始时刻不同时，不能借用响应报告模型。
     #[test]
     fn served_enrichment_requires_exact_session_subagent_and_time() {
         let now = Local::now();
@@ -2743,7 +2606,6 @@ mod tests {
         ledger.ingest(row.to_string().as_bytes());
         let base = || ledger.snapshot("h", "ready", None);
 
-        // 会话不同：即使 route_id 相同也不能把别的会话的 served 借过来。
         let mut live = LiveState::default();
         live.routes.insert(
             7,
@@ -2762,7 +2624,6 @@ mod tests {
         assert_eq!(card.served, None, "不同会话不能借用 served");
         assert_eq!(card.model, "sent-model");
 
-        // 子 Agent 不同：根请求的 trace 不能覆盖子请求卡片。
         live.routes.insert(
             7,
             LiveRoute {
@@ -2782,7 +2643,6 @@ mod tests {
             "根 trace 不能覆盖子卡片"
         );
 
-        // 开始时刻不同：网关重启复用 route_id 后，旧请求不能吃到新请求的 served。
         let earlier = now - chrono::Duration::hours(2);
         live.routes.insert(
             7,
@@ -2803,7 +2663,6 @@ mod tests {
             "不同时刻不能借用 served"
         );
 
-        // 三者都吻合时才补上响应报告模型。
         live.routes.insert(
             7,
             LiveRoute {
@@ -2823,7 +2682,6 @@ mod tests {
         assert_eq!(card.model, "exact-served");
     }
 
-    /// 活跃请求提前显示，不重复累计；完成与失联都停止活跃态。
     #[test]
     fn live_overlay_does_not_count_unfinished_usage() {
         let now = Local::now();
@@ -2864,8 +2722,6 @@ mod tests {
         assert!(finished.sessions.is_empty());
     }
 
-    /// 进行中请求的 usage 记录还没落地，沿用该会话已完成记录的网关密钥，
-    /// 不留空密钥把来源显示成「本机」。会话没有记录时再按来源找，两边都没有就保持空。
     #[test]
     fn live_request_keeps_known_caller_until_usage_arrives() {
         let now = Local::now();
@@ -2899,7 +2755,6 @@ mod tests {
         assert_eq!(view.sessions[0].caller_key_id, "key-1");
         assert_eq!(view.sessions[0].caller_key_name, "杨润杰");
 
-        // 全新会话没有已完成记录：保持空字符串，不拿别的会话的密钥来填。
         live.activity.active.push(Active {
             id: 3,
             session: "beta".into(),
@@ -2918,7 +2773,7 @@ mod tests {
             },
         );
         live.apply(&mut view);
-        // 另一个会话即使来源同名，也可能是另一台机器的另一个密钥，不能借用 alpha 的。
+
         let beta = view
             .sessions
             .iter()
@@ -2927,7 +2782,6 @@ mod tests {
         assert!(beta.caller_key_id.is_empty() && beta.caller_key_name.is_empty());
     }
 
-    /// 未到阈值的上游为蓝色运行，仍活跃的已结束 trace 不撤卡。
     #[test]
     fn active_request_stays_visible_through_waiting_and_trace_completion() {
         let now = Local::now();
@@ -3026,7 +2880,6 @@ mod tests {
         assert_eq!(finished.daily, baseline.daily);
     }
 
-    /// 根与子请求共用 15 秒边界，重复刷新不重置，首字依据或结束后恢复。
     #[test]
     fn first_response_warning_uses_active_elapsed_without_mutating_usage() {
         let now = Local::now();
@@ -3074,7 +2927,7 @@ mod tests {
                 }
                 assert_eq!(view.daily, baseline.daily);
             }
-            // 等待期间切会话、刷新或路由尝试更新不影响 active 的已运行时间。
+
             live.routes.get_mut(&10).unwrap().tries = Some(vec![Attempt::default()]);
             let mut repeated = baseline.clone();
             live.apply(&mut repeated);
@@ -3111,7 +2964,7 @@ mod tests {
             let mut gone = baseline.clone();
             live.apply(&mut gone);
             assert!(gone.sessions.is_empty());
-            // 新请求沿用会话身份，但使用它自己的 active.ms。
+
             live.activity.active.push(Active {
                 id: 2,
                 session: "alpha".into(),
@@ -3143,7 +2996,6 @@ mod tests {
         }
     }
 
-    /// 未知身份不挂伪根请求；trace 到齐后首次直接作为子 Agent 出现。
     #[test]
     fn pending_identity_moves_to_child_when_trace_arrives() {
         let now = Local::now();
@@ -3189,7 +3041,6 @@ mod tests {
         assert!(internal.sessions.is_empty());
     }
 
-    /// 没有会话身份的活跃请求不显示，不论实时输出量大小。
     #[test]
     fn skips_every_sessionless_active_request() {
         let now = Local::now();
@@ -3216,7 +3067,6 @@ mod tests {
         assert!(view.sessions.is_empty());
     }
 
-    /// 只引用同一会话最近完成的一轮；并发卡片共用上轮值，不累计到本轮。
     #[test]
     fn active_metrics_reference_previous_round_in_same_session() {
         let now = Local::now();
@@ -3301,7 +3151,6 @@ mod tests {
             .all(|card| !card.metrics_are_previous));
     }
 
-    /// 子请求挂在父会话下；未知身份不覆盖已完成根卡或借用任何指标。
     #[test]
     fn active_children_mount_without_replacing_completed_root() {
         let now = Local::now();
@@ -3411,7 +3260,6 @@ mod tests {
         assert_eq!(session.daily.requests, 2);
     }
 
-    /// 只有子 Agent 时父会话不编造已完成根卡片。
     #[test]
     fn child_only_session_keeps_root_routes_empty() {
         let now = Local::now();
@@ -3441,7 +3289,6 @@ mod tests {
         assert!(view.sessions[0].request.is_empty());
     }
 
-    /// 只有父会话进行中时，已完成根卡片被替换，不和实时行重复。
     #[test]
     fn root_live_replaces_completed_root_without_duplicating() {
         let now = Local::now();
@@ -3516,10 +3363,10 @@ mod tests {
         ledger.ingest(later.to_string().as_bytes());
         let mut after = ledger.snapshot("h", "ready", None);
         live.apply(&mut after);
-        // 进行中的根请求盖住同会话全部旧尝试，包括刚落盘的失败行，避免运行中与失败卡并列。
+
         assert_eq!(after.sessions[0].routes.len(), 1);
         assert_eq!(after.sessions[0].routes[0].state, "running");
-        // 请求结束后账本的最新失败卡重新出现，失败证据不丢。
+
         live.activity.active.clear();
         let mut settled = ledger.snapshot("h", "ready", None);
         live.apply(&mut settled);
@@ -3529,7 +3376,6 @@ mod tests {
             .any(|card| card.state == "failed" && card.account == "later@example.com"));
     }
 
-    /// 标签只认精确父会话和子 ID；坏文件保留上次有效描述，进行中和完成行都使用它。
     #[test]
     fn child_labels_match_exact_parent_and_cover_active_and_completed() {
         let root =
@@ -3644,7 +3490,6 @@ mod tests {
         assert!(session.routes.iter().all(|card| card.subagent_id.is_none()));
     }
 
-    /// 同一父 UUID 出现在两个项目目录时不认领任一标签。
     #[test]
     fn duplicate_parent_directories_do_not_claim_a_label() {
         let root =
@@ -3667,7 +3512,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// 同一账号、模型可在多个组成员中重复出现；重复行不构成账号歧义。
     #[test]
     fn selected_candidate_accepts_duplicate_model_rows_with_same_identity() {
         let route = LiveRoute {
@@ -3703,7 +3547,6 @@ mod tests {
         );
     }
 
-    /// 尝试未提供模型时，仅从精确 ID 的所有候选一致的身份认领，不用请求模型推断。
     #[test]
     fn selected_candidate_accepts_missing_model_only_with_same_identity() {
         let route = LiveRoute {
@@ -3745,7 +3588,6 @@ mod tests {
         );
     }
 
-    /// 同 ID、同模型但账号或供应商不同，模型已知与缺失时都必须拒绝认领。
     #[test]
     fn selected_candidate_rejects_conflicting_account_or_provider() {
         for (provider, who) in [("provider-a", "account-b"), ("provider-b", "account-a")] {
@@ -3785,8 +3627,6 @@ mod tests {
         }
     }
 
-    /// 同一 Desktop 会话轮换 CLI ID 后，当前 ID 的新成功根隐藏历史 ID 的更早取消；
-    /// 只按显式关联归并，保留统计和额度路由。
     #[test]
     fn alias_roots_hide_older_cancelled_rows_from_prior_cli_ids() {
         let now = Local::now();
@@ -3836,7 +3676,7 @@ mod tests {
         let shown = first.clone();
         assert_eq!(shown.routes.len(), 1);
         assert_eq!(shown.routes[0].state, "success");
-        // 展示归一不得改变当日统计或额度来源。
+
         assert_eq!(view.daily, baseline.daily);
         let quota_accounts = |sessions: &[SessionView]| {
             let mut accounts: Vec<_> = sessions
@@ -3858,7 +3698,7 @@ mod tests {
             .map(|session| session.daily.requests)
             .sum();
         assert_eq!(total, 3);
-        // 展示行消失不会改写每个会话自己的统计或全局统计。
+
         assert_eq!(
             first.daily,
             baseline
@@ -3870,7 +3710,6 @@ mod tests {
         );
     }
 
-    /// 显示名相同但没有显式 CLI 关联的独立 Desktop 会话必须保留；活跃根卡也不被旧成功隐藏。
     #[test]
     fn alias_suppression_keeps_independent_sessions_and_active_roots() {
         let now = Local::now();
@@ -3897,12 +3736,11 @@ mod tests {
         }
         let mut view = baseline.clone();
         live.apply(&mut view);
-        // 无显式关联的同名会话保留自己的取消卡。
+
         assert!(view.sessions.iter().any(|session| session.id == unrelated
             && session.routes.iter().any(|card| card.state == "cancelled")));
         assert!(view.sessions.iter().all(|session| session.id != prior));
 
-        // 历史 ID 上仍有进行中的根请求时，进行中的行保留；当前 ID 的成功不会被反压。
         live.routes.insert(
             80,
             LiveRoute {
@@ -3934,7 +3772,6 @@ mod tests {
         assert_eq!(active.daily, baseline.daily);
     }
 
-    /// 子 Agent 身份仍挂在各自的父会话下；别名只隐藏没有其它可见内容的旧式根行。
     #[test]
     fn alias_suppression_preserves_child_identity_and_content() {
         let now = Local::now();
@@ -3957,7 +3794,7 @@ mod tests {
         live.aliases.insert(prior.into(), current.into());
         let mut view = baseline.clone();
         live.apply(&mut view);
-        // 旧别名仍有子 Agent 完成记录，保留整行与其子身份；比规范行成功更早的取消根被盖住。
+
         let old = view
             .sessions
             .iter()
@@ -3976,7 +3813,7 @@ mod tests {
             .unwrap();
         assert!(shown.completed_subagents.is_empty());
         assert_eq!(view.daily, baseline.daily);
-        // 别名行因子 Agent 内容保留时，额度来源仍并入当前 ID，不随旧行漂移。
+
         let accounts = |session: &SessionView| {
             let mut accounts: Vec<_> = session
                 .quota_routes
@@ -4092,7 +3929,6 @@ mod tests {
         fs::remove_dir(&directory).unwrap();
     }
 
-    /// 标题元数据里的显式 CLI 关联形成别名映射；同名、冲突声明与无当前 ID 时都不猜。
     #[test]
     fn title_aliases_follow_explicit_metadata_only() {
         let title = |session: &str, cli: &str, prior: &[&str]| DesktopTitle {
@@ -4118,7 +3954,7 @@ mod tests {
         );
         assert_eq!(aliases.get(prior).map(String::as_str), Some(current));
         assert_eq!(aliases.len(), 1, "同名独立会话不应产生关联");
-        // 同一历史 ID 被两个 Desktop 会话声明：冲突，不归并。
+
         let conflict = alias_links(
             [
                 title(
@@ -4135,7 +3971,7 @@ mod tests {
             .iter(),
         );
         assert!(conflict.is_empty());
-        // 历史 ID 已经是另一个独立 Desktop 会话的当前 ID：身份已重新分配，不归并。
+
         let reassigned = alias_links(
             [
                 title(
@@ -4148,7 +3984,7 @@ mod tests {
             .iter(),
         );
         assert!(reassigned.is_empty());
-        // 没有当前 CLI ID 时退回 local_ 会话 ID。
+
         let fallback = alias_links(
             [title(
                 "local_99999999-9999-4999-8999-999999999999",
@@ -4161,7 +3997,7 @@ mod tests {
             fallback.get(prior).map(String::as_str),
             Some("99999999-9999-4999-8999-999999999999")
         );
-        // 当前 ID 为空但存在未归档 ID 时，用它作为规范身份，未归档 ID 不再自映射。
+
         let unarchived = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         let fallback = alias_links(
             [DesktopTitle {
@@ -4177,7 +4013,6 @@ mod tests {
         assert!(!fallback.contains_key(unarchived));
     }
 
-    /// 同一标题文件返回的别名来自显式 ID 字段，不受标题显示名影响。
     #[test]
     fn titles_scan_exposes_alias_links_without_merging_titles() {
         let root =
@@ -4297,7 +4132,6 @@ mod tests {
         }
     }
 
-    /// 只监听临时回环端口；不依赖正在运行的 Magpie。
     fn json_test_response(headers: &str, body: String) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4310,7 +4144,7 @@ mod tests {
                 .unwrap();
             let mut request = [0; 4096];
             let _ = socket.read(&mut request).unwrap();
-            // 客户端超限后主动断开是预期行为。
+
             let _ = socket.write_all(response.as_bytes());
         });
         (url, server)
@@ -4327,7 +4161,6 @@ mod tests {
         );
         server.join().unwrap();
         for length_header in [false, true] {
-            // 没有 Content-Length 时也必须限制流式读取。
             let body = format!("\"{}\"", "x".repeat(MAX_JSON_BYTES as usize));
             let headers = if length_header {
                 format!("200 OK\r\nContent-Length: {}", body.len())
@@ -4354,7 +4187,6 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// 重启替换路由缓存；同级标题争议未知，当前身份优先历史身份。
     #[test]
     fn handles_restart_and_exact_title_identity() {
         let mut live = LiveState::default();
@@ -4454,7 +4286,7 @@ mod tests {
             }
         )
         .is_some());
-        // 当前登录账号的休息键是 provider，组内每个模型各有一行。
+
         let shared = LiveRoute {
             order: Some(vec![
                 Candidate {
@@ -4493,7 +4325,7 @@ mod tests {
             signed_in.map(|c| (c.provider.as_str(), c.who.as_str())),
             Some(("codex", "one@example.com"))
         );
-        // 模型不在计划里，或同一键对应不同账号时，保持选择中，不用请求模型补身份。
+
         assert!(selected_candidate(
             &shared,
             &Attempt {
@@ -4533,7 +4365,6 @@ mod tests {
         .is_none());
     }
 
-    /// 组链只跟随选中尝试的 via，并经子组 id/ref 映射组名；不含最终模型。
     #[test]
     fn route_chain_follows_selected_attempt_only() {
         let route = LiveRoute {
@@ -4586,7 +4417,6 @@ mod tests {
             vec!["自动", "干活"]
         );
 
-        // 选中的候选缺少 via：只报入口组，绝不借用其它候选的子组。
         let legacy = LiveRoute {
             group: route.group.clone(),
             order: Some(vec![Candidate {
@@ -4605,7 +4435,6 @@ mod tests {
         );
     }
 
-    /// 同一尝试的候选子组不一致或未知时，仍保留已确认的入口组。
     #[test]
     fn route_chain_rejects_conflicting_or_unknown_via() {
         let group = Some(RouteGroup {
@@ -4659,7 +4488,7 @@ mod tests {
             route_chain(&unknown, Some(&attempt), Some(&candidate)),
             vec!["自动"]
         );
-        // 旧 trace 没有 group：不猜链。
+
         assert!(route_chain(&LiveRoute::default(), Some(&attempt), Some(&candidate)).is_empty());
     }
 
@@ -4722,7 +4551,7 @@ mod tests {
             vec!["normal"]
         );
         assert_eq!(view.daily, daily);
-        // trace 滚动淘汰、网关重启之后，不重新出现辅助完成卡。
+
         live.update(TraceUpdate {
             pid: 2,
             seq: 0,
@@ -4735,7 +4564,6 @@ mod tests {
         assert_eq!(view.daily.requests, 2);
     }
 
-    /// 多层 via 保留顺序；同一模型也有直达候选时不能把深层路径当作已确定。
     #[test]
     fn nested_route_chain_preserves_order_and_common_prefix() {
         let candidate = Candidate {
@@ -4785,7 +4613,7 @@ mod tests {
             ..candidate.clone()
         });
         assert_eq!(trace_chain(&route), vec!["自动", "干活"]);
-        // 截图中的实际形态：相同账号/模型还存在无 via 的直达候选。
+
         route.order.as_mut().unwrap().push(Candidate {
             via: Vec::new(),
             ..candidate
@@ -4795,7 +4623,6 @@ mod tests {
         assert_eq!(trace_chain(&route), vec!["自动"]);
     }
 
-    /// 同账号同模型跨组出现时按原始固定强度区分，不用拟合后的 High 猜 Max。
     #[test]
     fn route_chain_distinguishes_fixed_members_of_the_same_model() {
         let mut route: LiveRoute = serde_json::from_value(serde_json::json!({
@@ -4829,7 +4656,6 @@ mod tests {
         );
     }
 
-    /// 活跃卡 updatedAt 取 start + 已用毫秒，按 UTC 毫秒精度输出。
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_desktop_roots_include_application_support() {
@@ -4868,7 +4694,7 @@ mod tests {
         assert_eq!(card.updated_at, updated_at(now.into(), 3_200));
         assert!(card.updated_at.as_deref().unwrap().ends_with('Z'));
         assert_eq!(card.time.len(), 8);
-        // 无子组信息时组链为空，不用模型名填充。
+
         assert!(card.route_groups.is_empty());
     }
 
@@ -4923,7 +4749,6 @@ mod tests {
         }
     }
 
-    /// 规则白名单只取 use/pick；when 表达式与其余字段不进入结构，时间/状态/响应模型可用。
     #[test]
     fn history_whitelist_keeps_rule_summary_and_terminal_fields() {
         let now = Local::now();
@@ -4942,7 +4767,7 @@ mod tests {
         assert_eq!(route.served, "served-x");
         let attempt = route.tries.as_deref().unwrap().last().unwrap();
         assert_eq!(attempt.served, "served-try");
-        // 终态尝试的响应模型优先于路由级。
+
         let mut live = LiveState::default();
         live.routes.insert(31, route);
         let scope = live.history_scope("alpha", None);
@@ -4954,7 +4779,6 @@ mod tests {
         assert_eq!(summary.rule_effort.as_deref(), Some("xhigh"));
     }
 
-    /// 履历范围：显式别名家族双向闭包、子身份精确匹配、分类器/辅助/过期 done 剔除、阶段口径。
     #[test]
     fn history_scope_filters_family_child_and_phase() {
         let now = Local::now();
@@ -4974,7 +4798,7 @@ mod tests {
             }]),
             ..LiveRoute::default()
         };
-        // 当前规范 ID 的运行请求：上游阶段 → running。
+
         live.routes.insert(1, base(1, "cur"));
         live.activity.active.push(Active {
             id: 11,
@@ -4986,20 +4810,20 @@ mod tests {
             route: 1,
             ..Active::default()
         });
-        // 历史别名的子请求：只有精确 (家族, 子ID) 查询可见。
+
         let mut child = base(2, "h1");
         child.subagent_id = "c1".into();
         live.routes.insert(2, child);
-        // 分类器调用不进履历。
+
         let mut routing = base(3, "cur");
         routing.kind = "routing".into();
         live.routes.insert(3, routing);
-        // Desktop 临时辅助 fork 不进履历。
+
         let mut auxiliary = base(4, "aux-s");
         auxiliary.agent = "claude-desktop".into();
         auxiliary.folder = "C:/x/ccd-session-secrets/fork-1".into();
         live.routes.insert(4, auxiliary);
-        // 等待并发空位 → waiting。
+
         live.routes.insert(5, base(5, "h2"));
         live.activity.active.push(Active {
             id: 15,
@@ -5011,17 +4835,17 @@ mod tests {
             route: 5,
             ..Active::default()
         });
-        // done 但日志迟迟未到：超过 10 分钟不再挂起。
+
         let mut stale = base(6, "cur");
         stale.done = true;
         stale.time = Some(rfc(11 * 60_000));
         live.routes.insert(6, stale);
-        // done 且仍在窗口内 → awaiting_usage。
+
         let mut settling = base(7, "cur");
         settling.done = true;
         settling.time = Some(rfc(5 * 60_000));
         live.routes.insert(7, settling);
-        // 无 trace 的活跃请求不能先当根请求；与其它会话的请求不串。
+
         live.activity.active.push(Active {
             id: 18,
             session: "stranger".into(),
@@ -5042,7 +4866,7 @@ mod tests {
                 .collect::<std::collections::HashSet<_>>()
         );
         let root_ids: Vec<i64> = scope.routes.iter().map(|route| route.route_id).collect();
-        // done 的 trace 始终保留用于补全日志行；6 号只是不再单独成行。
+
         assert_eq!(
             root_ids,
             vec![7, 6, 5, 1],
@@ -5073,7 +4897,6 @@ mod tests {
             "running"
         );
 
-        // 子请求只归属原始父会话 h1，规范 ID 查不到它。
         let child_scope = live.history_scope("h1", Some("c1"));
         assert_eq!(child_scope.routes.len(), 1);
         assert_eq!(child_scope.routes[0].subagent, "c1");
@@ -5096,7 +4919,6 @@ mod tests {
         );
     }
 
-    /// 轮次累积：只记带 turn 的真实输入请求，范围过滤与网关重启清理同 routes 口径。
     #[test]
     fn turn_history_accumulates_filters_and_clears() {
         let now = Local::now();
@@ -5119,13 +4941,9 @@ mod tests {
             ids: vec![1, 2, 3, 4, 5],
             routes: vec![
                 route(1, "s1", "", "", Some(3)),
-                // 标题生成自成一个合成轮，不属于用户输入，不参与折叠。
                 route(2, "s1", "", "title_generation", Some(1)),
-                // 子 Agent 线独立计数，只在子查询里可见。
                 route(3, "s1", "c1", "", Some(1)),
-                // 其它会话的轮次不进 s1 的履历。
                 route(4, "s2", "", "", Some(1)),
-                // 无 turn 的请求（非规则组）不记。
                 route(5, "s1", "", "", None),
             ],
         });
@@ -5142,7 +4960,6 @@ mod tests {
             .iter()
             .all(|(id, _)| *id != 1));
 
-        // 网关重启（pid 变化）清空累积，route_id 空间随之重置。
         live.update(TraceUpdate {
             seq: 1,
             pid: 8,
@@ -5152,7 +4969,6 @@ mod tests {
         assert!(live.history_scope("s1", None).turns.is_empty());
     }
 
-    /// 网关没有轮初判定的 waits 也是同轮续行，不能因缺少 held 就开新组。
     #[test]
     fn turn_history_recognizes_waits_and_grown_continuations() {
         let mut live = LiveState::default();
@@ -5188,7 +5004,6 @@ mod tests {
         }
     }
 
-    /// 分类模型、嵌套判定、实际尝试和完成结果均来自同一路由的白名单字段。
     #[test]
     fn decision_view_uses_trace_evidence_and_ignores_unrelated_sessions() {
         let mut live = LiveState::default();
@@ -5255,7 +5070,6 @@ mod tests {
         assert_eq!(snapshot.decisions[0].state, "success");
     }
 
-    /// 第 7 轮命中第 5 条规则且字段齐全；嵌套组按上游原序，缺身份的同名组不关联。
     #[test]
     fn decision_turn_identity_isolates_scope_and_tracks_continuations() {
         let mut live = LiveState {
@@ -5399,14 +5213,13 @@ mod tests {
         assert_eq!(stages[1].group.routing.as_deref(), Some("rotate"));
         assert!(stages[1].confirmed, "in 指向根组，父子有证据");
         assert_eq!(stages[1].rule.as_ref().unwrap().state, "held");
-        // later 的 in 也指向根组，不接在 worker 之后：保留记录顺序，但不确认成路径。
+
         assert!(!stages[2].confirmed);
         assert_eq!(stages[2].group.name, "收尾");
         assert_eq!(stages[2].rule.as_ref().unwrap().n, Some(0));
         assert_eq!(stages[2].rule.as_ref().unwrap().state, "missing");
         assert!(stages.iter().all(|stage| stage.context == "recorded"));
 
-        // 缺 n 是未知，显式 0 才是未命中。
         let missing: LiveRoute = serde_json::from_value(serde_json::json!({
             "id": 71, "group": {"name": "自动"}, "rule": {"turn": 7}
         }))
@@ -5414,7 +5227,6 @@ mod tests {
         assert_eq!(decision_stages(&missing)[0].rule.as_ref().unwrap().n, None);
     }
 
-    /// 两次尝试各自取自己的候选路径；模型未记录的尝试也保留。
     #[test]
     fn decision_attempts_keep_distinct_chains_without_dropping_blank_models() {
         let route: LiveRoute = serde_json::from_value(serde_json::json!({
@@ -5461,7 +5273,6 @@ mod tests {
         assert_eq!(decision.attempts[1].state, "running");
     }
 
-    /// 同名子组只按身份关联；父子关系错误或未知层级截断，已确认的父级仍保留。
     #[test]
     fn decision_chain_rejects_ambiguous_names_and_broken_parents() {
         let route: LiveRoute = serde_json::from_value(serde_json::json!({
@@ -5507,7 +5318,6 @@ mod tests {
         );
         assert!(incomplete);
 
-        // 认不出唯一候选：只留入口组，并标明路径不能确认。
         let unknown: LiveRoute = serde_json::from_value(serde_json::json!({
             "id": 12, "group": {"id": "root", "name": "自动"},
             "order": [
@@ -5522,7 +5332,6 @@ mod tests {
         assert_eq!(chain.len(), 1);
         assert!(incomplete, "候选身份冲突时不能把入口组当成完整路径");
 
-        // 多条路径只共享前缀：前缀之后不能唯一确认。
         let forked: LiveRoute = serde_json::from_value(serde_json::json!({
             "id": 13, "group": {"id": "root", "name": "自动", "subs": [
                 {"id": "worker", "name": "干活", "in": "root"},
@@ -5546,7 +5355,6 @@ mod tests {
         );
         assert!(incomplete, "公共前缀被截短后必须标路径不完整");
 
-        // 子组没有 in：父组身份再明确也不能核验，截断并标不完整。
         let unlinked: LiveRoute = serde_json::from_value(serde_json::json!({
             "id": 14, "group": {"id": "root", "name": "自动", "subs": [
                 {"id": "worker", "name": "干活"}
@@ -5560,7 +5368,6 @@ mod tests {
         assert!(incomplete, "缺 in 不能当成已确认的父子关系");
     }
 
-    /// 候选计划最多 12 项并标记省略数；账号、供应商与私有字段不外发。
     #[test]
     fn candidate_plan_truncates_and_keeps_account_identity_private() {
         let order: Vec<_> = (0..15)
@@ -5615,7 +5422,6 @@ mod tests {
         }
     }
 
-    /// 轮次索引有界：超出上限后最旧的条目被淘汰，不会无限增长。
     #[test]
     fn turn_history_evicts_oldest_beyond_cap() {
         let now = Local::now();

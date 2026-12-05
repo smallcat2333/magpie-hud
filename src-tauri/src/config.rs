@@ -1,8 +1,3 @@
-//! 悬浮窗本地配置。
-//!
-//! 配置只保存路径、显示地址、窗口位置和置顶开关，不保存 usage 记录或凭据。
-//! 外部配置损坏时返回明确错误，由调用方显示并恢复默认可操作窗口。
-
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,44 +9,38 @@ pub const DEFAULT_HISTORY_SCAN_MB: u64 = 4;
 pub const MIN_HISTORY_SCAN_MB: u64 = 1;
 pub const MAX_HISTORY_SCAN_MB: u64 = 64;
 
-/// 逻辑像素表示的窗口位置与尺寸。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowPlacement {
-    /// 窗口左边，单位为逻辑像素。
     pub x: f64,
-    /// 窗口顶边，单位为逻辑像素。
+
     pub y: f64,
-    /// 窗口宽度，单位为逻辑像素。
+
     pub width: f64,
-    /// 窗口高度，单位为逻辑像素。
+
     pub height: f64,
 }
 
-/// 可持久化的全部产品配置。所有字段均支持默认值，旧版本或手工编辑缺字段可平滑加载。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppConfig {
-    /// 配置结构版本号，供后续兼容升级识别。
     pub schema_version: u32,
-    /// 为空时使用当前用户主目录下的默认 usage.jsonl。
+
     pub usage_jsonl_path: String,
-    /// 本机 Magpie 网关地址，用于显示和只读实时路由；仅允许回环 HTTP。
+
     pub magpie_host: String,
-    /// 上次可见的正常窗口位置与尺寸；首次运行为空。
-    /// 只保存稳定矩形，不保存最小化哨兵坐标、零尺寸或隐藏态。
+
     pub window: Option<WindowPlacement>,
-    /// 用量详情最后的正常位置与尺寸；旧配置缺少此项时首次居中。
+
     pub details_window: Option<WindowPlacement>,
-    /// 是否置顶，默认 true。
+
     pub always_on_top: bool,
-    /// 会话履历末尾扫描预算（单位 MiB，范围 1–64，默认 4）。
+
     pub history_scan_mb: u64,
-    /// 数据源选择与系统凭据引用；兼容旧版配置，绝不保存查看密钥。
+
     pub connection: crate::remote::ConnectionConfig,
 }
 
 impl Default for AppConfig {
-    /// 返回首次运行配置：默认路径、本机显示地址、无保存位置、置顶。
     fn default() -> Self {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
@@ -66,7 +55,6 @@ impl Default for AppConfig {
     }
 }
 
-/// 将履历扫描预算从 MiB 转为字节并钳制在安全区间（1–64 MiB）。
 pub fn history_scan_bytes(config: &AppConfig) -> u64 {
     let mb = if config.history_scan_mb == 0 {
         DEFAULT_HISTORY_SCAN_MB
@@ -77,7 +65,6 @@ pub fn history_scan_bytes(config: &AppConfig) -> u64 {
     mb * 1024 * 1024
 }
 
-/// 解析当前用户的默认日志路径 `%USERPROFILE%\.config\magpie\usage.jsonl`。
 pub fn default_usage_path() -> PathBuf {
     directories_base()
         .join(".config")
@@ -85,7 +72,6 @@ pub fn default_usage_path() -> PathBuf {
         .join("usage.jsonl")
 }
 
-/// Windows 使用 APPDATA；macOS 使用用户的 Application Support。
 pub fn config_path() -> PathBuf {
     #[cfg(target_os = "macos")]
     let base = directories_base()
@@ -98,7 +84,6 @@ pub fn config_path() -> PathBuf {
     base.join("magpie-hud").join("config.json")
 }
 
-/// 获取用户主目录；不因某个平台没有 Windows 环境变量而中断后台线程。
 pub(crate) fn directories_base() -> PathBuf {
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
@@ -108,9 +93,6 @@ pub(crate) fn directories_base() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 读取配置。
-///
-/// 文件不存在返回默认值；JSON 损坏或字段类型错误返回 `Err`，不在这里静默覆盖。
 pub fn load_config(path: &Path) -> Result<AppConfig, String> {
     if !path.exists() {
         return Ok(AppConfig::default());
@@ -119,9 +101,6 @@ pub fn load_config(path: &Path) -> Result<AppConfig, String> {
     serde_json::from_str(&text).map_err(|error| format!("配置格式无效：{error}"))
 }
 
-/// 原子替换配置文件。
-///
-/// 先写入带进程和序号后缀的同目录临时文件，再替换目标，避免并发写盘或中断留下半份 JSON。
 pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
     static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -143,7 +122,6 @@ pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// 将损坏或异常配置重置为默认配置；若原文件存在，先备份一份到 `config.json.bak`。
 pub fn reset_config(path: &Path) -> Result<AppConfig, String> {
     if path.exists() {
         let backup = path.with_extension("json.bak");
@@ -154,7 +132,6 @@ pub fn reset_config(path: &Path) -> Result<AppConfig, String> {
     Ok(default)
 }
 
-/// 解析实际监视路径：配置为空使用默认路径，相对路径按当前工作目录解析。
 pub fn usage_path(config: &AppConfig) -> PathBuf {
     if config.usage_jsonl_path.trim().is_empty() {
         default_usage_path()
@@ -206,7 +183,6 @@ mod tests {
         assert_eq!(restored.connection, config.connection);
     }
 
-    /// 空路径回到默认日志，空白地址与关闭置顶必须原样保存。
     #[test]
     fn preserves_empty_path_blank_host_and_pin_choice() {
         let directory =
@@ -227,7 +203,6 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// 验证默认配置、损坏配置报错和自定义路径往返。
     #[test]
     fn roundtrips_without_hiding_invalid_json() {
         let directory =
@@ -250,7 +225,6 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// 回归 #8：缺少任意可选字段或仅为空对象时应按默认值补齐，且 historyScanMb 自动钳制。
     #[test]
     fn loads_partial_json_with_defaults_and_clamps_history_budget() {
         let minimal: AppConfig = serde_json::from_str("{}").unwrap();

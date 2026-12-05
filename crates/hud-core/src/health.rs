@@ -1,4 +1,3 @@
-//! 实时通道独立恢复；诊断日志只记录来源和故障/恢复时间，不保存原始响应或账号。
 use crate::usage::RouteSnapshot;
 use chrono::Local;
 use serde::Serialize;
@@ -134,7 +133,6 @@ impl Health {
     }
 }
 
-/// 单独线程写盘；当前和上一份各最多 64 KiB，不在 Runtime 锁内执行文件 I/O。
 fn append_event(path: &Path, event: &Event, max_bytes: u64) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(event)?;
     line.push(b'\n');

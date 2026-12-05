@@ -19,7 +19,6 @@ from verify_routing_window import CDP, append, record
 
 ROOT = Path(__file__).resolve().parents[1]
 
-
 class Gateway(BaseHTTPRequestHandler):
     """最小真实 HTTP 契约，锁内更新活跃与路由，模拟执行到完成。"""
     state = {}
@@ -54,13 +53,11 @@ class Gateway(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         """保持测试输出只有结论，不打印周期性轮询。"""
 
-
 def free_port():
     """分配测试 WebView 调试端口，释放后交给其子进程监听。"""
     with socket.socket() as available:
         available.bind(('127.0.0.1', 0))
         return available.getsockname()[1]
-
 
 def screenshot(client, name):
     """直接保存实际 WebView 的截图，不生成或替换页面内容。"""
@@ -74,7 +71,6 @@ def screenshot(client, name):
             path.write_bytes(base64.b64decode(result['result']['data']))
             return str(path)
 
-
 def command(client, method, params):
     """发送浏览器调试检查命令；不替换产品 DOM 或业务逻辑。"""
     client.next_id += 1
@@ -84,7 +80,6 @@ def command(client, method, params):
         if result.get('id') == client.next_id:
             assert 'error' not in result, result
             return result.get('result', {})
-
 
 def acrylic_enabled(pid):
     """Windows 11 上读回 DWM backdrop type，确认原生磨砂已应用。"""
@@ -108,7 +103,6 @@ def acrylic_enabled(pid):
         if result == 0 and backdrop.value == 3:
             return True
     return False
-
 
 def main():
     """启动隔离实例，通过真实 HTTP、IPC、原生尺寸和最终日志完成验收。"""
@@ -221,7 +215,7 @@ def main():
         assert client.evaluate("document.documentElement.scrollWidth <= innerWidth && getComputedStyle(document.querySelector('.content')).overflowY === 'auto' && document.querySelector('.route-card').getBoundingClientRect().height > 0")
         client.evaluate("window.__TAURI__.webviewWindow.getCurrentWebviewWindow().setSize(new window.__TAURI__.dpi.LogicalSize(420,760))")
         client.wait("innerWidth===420")
-        # 执行过程中重命名，不依赖新增 usage 记录才能刷新标题。
+
         (title_dir / 'local_demo.json').write_text(json.dumps({'sessionId': 'local_demo', 'cliSessionId': 'session-alpha', 'title': 'HUD / 名称更新'}), encoding='utf-8')
         client.wait("document.querySelector('.session-title').textContent === 'HUD / 名称更新'")
         with Gateway.lock:
@@ -251,7 +245,7 @@ def main():
         client.evaluate("window.__TAURI__.webviewWindow.getCurrentWebviewWindow().setSize(new window.__TAURI__.dpi.LogicalSize(1120,400))")
         client.wait("innerWidth===1120 && document.getElementById('hud').dataset.layout==='wide'")
         assert client.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        # Magpie 不可达时保留完成统计，并给出明确断线提示。
+
         server.shutdown()
         server.server_close()
         client.wait("document.getElementById('watch-label').textContent.includes('实时连接中断')", timeout=8)
@@ -299,7 +293,6 @@ def main():
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
-
 
 if __name__ == '__main__':
     main()

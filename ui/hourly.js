@@ -1,6 +1,5 @@
 'use strict';
 
-// 仅渲染结构化小时汇总；图表不读取日志或向网关发请求。
 (() => {
   const svg = document.getElementById('hourly-chart');
   const plot = document.getElementById('hourly-plot');
@@ -29,7 +28,6 @@
     return `$${value.toFixed(value < 10 ? 2 : value < 100 ? 1 : 0)}`;
   }
 
-  /** 各单位独立缩放；最值外留 5%，常数和全零数据也保留有限范围。 */
   function domain(values) {
     if (!values.length) return [0, 1];
     const min = Math.min(...values);
@@ -89,7 +87,7 @@
     svg.dataset.costDomain = costMinMax.join(',');
     const y = (value, min, max) => bottom - (value - min) / (max - min) * (bottom - top);
     const x = hour => left + (hour + .5) * slot;
-    // 每小时时段之间固定留 2px 细缝，宽图中柱宽随可用空间增大。
+
     const barWidth = Math.max(1, slot - 2);
     for (const hour of [4, 8, 12, 16, 20]) fragment.append(element('line', {
       class: 'hourly-grid', x1: left + span * hour / 24, x2: left + span * hour / 24, y1: top, y2: bottom,
@@ -135,7 +133,7 @@
         const labelWidth = measure.measureText(value).width + 3;
         const lx = Math.max(labelWidth / 2 + 1, Math.min(width - labelWidth / 2 - 1, px));
         const preferredY = Math.max(labelTop, Math.min(labelBottom, py + (field === 'cost' ? 13 : -6)));
-        // 最多四个极值标签；小图同时横向避让，引线保留数值与原始点的归属。
+
         const rows = [preferredY, ...Array.from({ length: Math.floor((labelBottom - labelTop) / labelGap) + 1 }, (_, index) => labelTop + index * labelGap)];
         const columns = compact ? [lx, ...Array.from({ length: Math.floor((width - 2) / (labelWidth + 4)) }, (_, index) => 1 + labelWidth / 2 + index * (labelWidth + 4))] : [lx];
         const candidates = columns.flatMap(x => rows.map(y => ({ x, y })))
@@ -176,7 +174,7 @@
       if (previousLine && line.getAttribute('d') && line.getAttribute('d') !== previousLine) {
         const oldPoints = previousLine.match(/[ML][^ML]+/g) || [];
         const nextPoints = line.getAttribute('d').match(/[ML][^ML]+/g) || [];
-        // 新整点从已有末端延伸，不清空历史线段或重新描线。
+
         if (nextPoints.length >= oldPoints.length && oldPoints.length) {
           const from = nextPoints.map((point, index) => index < oldPoints.length - 1 ? point
             : `${point[0]}${oldPoints[oldPoints.length - 1].slice(1)}`).join(' ');
@@ -205,30 +203,30 @@
     if (event.key === 'Escape') { hide(); return; }
     inspect(event.key === 'Home' ? 0 : event.key === 'End' ? 23 : (activeHour ?? 0) + (event.key === 'ArrowRight' ? 1 : -1));
   });
-  // 服务器时区下的当前小时与今天；未知时区时退回本地时钟。
+
   function serverDate() { return new Date(window.HudData.now ? window.HudData.now() : Date.now()); }
   function serverHour() {
     const zone = window.HudData.timeZone();
     if (zone) {
       try { return Number(new Intl.DateTimeFormat('en-GB', { timeZone: zone, hour: '2-digit', hourCycle: 'h23' }).format(serverDate())); }
-      catch { /* 时区名称无效时退回本地小时 */ }
+      catch {   }
     }
     return serverDate().getHours();
   }
   function serverToday() {
-    // 没有服务器时钟校准时用后端报告的日期，避免客户端时钟偏差把今天判成历史。
+
     if (window.HudData.serverNowKnown !== true && window.HudData.today()) return window.HudData.today();
     const zone = window.HudData.timeZone();
     if (zone) {
       try { return new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(serverDate()); }
-      catch { /* 时区名称无效时退回本地日期 */ }
+      catch {   }
     }
     return serverDate().toLocaleDateString('en-CA');
   }
 
   let currentView = null, refreshTimer = 0;
   const priceCache = new Map();
-  // 缓存键包含数据源代际：换源后旧条目自然失效，晚到的响应按代际丢弃。
+
   const priceKey = view => JSON.stringify([window.HudData.generation, view.date, view.sourceKey]);
   const priceTtl = view => view.date === serverToday() ? 60_000 : 300_000;
 
@@ -266,7 +264,7 @@
     entry.pending = true;
     entry.at = Date.now();
     priceCache.set(cacheKey, entry);
-    // 只淘汰已完成的非当前项；异步任务继续持有自己的 entry。
+
     if (priceCache.size > 32) {
       const old = [...priceCache.keys()].find(key => key !== cacheKey && !priceCache.get(key).pending);
       if (old) priceCache.delete(old);
@@ -281,7 +279,7 @@
       entry.error = String(error);
     } finally {
       entry.pending = false;
-      // 切换日期、来源或数据源后，不让旧查询覆盖当前图。
+
       if (generation === window.HudData.generation && currentView?.sourceKey && priceKey(currentView) === cacheKey) {
         showCurrentView();
         refreshTimer = setTimeout(loadHourlyPrices, Math.max(0, priceTtl(currentView)));
@@ -291,7 +289,7 @@
 
   window.addEventListener('hud-hourly-update', event => {
     currentView = event.detail;
-    // 每次切换都取消上一个视图的刷新定时器，避免它在新视图下触发。
+
     clearTimeout(refreshTimer);
     showCurrentView();
     loadHourlyPrices();

@@ -5,7 +5,6 @@ const path = require('node:path');
 const vm = require('node:vm');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-// 运行真实履历脚本；用虚拟时钟检查一分钟内实际发出的 IPC 数量。
 function panel({ slow = false } = {}) {
   const cards = [];
   let document;

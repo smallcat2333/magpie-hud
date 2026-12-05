@@ -27,12 +27,12 @@
   }
   const node = (tag, text, className) => { const el = document.createElement(tag); if (text !== undefined) el.textContent = text; if (className) el.className = className; return el; };
   function ymd(date) { return `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`; }
-  // 服务器时区下的日期分量；未知时区或无效名称时退回日历分量。
+
   function formatInstant(date) {
     const zone = window.HudData.timeZone();
     if (zone) {
       try { return new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(date); }
-      catch { /* 未知时区时再退回日历分量 */ }
+      catch {   }
     }
     return ymd(date);
   }
@@ -41,14 +41,14 @@
     return window.HudData.today() || (window.HudData.preview ? ymd(new Date()) : '');
   }
   function offset(date, days) { const [year, month, day] = date.split('-').map(Number); const value = new Date(year, month - 1, day + days, 12); return ymd(value); }
-  // 日历范围长度只比较日期，不受浏览器时区和夏令时影响。
+
   function dayStart(date) { return Date.parse(`${date}T00:00:00Z`); }
   function stamp(value) {
     const timeZone = window.HudData.timeZone();
     try { return new Date(value).toLocaleString('zh-CN', { hour12:false, ...(timeZone ? {timeZone} : {}) }); }
     catch { return new Date(value).toLocaleString('zh-CN', { hour12:false }); }
   }
-  // 服务器时钟：优先用 HudData.now()（校准过的服务器时刻），未知时退回 Date.now。
+
   function serverNow() { return window.HudData.now ? window.HudData.now() : Date.now(); }
   function sourceLabel(r) { return `${r.agent} · ${r.callerKeyName && r.callerKeyName !== '本机' ? window.hudRedact.text(r.callerKeyName) : (r.callerKeyName || '本机')}`; }
   function rowLabel(key, value) {
@@ -178,7 +178,6 @@
 
   function cycleKey(c) { return c ? JSON.stringify([c.provider,c.account,c.window,c.start,c.end]) : ''; }
 
-  /** 扩展查询未就绪时，统计单元格显示加载或失败状态。 */
   function loadingCell(kind, title) {
     const td=node('td',kind==='error'?'读取失败':'加载中','num cycle-usage-loading');
     if(kind!=='error'){td.setAttribute('aria-busy','true');const spinner=node('span',undefined,'loading-spinner');spinner.setAttribute('aria-hidden','true');td.prepend(spinner);}
@@ -186,7 +185,6 @@
     return td;
   }
 
-  // 周期统计按当前筛选逐周期异步查询；相邻周期共用同一日期范围，完成后逐行填充。
   const cycleUsageMap = new Map();
   const cycleQueue = [];
   let cycleActive = 0;
@@ -239,7 +237,7 @@
   }
 
   function cycleUsageEntry(c) {
-    // 所选范围已覆盖该周期至今的请求时直接用当前数据，不再发查询。
+
     const coveredLocally = localDate(new Date(c.start)) >= data.start
       && (localDate(new Date(serverNow())) <= data.end || localDate(new Date(c.end - 1)) <= data.end);
     if (coveredLocally && !data.datasetId) return {status:'ready', data};
@@ -291,21 +289,21 @@
       (!filters.provider.size || filters.provider.has(c.provider)) &&
       (!filters.accountKey.size || filters.accountKey.has(JSON.stringify([c.provider,c.account]))))
       .map(c=>JSON.stringify([c.provider,c.account,c.window])))];
-    // 不在每次指标/周期切换时替换原生下拉的选项，保留弹层和焦点状态。
+
     if(JSON.stringify([...control.options].map(o=>o.value))!==JSON.stringify(keys)) {
       control.replaceChildren();
       keys.forEach(k => { const [p,a,w] = JSON.parse(k); const o=node('option',[p || '未记录', window.hudRedact.text(a) || '未记录', w || '未记录'].join(' · ')); o.value=k; control.append(o); });
       if(keys.includes(selectedWindow)) control.value=selectedWindow;
     }
     const selected=control.value, previousCycle=cycleKey(cycle);
-    // 周期列表不受所选日期范围限制，直接回溯该账号与窗口的全部已记录周期。
+
     cycleRows=data.cycles.filter(c => JSON.stringify([c.provider,c.account,c.window])===selected);
     cycle=cycleRows.find(c=>cycleKey(c)===previousCycle)||cycleRows[0]||null;
     const monetary=metric==='cost'||metric==='average';
     const cols=['周期（本地时间）',`${metricNames[metric]}（${units[metric]}）`,'窗口估值（$）','实际使用估值（$）','调用',...(monetary?['费用覆盖']:[]),'最近额度读数','状态'];
     const table=node('table'), head=node('thead'), hr=node('tr'), body=node('tbody'); cols.forEach(c=>hr.append(node('th',c))); head.append(hr); table.append(head,body);
     cycleRows.forEach(c => {
-      // 所选范围已覆盖时直接用当前数据，否则按筛选逐周期异步查询，完成后逐行填充。
+
       const entry=cycleUsageEntry(c);
       const s=entry.status==='ready'?(entry.stats||aggregate(filter(entry.data.rows,filters,session,c),entry.data.costs)):null;
       const tr=node('tr');
@@ -359,7 +357,7 @@
     const w=width-left-right,h=height-top-bottom;
     const svg=svgNode('svg',{viewBox:`0 0 ${width} ${height}`,role:'img','aria-label':`${metricNames[metric]}，${units[metric]}；明细表提供精确值`});
     let plotted=bins;
-    // 保持完整时间轴。密集小时序列按连续区间合并，重新按累计量算比率。
+
     const capacity=Math.max(8,Math.floor(w/12));
     if(!data.datasetId && view==='trend' && bins.length>capacity) {
       const span=Math.ceil(bins.length/capacity); plotted=[];
@@ -487,7 +485,7 @@
     if(data.datasetId){renderRemote();return;}
     const base=filter(data.rows,filters,session);
     if(view==='cycles')renderCycles(base);
-    // 周期视图使用所选周期的异步查询结果；未就绪时先用所选范围内的部分数据，就绪后自动补全。
+
     const selEntry=view==='cycles'&&cycle?cycleUsageEntry(cycle):null;
     const cycleSource=selEntry?.status==='ready'?selEntry.data:null;
     displayRows=view==='cycles'?(cycle?filter((cycleSource||data).rows,filters,session,cycle):[]):base;
@@ -555,7 +553,7 @@
   });
   if(innerWidth<640)document.querySelector('.filter-disclosure').open=false;
   async function start() {
-    // 详情只带自己的筛选上下文，不订阅主快照，避免实时路由覆盖日期和来源。
+
     if(!window.HudData.preview){
       try { await window.HudData.serverToday(); } catch(error) { $('load-status').hidden=false; $('load-status').textContent=String(error?.message||error); }
     }

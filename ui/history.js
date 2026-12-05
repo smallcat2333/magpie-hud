@@ -1,6 +1,5 @@
 'use strict';
 
-// 按需履历浮层独立于反复重建的卡片；外部字符串只写入文本节点。
 (() => {
   const routes = document.getElementById('routes');
   const panel = document.createElement('section');
@@ -98,7 +97,7 @@
   };
   const anchorFor = scope => [...routes.querySelectorAll('.route-card[data-history-scope]')]
     .find(card => !card.closest('.motion-exit') && card.dataset.historyScope === keyOf(scope));
-  // data-history-scope is the identity tuple; display metadata belongs to the new node.
+
   const metaOf = card => {
     const tuple = scopeOf(card);
     return tuple ? { session: tuple[0], subagent: tuple[1], label: card.dataset.historyLabel,
@@ -273,11 +272,11 @@
   }
 
   const number = value => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '—';
-  // 单元格用带单位的紧凑数值，精确值在悬停说明中保留。
+
   const compact = value => !Number.isFinite(value) ? '—' : value >= 1e6 ? `${(value / 1e6).toFixed(1)}M` : value >= 1e3 ? `${(value / 1e3).toFixed(1)}k` : String(value);
   const labels = { success: '完成', failed: '失败', cancelled: '取消', unknown: '未知', running: '进行中', waiting: '等待中', awaiting_usage: '待用量' };
   const intentSourceNote = { previous: '分类失败，沿用上一轮意图', after: '本轮未分类，沿用上一轮意图' };
-  // 无分组数据的旧响应（预览 fixture）按单请求组展示，保持面板可用。
+
   const groupsOf = data => Array.isArray(data.groups) ? data.groups
     : (data.rows || []).map(row => ({ id: row.id, turn: null, count: 1, timestamp: row.timestamp,
       ruleIntent: row.ruleIntent, ruleSure: row.ruleSure, intentSource: row.ruleIntent ? 'measured' : 'none',
@@ -476,7 +475,7 @@
       card.dataset.historySource = scope.source || '';
       card.dataset.historyRoute = scope.route || '';
       card.removeAttribute('title');
-      // 卡内原生提示会遮住共享面板，完整信息由履历单元格提供。
+
       card.querySelectorAll('[title]').forEach(element => element.removeAttribute('title'));
       card.setAttribute('aria-haspopup', 'dialog');
       card.setAttribute('aria-controls', panel.id);

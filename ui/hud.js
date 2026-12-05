@@ -1,6 +1,5 @@
 'use strict';
 
-// 仅消费 Rust 结构化快照。账号与日志一律写入 textContent，不把外部文本当 HTML。
 (() => {
   const byId = id => document.getElementById(id);
   const hud = byId('hud');
@@ -41,7 +40,6 @@
   let quotaRenderKey = '';
   let quotaOrderTimer = 0;
 
-  /** 文本节点保留完整 title，显示受 CSS 单行省略约束。 */
   function text(id, value) {
     const element = byId(id);
     element.textContent = value;
@@ -52,13 +50,11 @@
     notation: 'compact', minimumSignificantDigits: 3, maximumSignificantDigits: 3, useGrouping: false,
   });
 
-  /** 数量缩写保留三位有效数字，千以下保持整数；精确值留在悬停说明。 */
   function compact(value) {
     const number = Math.round(Number(value));
     return number < 1000 ? String(number) : compactFormat.format(number).replace('K', 'k');
   }
 
-  /** 缩略账号本地部分，完整账号留在可访问名称和提示中。 */
   function shortAccount(account) {
     const at = account.lastIndexOf('@');
     if (at < 0) return account.length > 27 ? `${account.slice(0, 17)}…${account.slice(-7)}` : account;
@@ -66,12 +62,10 @@
     return `${local.length > 10 ? `${local.slice(0, 5)}…${local.slice(-3)}` : local}${account.slice(at)}`;
   }
 
-  /** 打码开启时账号与网关密钥一律换成稳定占位，关闭时保持原文。 */
   function maskAccount(value) {
     return window.hudRedact.text(value);
   }
 
-  /** 按实际模型族选择随应用打包的图标，未知模型显示中性符号。 */
   function modelIcon(model) {
     const name = String(model || '').toLowerCase();
     const families = [
@@ -155,7 +149,6 @@
   function confirmedState(state) { return linkStale() && (state === 'running' || state === 'waiting') ? 'unknown' : state; }
   function isLiveState(state) { return !linkStale() && (state === 'running' || state === 'waiting'); }
 
-  /** 展示统一为完成、运行、异常三类；断线时旧的运行不再算作当前活动。 */
   function statusInfo(card) {
     switch (confirmedState(card.state)) {
       case 'intermission': return ['', '间歇', 'intermission'];
@@ -171,23 +164,26 @@
     }
   }
 
-  /** 时间只更新文本，不触发卡片重建或会话重排。 */
+  const cardTimeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
   function updateCardTimes() {
+    if (document.hidden) return;
     const now = Date.now();
     routeList.querySelectorAll('.card-time').forEach(element => {
       const updated = Date.parse(element.dataset.updatedAt);
       const valid = Number.isFinite(updated);
-      element.querySelector('time').textContent = valid
-        ? new Date(updated).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) : '—';
+      const timeNode = element.querySelector('time');
+      const nextTime = valid ? cardTimeFormat.format(updated) : '—';
+      if (timeNode.textContent !== nextTime) timeNode.textContent = nextTime;
       const seconds = valid ? Math.max(0, Math.floor((now - updated) / 1000)) : 0;
       const active = element.closest('.route-card').matches('.running,.waiting');
-      element.querySelector('.card-age').textContent = active ? '--' : !valid ? '—' : seconds >= 3600
+      const ageNode = element.querySelector('.card-age');
+      const nextAge = active ? '--' : !valid ? '—' : seconds >= 3600
         ? `${Math.floor(seconds / 3600)}h${Math.floor(seconds % 3600 / 60)}m`
         : `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, '0')}s`;
+      if (ageNode.textContent !== nextAge) ageNode.textContent = nextAge;
     });
   }
 
-  /** 创建一块两行路由卡；只有本地固定路径可用于图片 src。 */
   function createCard(card, session) {
     const button = document.createElement('button');
     button.type = 'button';
@@ -363,7 +359,6 @@
     return button;
   }
 
-  /** 路径放不下时从入口逐级折叠，省略号和最后一级组始终保留。 */
   function fitRouteGroups() {
     routeList.querySelectorAll('.card-bottom > .has-route-groups').forEach(model => {
       const chain = model.querySelector('.card-route-groups');
@@ -387,7 +382,6 @@
     });
   }
 
-  /** 只挂载有活跃模型请求的子 Agent，编号在所属会话内保持稳定。 */
   function activeSubagents(session) {
     return (session.subagents || []).filter(card => isLiveState(card.state));
   }
@@ -396,7 +390,6 @@
     return session.routes.some(card => isLiveState(card.state)) || activeSubagents(session).length > 0;
   }
 
-  /** 父会话独立保序十分钟；只有真实请求活动才重置，子项的一分钟保留不续期。 */
   function updateSessionOrder(next) {
     const now = performance.now();
     const initial = sessionOrderDate !== next.date;
@@ -444,7 +437,6 @@
     return { protectedSessions, recent };
   }
 
-  /** 活跃消失时开始一分钟保留，重复快照不续期，新请求沿用同一子项位置。 */
   function updateChildPresence(next) {
     if (childPresenceDate !== next.date) {
       childPresence.clear();
@@ -509,7 +501,6 @@
     });
   }
 
-  /** 总览保留短暂间歇的子项；会话详情补入每个子 Agent 的最近完成记录。 */
   function subagentsForView(session, includeCompleted = false) {
     const active = activeSubagents(session);
     const activeIds = new Set(active.map(card => card.subagentId || card.id));
@@ -523,7 +514,6 @@
     return [...active, ...retained, ...completed];
   }
 
-  /** 每个会话只展示一张主卡；活跃时选最新路由，结束后沿用后端标记的当前记录。 */
   function primaryCard(session) {
     const active = session.routes.filter(card => isLiveState(card.state));
     if (active.length) return active.reduce((latest, card) =>
@@ -531,7 +521,6 @@
     return session.routes.find(card => card.current) || session.routes[0] || parentAnchor(session);
   }
 
-  /** 没有完成日志的临时会话也保留子项锚点，但不保留已失活的根请求。 */
   function sessionsForView() {
     const sessions = [...snapshot.sessions];
     const ids = new Set(sessions.map(session => session.id));
@@ -554,7 +543,6 @@
     return label && label !== `子 Agent ${id.slice(0, 8)}` ? label : `子 Agent ${numbers.get(id)}`;
   }
 
-  /** 共用模型与状态渲染，子项独立按内容排成紧凑的一行。 */
   function createSubagent(card, session) {
     const button = createCard(card, session);
     button.classList.add('subagent-row');
@@ -585,7 +573,6 @@
     return button;
   }
 
-  /** 尚无主请求时仅提供会话锚点，不用子 Agent 的结果冒充主请求。 */
   function parentAnchor(session) {
     const note = session.notes[0];
     return {
@@ -597,7 +584,6 @@
     };
   }
 
-  /** 两行只展示实际请求记录，口径说明保留在卡片悬停提示中。 */
   function renderNotes(notes, sessions = []) {
     const kinds = new Set(['进行中', '完成', '恢复', '取消', '失败', '状态']);
     const records = sessions.flatMap(session => [
@@ -620,7 +606,6 @@
     }
   }
 
-  /** 六项数值和可聚焦区域共用完整说明，避免数字节点自己的 title 遮住详情。 */
   function metric(id, valueId, value, detail) {
     window.hudMotion.roll(byId(valueId), value);
     const element = byId(id);
@@ -635,7 +620,6 @@
     return `$${value.toFixed(value < 10 ? 2 : value < 100 ? 1 : 0)}`;
   }
 
-  /** 当日输出速度为 Σout / Σ(ms−ttft_ms)，不把输入或缓存读计为输出吞吐。 */
   function renderStats(stats, scope, costError = snapshot.costError, historical = false) {
     const tokens = compact(stats.tokens);
     text('request-count', `${stats.requests} 次请求`);
@@ -663,7 +647,6 @@
     return scope === '全部会话' ? '当日全部有效请求' : '当前会话';
   }
 
-  /** 日志和实时请求共用来源别名，避免同一应用被重复列出。 */
   function sourceName(agent) {
     const name = String(agent || '').trim();
     const key = name.toLowerCase().replace(/[\s_-]/g, '');
@@ -712,7 +695,6 @@
     return selectedAgent === '*' ? sessions : sessions.filter(session => sourceKey(session) === selectedAgent);
   }
 
-  /** 从完整分组累计可加量，再计算加权比例；未知费用不以全局费用补齐。 */
   function scopedDaily(groups) {
     const result = { hourly: Array.from({ length: 24 }, () => ({ tokens: 0, cost: null, costPartial: false })) };
     const sums = ['requests', 'tokens', 'pricedRequests', 'unpricedRequests', 'outputTokens', 'generationMs', 'speedSamples', 'cacheReadTokens', 'cacheDenominatorTokens'];
@@ -740,7 +722,6 @@
     return selectedAgent === '*' ? '全部会话' : sourceLabel(selectedSource() || { agent: 'Agent 未提供' });
   }
 
-  /** 菜单只按已知 Agent 身份筛选；接口未提供来源 IP 时不推断设备。 */
   function updateAgentSelector(sessions) {
     const sources = new Map();
     [...sessions, ...(snapshot.agentStats || [])].forEach(source => sources.set(sourceKey(source), source));
@@ -834,7 +815,6 @@
     render(false);
   }
 
-  /** 来源按真实 Agent 合并，图标与 Magpie 上下对齐。 */
   function renderSources(sessions) {
     const agents = new Map();
     for (const session of sessions) {
@@ -883,7 +863,6 @@
     hud.dataset.sources = agents.size <= 2 ? 'compact' : 'multiple';
   }
 
-  /** 按当前会话选择决定额度展示项；“最近会话”汇总当天全部会话。 */
   function renderQuotas(sessions, forceOrder) {
     const list = byId('quota-list');
     const before = window.hudMotion.capture([...quotaViews.values()].map(view => view.item), node => node.dataset.quotaKey);
@@ -931,7 +910,7 @@
           if (!quota.provider.toLowerCase().startsWith(prefix)) continue;
           const account = quota.user || quota.name || quota.provider;
           const subKey = JSON.stringify([quota.provider.toLowerCase(), account, quota.name]);
-          pushQuota(subKey, { provider: quota.provider, account }, models, quota);
+          pushQuota(subKey, { provider: quota.provider, account }, new Set(), quota);
         }
       }
     }
@@ -976,7 +955,7 @@
       empty.textContent = '暂无额度';
       list.append(empty);
     } else if (entries.length && empty) empty.remove();
-    // 整批读取失败才标整栏旧数据；单个账号 401 只标该行，不连累其它账号。
+
     const quotaFailed = Boolean(snapshot.quotaError);
     const staleRows = [...quotaViews.values()].filter(view => view.item.dataset.stale === 'true').length;
     list.title = [quotaFailed ? '旧读数' : staleRows ? `${staleRows} 个账号读数失败` : '',
@@ -991,7 +970,6 @@
 
   byId('quota-scope').addEventListener('change', () => { quotaRenderKey = ''; render(false); });
 
-  /** 同一账号只展示最短窗口；无法识别时排在已知窗口之后。 */
   function windowRank(span) {
     const name = (span?.name || '').trim().toLowerCase();
     if (/^(weekly|week|周|每周)$/.test(name)) return 7 * 1440;
@@ -1006,7 +984,6 @@
     return Number(match[1]) * scale;
   }
 
-  /** 在同一根条内切换窗口，账号行与色条节点始终复用。 */
   function updateQuotaWindow(view, now = performance.now()) {
     const { windows } = view.entry;
     const phase = (now - view.carouselStart) % (20_000 + (windows.length - 1) * 5_000);
@@ -1023,13 +1000,11 @@
     updateQuotaItem(view, { ...view.entry, span, windowName });
   }
 
-  /** 本地轮播不重排列表，也不触发接口请求。 */
   function quotaCarousel() {
     const now = performance.now();
     for (const view of quotaViews.values()) updateQuotaWindow(view, now);
   }
 
-  /** 侧栏与浮层共用周期口径；月窗口倒推一个日历月，月末夹到有效日期。 */
   function quotaPeriod(span) {
     const resetTime = span?.resetsAt && !Number.isNaN(Date.parse(span.resetsAt)) ? new Date(span.resetsAt) : null;
     const credits = /credits?|积分/i.test(`${span?.name || ''} ${span?.unit || ''}`);
@@ -1050,33 +1025,42 @@
     return { resetTime, credits, periodMs, calendarMonth };
   }
 
-  /** 固定周期的时间进度只在本地推进，不触发额度接口或重建卡片。 */
   function updateQuotaClocks() {
+    if (document.hidden) return;
     const now = Date.now();
     for (const view of quotaViews.values()) {
       const { periodMs, resetAt } = view;
-      view.marker.hidden = !Number.isFinite(periodMs) || periodMs <= 0 || !Number.isFinite(resetAt);
-      if (view.marker.hidden) continue;
+      const hidden = !Number.isFinite(periodMs) || periodMs <= 0 || !Number.isFinite(resetAt);
+      if (view.marker.hidden !== hidden) view.marker.hidden = hidden;
+      if (hidden) continue;
       const elapsed = Math.min(100, Math.max(0, (1 - (resetAt - now) / periodMs) * 100));
-      slideQuota(view.marker, 'left', elapsed);
       const used = view.track.dataset.unknown === 'false' ? Number(view.fill.dataset.percent) : NaN;
       const difference = used - elapsed;
       const pace = !Number.isFinite(used) ? 'unknown' : difference > 5 ? 'ahead' : difference < -5 ? 'within' : 'balanced';
+      const clockKey = `${elapsed.toFixed(1)}|${pace}`;
+      if (view.clockKey === clockKey) continue;
+      view.clockKey = clockKey;
+      slideQuota(view.marker, 'left', elapsed);
       view.marker.dataset.pace = pace;
       const comparison = pace === 'ahead' ? '用量高于时间进度超过 5 个百分点' : pace === 'within' ? '用量低于时间进度超过 5 个百分点' : pace === 'balanced' ? '用量与时间进度相差不超过 5 个百分点' : '用量未知';
       const hint = `细竖线：周期已过 ${elapsed.toFixed(1)}%${view.monthEstimated ? '（按一个月估算：从下次重置时间倒推一个日历月）' : ''}；色条：已用额度；${comparison}`;
       view.track.setAttribute('aria-description', hint);
     }
-    for (const marker of quotaTooltip.querySelectorAll('.quota-time-marker')) {
-      const elapsed = Math.min(100, Math.max(0, (1 - (Number(marker.dataset.resetAt) - now) / Number(marker.dataset.periodMs)) * 100));
-      const used = Number(marker.dataset.used);
-      marker.style.left = `${elapsed}%`;
-      marker.dataset.pace = !Number.isFinite(used) ? 'unknown' : used - elapsed > 5 ? 'ahead' : used - elapsed < -5 ? 'within' : 'balanced';
-      marker.parentElement.setAttribute('aria-description', `预测标线：周期已过 ${elapsed.toFixed(1)}%${marker.dataset.monthEstimated === 'true' ? '（月周期估算）' : ''}；与已用额度对照`);
+    if (!quotaTooltip.hidden) {
+      for (const marker of quotaTooltip.querySelectorAll('.quota-time-marker')) {
+        const elapsed = Math.min(100, Math.max(0, (1 - (Number(marker.dataset.resetAt) - now) / Number(marker.dataset.periodMs)) * 100));
+        const used = Number(marker.dataset.used);
+        const pace = !Number.isFinite(used) ? 'unknown' : used - elapsed > 5 ? 'ahead' : used - elapsed < -5 ? 'within' : 'balanced';
+        const key = `${elapsed.toFixed(1)}|${pace}`;
+        if (marker.dataset.clockKey === key) continue;
+        marker.dataset.clockKey = key;
+        marker.style.left = `${elapsed}%`;
+        marker.dataset.pace = pace;
+        marker.parentElement.setAttribute('aria-description', `预测标线：周期已过 ${elapsed.toFixed(1)}%${marker.dataset.monthEstimated === 'true' ? '（月周期估算）' : ''}；与已用额度对照`);
+      }
     }
   }
 
-  /** 额度使用供应商品牌，不根据供应商背后的模型猜测图标。 */
   function quotaIcon(provider) {
     const raw = String(provider || '').trim();
     const leaf = raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw;
@@ -1096,7 +1080,6 @@
     return resolve(raw) || modelIcon(raw);
   }
 
-  /** 同一窗口的数值和文字共用口径；缺失读数不伪装为零。 */
   function quotaWindowDetails(span) {
     const used = span.unlimited ? null : Number.isFinite(span.used) ? span.used
       : Number.isFinite(span.remaining) ? 100 - span.remaining : null;
@@ -1119,7 +1102,6 @@
     return { used, percent, status, severity, quantity, remaining, reset, name };
   }
 
-  /** 只在悬停或聚焦的账号上展开；渲染仍只使用 textContent。 */
   function renderQuotaTooltip(view) {
     const { card, models, quota, windows } = view.entry;
     const key = JSON.stringify([quota, card.account, [...models], snapshot.quotaError, window.hudRedact.enabled]);
@@ -1196,7 +1178,6 @@
     quotaTooltip.scrollTop = scroll;
   }
 
-  /** 浮层挂在 body 上避开侧栏裁剪，始终收在当前窗口内。 */
   function positionQuotaTooltip() {
     if (!quotaTooltipView || quotaTooltip.hidden) return;
     const anchor = quotaTooltipView.item.getBoundingClientRect();
@@ -1247,7 +1228,6 @@
     }, 160);
   }
 
-  /** 只创建稳定元素，不在每次快照中重排。 */
   function createQuotaItem() {
     const item = document.createElement('div');
     item.className = 'quota-item';
@@ -1293,7 +1273,6 @@
     return view;
   }
 
-  /** 重置倒计时使用两级单位；不足一分钟时不显示负数或虚假的零分钟。 */
   function resetRemaining(resetTime, now = Date.now()) {
     if (!resetTime) return '—';
     const remaining = resetTime.getTime() - now;
@@ -1304,7 +1283,6 @@
     return minutes ? `${minutes}m` : '<1m';
   }
 
-  /** 色条和周期线从当前位置滑到新位置；减少动态时直接落位。 */
   function slideQuota(node, property, percent) {
     const shown = property === 'width' ? percent.toFixed(1) : percent.toFixed(2);
     const target = property === 'width' ? `${shown}%` : `clamp(0px, ${shown}%, calc(100% - 1px))`;
@@ -1318,7 +1296,6 @@
     window.hudMotion.animate(node, [{ [property]: previous }, { [property]: target }], 480);
   }
 
-  /** 更新同一额度项的数值和提示，不改变其在列表中的位置。 */
   function updateQuotaItem(view, { card, models, quota, span, windowName }) {
     view.item.dataset.stale = String(Boolean(quota.error));
     let stale = view.item.querySelector('.quota-stale');
@@ -1386,15 +1363,17 @@
     const readTime = read && !Number.isNaN(Date.parse(read)) ? new Date(read).toLocaleString('zh-CN', { hour12: false }) : read;
     const description = [window.hudRedact.scrub(quota.name || quota.provider), maskAccount(card.account), [...models].join(' · '), ...windows,
       quota.balance ? `余额 ${quota.balance}` : '', readTime ? `读数 ${readTime}` : '', snapshot.quotaError || quota.error || ''].filter(Boolean).join('，');
-    // 系统 title 会遮住自绘浮层；完整口径保留在可访问名称中。
+
     [view.item, view.icon, view.account, view.reset, view.track, view.marker, view.value, view.label].forEach(element => element.removeAttribute('title'));
     view.item.title = '';
     view.item.setAttribute('aria-label', description);
     if (quotaTooltipView === view) { renderQuotaTooltip(view); positionQuotaTooltip(); }
   }
 
-  /** 根据当前会话选择生成分支和两行说明，保留滚动位置。 */
+  let hiddenRenderDirty = false;
   function render(animate) {
+    if (document.hidden) { hiddenRenderDirty = true; return; }
+    hiddenRenderDirty = false;
     window.hudHistory?.beforeRender();
     const forceQuotaOrder = !quotaOrderTimer;
     if (!quotaOrderTimer) quotaOrderTimer = setTimeout(() => { quotaOrderTimer = 0; render(false); }, 60_000);
@@ -1440,10 +1419,10 @@
       projectHistory: view => ({ ...view, daily: statsForSource(view), scope: statsScope() }),
     } }));
     renderQuotas(session ? [session] : filterAgent(snapshot.sessions), forceQuotaOrder);
-    // 模型统计来自完整当日账本，而不是屏幕上截断后的会话卡片。
+
     const modelRows = (snapshot.modelUsage || []).filter(row =>
       (!session || row.session === session.id) && (selectedAgent === '*' || sourceKey(row) === selectedAgent));
-    // 费用查询只认当前账本日期；日期或版本变化后必须重新匹配，不能沿用上一天的合计。
+
     window.hudModelUsage?.update(modelRows, session ? session.label : statsScope(), {
       date: snapshot.date || '',
       session: session ? session.id : null,
@@ -1527,7 +1506,6 @@
     window.hudHistory?.reconcile();
   }
 
-  /** 至少显示三个会话；窗口更高时按卡片高度增加，活跃会话始终全部保留。 */
   function visibleSessionCapacity() {
     const content = document.querySelector('.content');
     const style = getComputedStyle(content);
@@ -1540,17 +1518,28 @@
     return Math.max(3, Math.floor((available + 9) / (tall ? 105 : 77)));
   }
 
-  /** 各来源独立连入路由器，复用线节点以保持流动动画相位。 */
   function drawSourceLines() {
     const layer = byId('source-lines');
     const bounds = document.querySelector('.transit').getBoundingClientRect();
     const router = document.querySelector('.router-emblem').getBoundingClientRect();
-    layer.setAttribute('viewBox', `0 0 ${bounds.width} ${bounds.height}`);
+    const measured = [];
+    for (const [agent, entry] of sourceViews) {
+      measured.push({
+        agent,
+        entry,
+        entryTop: entry.getBoundingClientRect().top,
+        icon: entry.querySelector('.source-icon').getBoundingClientRect(),
+      });
+    }
+    measured.sort((a, b) => a.entryTop - b.entryTop);
+    const viewBox = `0 0 ${bounds.width} ${bounds.height}`;
+    if (layer.dataset.viewBox !== viewBox) {
+      layer.setAttribute('viewBox', viewBox);
+      layer.dataset.viewBox = viewBox;
+    }
     const present = new Set();
     let index = 0;
-    const sources = [...sourceViews].sort((a, b) => a[1].getBoundingClientRect().top - b[1].getBoundingClientRect().top);
-    for (const [agent, entry] of sources) {
-      const icon = entry.querySelector('.source-icon').getBoundingClientRect();
+    for (const { agent, entry, icon } of measured) {
       if (!icon.width || icon.bottom <= bounds.top || icon.top >= bounds.bottom) continue;
       present.add(agent);
       let path = sourceBranches.get(agent);
@@ -1562,16 +1551,19 @@
       }
       const stacked = router.top >= icon.bottom;
       index += 1;
-      // 纵向来源走图标左侧的紧凑独立弧线，避免穿过下方图标并重合成一根竖线。
-      const port = index / (sources.length + 1);
+      const port = index / (measured.length + 1);
       const x = (stacked ? icon.left : icon.right) - bounds.left;
       const y = icon.top + icon.height / 2 - bounds.top;
       const endX = router.left - bounds.left;
       const endY = router.top + router.height * port - bounds.top;
-      const lane = Math.max(1, Math.min(x, endX) - 14) + (index - 1) * Math.min(6, 14 / Math.max(1, sources.length - 1));
-      path.setAttribute('d', stacked
+      const lane = Math.max(1, Math.min(x, endX) - 14) + (index - 1) * Math.min(6, 14 / Math.max(1, measured.length - 1));
+      const d = stacked
         ? `M${x} ${y}C${lane} ${y} ${lane} ${endY} ${endX} ${endY}`
-        : `M${x} ${y}C${x + (endX - x) * .5} ${y} ${endX - 12} ${endY} ${endX} ${endY}`);
+        : `M${x} ${y}C${x + (endX - x) * .5} ${y} ${endX - 12} ${endY} ${endX} ${endY}`;
+      if (path.dataset.d !== d) {
+        path.setAttribute('d', d);
+        path.dataset.d = d;
+      }
       const flowing = entry.dataset.active === 'true';
       if (path.dataset.active !== String(flowing)) {
         path.setAttribute('class', `route-active${flowing ? ' flowing' : ''}`);
@@ -1583,35 +1575,54 @@
     }
   }
 
-  /** 用实际路由块位置画贝塞尔分支，列表滚动和窗口大小变化后重新对齐。 */
   function drawLines(newIds = []) {
+    if (document.hidden) return;
     drawSourceLines();
     const layer = lineLayer.getBoundingClientRect();
     const router = document.querySelector('.router-emblem').getBoundingClientRect();
     const node = document.querySelector('.router-node').getBoundingClientRect();
     const area = byId('route-area').getBoundingClientRect();
     const tall = hud.dataset.layout === 'tall';
-    // 竖排从节点文字下方引出，避免连线穿过 magpie 名称和地址。
     const startX = (tall ? node.left + node.width / 2 : router.right) - layer.left;
     const origin = (tall ? node.bottom : router.top + router.height / 2) - layer.top;
-    const visibleIds = new Set();
-    lineLayer.setAttribute('viewBox', `0 0 ${layer.width} ${layer.height}`);
-    const parents = [...routeList.querySelectorAll('.route-card:not(.subagent-row)')].map(card => card.getBoundingClientRect());
+    const cards = [...routeList.querySelectorAll('.route-card')];
+    const groupParentRect = new Map();
+    const cardMeasures = [];
+    const parentRects = [];
+    for (const card of cards) {
+      const rectangle = card.getBoundingClientRect();
+      const isChild = card.classList.contains('subagent-row');
+      const group = card.closest('.session-group');
+      if (!isChild) {
+        parentRects.push(rectangle);
+        if (group) groupParentRect.set(group, rectangle);
+      }
+      cardMeasures.push({ card, rectangle, isChild, group });
+    }
     const columns = new Map();
-    if (tall) parents.forEach(rect => {
+    if (tall) parentRects.forEach(rect => {
       const x = Math.round(rect.left - layer.left) - 14;
       columns.set(x, Math.max(columns.get(x) ?? 0, rect.top + rect.height / 2 - layer.top));
     });
     const busY = Math.max(origin + 12, area.top - layer.top + 12);
+    const viewBox = `0 0 ${layer.width} ${layer.height}`;
+    if (lineLayer.dataset.viewBox !== viewBox) {
+      lineLayer.setAttribute('viewBox', viewBox);
+      lineLayer.dataset.viewBox = viewBox;
+    }
+    const visibleIds = new Set();
     let trunk = lineLayer.querySelector('.branch-trunk');
-    if (tall && parents.length) {
+    if (tall && parentRects.length) {
       if (!trunk) {
         trunk = document.createElementNS(namespace, 'path');
         trunk.setAttribute('class', 'branch-trunk');
       }
-      // 所有列从卡片上方横向分流，列内竖线只占左侧预留走廊，不穿过卡片。
-      trunk.setAttribute('d', [...columns].map(([x, end]) =>
-        `M${startX} ${origin}C${startX} ${busY} ${x} ${origin} ${x} ${busY + 12}L${x} ${Math.max(end, busY + 12)}`).join(' '));
+      const trunkD = [...columns].map(([x, end]) =>
+        `M${startX} ${origin}C${startX} ${busY} ${x} ${origin} ${x} ${busY + 12}L${x} ${Math.max(end, busY + 12)}`).join(' ');
+      if (trunk.dataset.d !== trunkD) {
+        trunk.setAttribute('d', trunkD);
+        trunk.dataset.d = trunkD;
+      }
       if (lineLayer.firstChild !== trunk) lineLayer.insertBefore(trunk, lineLayer.firstChild);
     } else { trunk?.remove(); trunk = null; }
     let previousNode = trunk;
@@ -1620,46 +1631,57 @@
       if (next !== node) lineLayer.insertBefore(node, next);
       previousNode = node;
     };
-    routeList.querySelectorAll('.route-card').forEach(card => {
-      const rectangle = card.getBoundingClientRect();
+    const states = ['running', 'waiting', 'success', 'recovered', 'failed', 'cancelled', 'unknown', 'delegating', 'intermission'];
+    for (const { card, rectangle, isChild, group } of cardMeasures) {
       const x = rectangle.left - layer.left;
       const y = rectangle.top + rectangle.height / 2 - layer.top;
-      const id = card.classList.contains('subagent-row')
-        ? JSON.stringify([card.closest('.session-group').dataset.sessionId, card.dataset.subagentId]) : card.dataset.cardId;
+      const id = isChild
+        ? JSON.stringify([group.dataset.sessionId, card.dataset.subagentId]) : card.dataset.cardId;
       visibleIds.add(id);
       let view = branchViews.get(id);
       const isNew = !view;
       if (!view) {
         const path = document.createElementNS(namespace, 'path');
         path.dataset.cardId = id;
-        view = { path, base: null, state: null };
+        view = { path, base: null, state: null, d: '', baseClass: '' };
         branchViews.set(id, view);
       }
       const { path } = view;
-      const state = [...card.classList].find(name => ['running', 'waiting', 'success', 'recovered', 'failed', 'cancelled', 'unknown', 'delegating', 'intermission'].includes(name)) || 'unknown';
-      const isChild = card.classList.contains('subagent-row');
+      const state = states.find(name => card.classList.contains(name)) || 'unknown';
+      let d;
       if (isChild) {
-        // 子项排在整组主卡之后，从组末端引出，避免并发根请求时穿过中间主卡。
-        const parents = card.closest('.session-group').querySelectorAll(':scope > .route-card');
-        const parent = parents[parents.length - 1].getBoundingClientRect();
+        const parent = groupParentRect.get(group) || group.querySelector(':scope > .route-card').getBoundingClientRect();
         const stemX = x - 10;
-        path.setAttribute('d', `M${stemX} ${parent.bottom - layer.top}L${stemX} ${y - 7}C${stemX} ${y - 2} ${x - 5} ${y} ${x} ${y}`);
+        d = `M${stemX} ${parent.bottom - layer.top}L${stemX} ${y - 7}C${stemX} ${y - 2} ${x - 5} ${y} ${x} ${y}`;
       } else if (tall) {
         const spine = Math.round(x) - 14;
-        path.setAttribute('d', `M${spine} ${y - 12}C${spine} ${y - 4} ${x - 8} ${y} ${x} ${y}`);
-      } else path.setAttribute('d',
-        `M${startX} ${origin}C${startX + Math.max(18, (x - startX) * .45)} ${origin} ${startX + Math.max(18, (x - startX) * .25)} ${y} ${x} ${y}`);
-      if (['running', 'waiting'].includes(state)) {
+        d = `M${spine} ${y - 12}C${spine} ${y - 4} ${x - 8} ${y} ${x} ${y}`;
+      } else {
+        d = `M${startX} ${origin}C${startX + Math.max(18, (x - startX) * .45)} ${origin} ${startX + Math.max(18, (x - startX) * .25)} ${y} ${x} ${y}`;
+      }
+      if (view.d !== d) {
+        path.setAttribute('d', d);
+        view.d = d;
+      }
+      if (state === 'running' || state === 'waiting') {
         if (!view.base) {
           view.base = document.createElementNS(namespace, 'path');
-          view.base.setAttribute('class', 'branch-base');
+          view.baseClass = '';
         }
-        view.base.setAttribute('class', `branch-base ${state}`);
-        view.base.setAttribute('d', path.getAttribute('d'));
+        const nextBaseClass = `branch-base ${state}`;
+        if (view.baseClass !== nextBaseClass) {
+          view.base.setAttribute('class', nextBaseClass);
+          view.baseClass = nextBaseClass;
+        }
+        if (view.base.dataset.d !== d) {
+          view.base.setAttribute('d', d);
+          view.base.dataset.d = d;
+        }
         place(view.base);
       } else if (view.base) {
         view.base.remove();
         view.base = null;
+        view.baseClass = '';
       }
       if (view.state !== state) {
         path.setAttribute('class', `branch ${state}`);
@@ -1669,7 +1691,7 @@
       if (isNew && newIds.includes(id) && !reduced.matches && !document.hidden) {
         path.animate([{ opacity: .3, strokeWidth: 2 }, { opacity: 1, strokeWidth: 3, offset: .4 }, { opacity: .86, strokeWidth: 2 }], { duration: 320 });
       }
-    });
+    }
     for (const [id, view] of branchViews) {
       if (visibleIds.has(id)) continue;
       view.base?.remove();
@@ -1689,13 +1711,11 @@
     motionFrame = requestAnimationFrame(tick);
   }
 
-  /** 在一帧中合并布局重算，避免多次 ResizeObserver 通知造成抖动。 */
   function requestDraw(ids = []) {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => { fitRouteGroups(); drawLines(ids); });
   }
 
-  /** 完整 ID 用于选择，显示会话名；不会把两个前缀相同的会话合并。 */
   function updateSelector(sessions) {
     sessions = sessions.filter(hasSessionContent);
     updateAgentSelector(sessions);
@@ -1707,7 +1727,6 @@
     selector.value = sessions.some(session => session.id === previous) ? previous : '*';
   }
 
-  /** 忽略比已渲染快照更旧的启动结果，避免订阅与首次拉取竞态。 */
   function acceptSnapshot(next, animate) {
     if (snapshot && next.revision < snapshot.revision) return;
     if (snapshot && next.revision === snapshot.revision && snapshot.state === next.state) return;
@@ -1725,7 +1744,6 @@
     render(animate);
   }
 
-  /** IPC 或网页传输错误必须可见，置顶失败不静默更换图标。 */
   function reportError(error) {
     hud.dataset.state = 'warning';
     text('watch-label', String(error?.message || error));
@@ -1737,7 +1755,6 @@
     return next.watchLabel;
   }
 
-  /** 断线先留下最后的路由，但去掉仍在流动的运行态。 */
   function softenLiveRoutes() {
     if (linkStale()) hud.dataset.state = 'disconnected';
     routeList.querySelectorAll('.route-card.running, .route-card.waiting').forEach(card => {
@@ -1752,7 +1769,6 @@
     requestDraw();
   }
 
-  /** 换源后丢掉快照代际与全部来源绑定的状态，查询缓存由各页自己清。 */
   function resetForSourceChange() {
     snapshot = null;
     childPresence.clear();
@@ -1779,8 +1795,7 @@
     const label = watchText(snapshot);
     text('watch-label', label);
     byId('watch-label').title = snapshot.error || window.HudData.connectionError() || label;
-    // Reconnect may resend the same revision. Restore the visual running state
-    // even when the complete snapshot is deduplicated by the transport.
+
     render(false);
   }
 
@@ -1976,10 +1991,9 @@
     }
   }
 
-  /** 先完成事件订阅，再拉取后端已缓存快照；只在 Tauri 环境访问原生 API。 */
   async function start() {
     await window.hudSourceIcons.ready;
-    // 焦点仅记录交互状态，聚焦与失焦使用相同的半透明背景。
+
     const syncFocus = focused => { hud.dataset.focus = String(focused); };
     window.addEventListener('focus', () => syncFocus(true));
     window.addEventListener('blur', () => { syncFocus(false); hideQuotaTooltip(); });
@@ -2029,7 +2043,7 @@
       if (!agentSelector.contains(event.target) && !agentOptions.contains(event.target)) closeAgentOptions();
     });
     selector.addEventListener('change', () => { selectedCard = null; renderedIds.clear(); quotaOrderTimer = clearTimeout(quotaOrderTimer); render(false); });
-    // 两个筛选共用滚轮规则；各自累积与限速，边界停止不循环。
+
     const bindWheel = (control, optionsFor, indexFor, selectIndex) => {
       let deltaSum = 0;
       let wheelTime = 0;
@@ -2065,12 +2079,23 @@
       (index, options) => chooseAgent(options[index].dataset.agent));
     routeList.addEventListener('scroll', () => requestDraw(), { passive: true });
     byId('source-node').addEventListener('scroll', () => requestDraw(), { passive: true });
-    setInterval(() => { updateCardTimes(); quotaCarousel(); updateQuotaClocks(); }, 1000);
+    const syncVisibility = () => {
+      document.documentElement.dataset.hudHidden = String(document.hidden);
+      if (!document.hidden) {
+        if (hiddenRenderDirty) render(false);
+        else { updateCardTimes(); quotaCarousel(); updateQuotaClocks(); }
+      }
+    };
+    document.documentElement.dataset.hudHidden = String(document.hidden);
+    setInterval(() => {
+      if (document.hidden) return;
+      updateCardTimes(); quotaCarousel(); updateQuotaClocks();
+    }, 1000);
     new ResizeObserver(() => render(false)).observe(hud);
     new ResizeObserver(() => requestDraw()).observe(document.querySelector('.routing'));
     document.querySelector('.content').addEventListener('scroll', () => requestDraw(), { passive: true });
     reduced.addEventListener('change', () => requestDraw());
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) render(false); });
+    document.addEventListener('visibilitychange', syncVisibility);
     byId('redact').addEventListener('click', () => window.hudRedact.toggle());
     window.addEventListener('hud-redact-change', () => {
       agentOptionsKey = '';
@@ -2107,7 +2132,6 @@
     });
   }
 
-  // 六项指标共用一个详情窗口，显式携带当前范围；详情筛选不反向修改 HUD。
   let detailsPreview = null;
   async function openDetails(metric) {
     const historical = hud.dataset.statsHistory === 'true';

@@ -1,6 +1,5 @@
 'use strict';
 
-// 只接收应用内图标路径，JSON 不执行脚本或加载远端图片。
 (() => {
   const normalize = value => String(value || '').trim().toLowerCase().replace(/[\s_-]/g, '');
   const validPath = value => typeof value === 'string' && /^icons\/[a-z0-9][a-z0-9_-]*\.(svg|png|webp)$/i.test(value);

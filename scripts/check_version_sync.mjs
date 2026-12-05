@@ -1,10 +1,6 @@
 #!/usr/bin/env node
 'use strict';
 
-/**
- * 校验仓库版本号、前端资源查询串、图标规则 schema 与许可证文件一致性。
- * 供本地验收与 GitHub Actions CI 门禁共用。
- */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -102,7 +98,6 @@ if (expected) {
   }
 }
 
-// 校验 ui/source-icons.json 的结构与磁盘图标文件存在性
 const iconsJsonText = readText('ui/source-icons.json');
 try {
   const iconConfig = JSON.parse(iconsJsonText);

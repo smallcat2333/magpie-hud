@@ -1,6 +1,5 @@
 'use strict';
 
-// 短动画只在数据改变时运行；旧节点不参与布局、交互或辅助技术朗读。
 (() => {
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   const easing = 'cubic-bezier(.22,1,.36,1)';
@@ -49,7 +48,7 @@
         const dy = previous.rect.top - rect.top;
         const motion = previous.motion;
         if (motion && Math.abs(motion.left - rect.left) < .5 && Math.abs(motion.top - rect.top) < .5) {
-          // 快照重建节点时接续原动画时间，避免每次刷新都重新缓入。
+
           const continuation = node.animate(motion.frames, motion.timing);
           continuation.currentTime = motion.time;
           changed = true;
@@ -140,7 +139,7 @@
     exits.clear();
     document.getAnimations().forEach(animation => {
       if (animation.effect?.target?.closest('.metric,.quota-item,.routes,.hourly-chart')) {
-        // CSS 的运行/等待动画保持原速，只终止这层有限过渡。
+
         if (animation.effect.getTiming().iterations !== Infinity) animation.finish();
       }
     });

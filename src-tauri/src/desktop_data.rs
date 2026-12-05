@@ -1,5 +1,3 @@
-//! One active data source. Both the local service and remote HTTP/SSE client use
-//! the same DTOs; source generations reject late events and query completions.
 use crate::{
     config::{self, AppConfig},
     connection,
@@ -124,8 +122,7 @@ pub(crate) fn start_source(app: AppHandle) {
                     return;
                 }
             };
-            // A saved server may be offline at startup. Keep retrying, without
-            // reading the local gateway or replacing it with demo data.
+
             while !stop.load(Ordering::Acquire) {
                 match client.capabilities() {
                     Ok(capabilities) => {
@@ -183,7 +180,9 @@ pub(crate) fn start_source(app: AppHandle) {
             }
             let mut previous = None;
             while !stop.load(Ordering::Acquire) {
-                if let Some(current) = service.snapshot_if_changed(previous) {
+                if let Some(current) =
+                    service.wait_snapshot_if_changed(previous, Duration::from_secs(5))
+                {
                     previous = Some(current.revision);
                     let mut snapshot = (*current).clone();
                     let mut runtime = lock(&state);
@@ -196,9 +195,6 @@ pub(crate) fn start_source(app: AppHandle) {
                     }
                     runtime.snapshot = snapshot;
                     let _ = app.emit("route-update", &runtime.snapshot);
-                }
-                if !pause(&stop, 2) {
-                    break;
                 }
             }
             service.stop();
@@ -292,8 +288,7 @@ fn accept_remote(app: &AppHandle, generation: u64, value: Value) {
     if let Some(timezone) = value["timezone"].as_str().filter(|zone| !zone.is_empty()) {
         runtime.timezone = timezone.to_owned();
     }
-    // UI revisions are local monotonic counters; the upstream revision is kept
-    // separately so a restart or disconnect marker cannot suppress fresh data.
+
     snapshot.revision = runtime.snapshot.revision + 1;
     runtime.snapshot = snapshot;
     let _ = app.emit(
@@ -384,8 +379,7 @@ pub(crate) async fn save_connection(
     }
     tauri::async_runtime::spawn_blocking(move || {
         let state = shared(&app);
-        // Serialize settings with window persistence. Network work happens first,
-        // and the config is copied again afterwards to retain any moved window.
+
         let reference = lock(&state)
             .config
             .connection

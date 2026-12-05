@@ -1,12 +1,8 @@
-//! Desktop connection settings. The HUD viewing key is stored in the OS
-//! credential store; config carries only a reference and the HTTPS URL.
 use crate::remote::{self, ConnectionConfig, RemoteClient};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-/// Keep separate desktop profiles (including isolated verification profiles)
-/// from overwriting one another's system credential.
 pub fn credential_reference() -> String {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -20,7 +16,7 @@ pub struct ConnectionView {
     pub mode: String,
     pub remote_url: String,
     pub has_credential: bool,
-    /// Populated when the saved credential cannot be read; never the key itself.
+
     pub credential_error: Option<String>,
 }
 pub fn view(connection: &ConnectionConfig) -> ConnectionView {
@@ -49,8 +45,7 @@ pub fn view(connection: &ConnectionConfig) -> ConnectionView {
         credential_error,
     }
 }
-/// Build the client used by queries and the event stream. The supplied key wins
-/// when testing; otherwise the saved credential is read outside the WebView.
+
 pub fn client(
     connection: &ConnectionConfig,
     key: Option<&str>,
@@ -69,8 +64,7 @@ pub fn client(
     };
     RemoteClient::new(&connection.remote_url, key)
 }
-/// Per-capability result: a healthy process is not reported as a fully working
-/// Magpie source when the log, trace, quotas or costs are unavailable.
+
 pub fn test(url: &str, key: Option<&str>, reference: String) -> Result<Value, String> {
     let temporary = ConnectionConfig {
         mode: "remote".into(),

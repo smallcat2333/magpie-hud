@@ -41,12 +41,11 @@ pub struct ServerConfig {
     pub usage_jsonl_path: PathBuf,
     pub magpie_host: String,
     pub data_dir: PathBuf,
-    /// External origin, e.g. https://hud.example.com, without any path.
+
     pub public_url: Option<String>,
-    /// Set before starting worker threads. The server owns day boundaries.
+
     pub timezone: Option<String>,
-    /// Friendly device names for independent Magpie caller keys. Labels do not
-    /// change the caller key identity or provide hardware authentication.
+
     pub caller_key_aliases: std::collections::BTreeMap<String, String>,
 }
 impl Default for ServerConfig {
@@ -145,15 +144,14 @@ impl App {
         app.publish();
         Ok(app)
     }
-    /// Stop accepting work and wake open SSE streams before collectors stop.
+
     pub fn shutdown(&self) {
         if self.shutdown.swap(true, Ordering::AcqRel) {
             return;
         }
         let _ = self.current.send(Arc::new(json!({"shutdown":true})));
     }
-    /// Full snapshots are coalesced in one watch slot. Slow readers never block
-    /// collectors and always receive a fresh complete state on subscription.
+
     pub fn publish(&self) {
         if self.shutdown.load(Ordering::Acquire) {
             return;
@@ -177,8 +175,6 @@ impl App {
         })));
     }
     fn scrub(&self, value: &mut Value) {
-        // A local note may repeat a provider error. Remove the same raw text
-        // there as well as in structured error fields before publishing it.
         fn collect(value: &Value, errors: &mut Vec<String>) {
             match value {
                 Value::Object(map) => {
@@ -223,8 +219,7 @@ impl App {
                         }
                     }
                 }
-                // All payload types originate in the HUD DTOs, never Magpie's raw
-                // HTTP responses. Strip absolute server paths from text and errors.
+
                 let paths: Vec<String> = [&self.config.usage_jsonl_path, &self.config.data_dir]
                     .iter()
                     .map(|p| p.to_string_lossy().into_owned())
@@ -286,7 +281,7 @@ impl App {
         let Ok(b) = url::Url::parse(&expected) else {
             return false;
         };
-        // In direct HTTP mode only loopback browser origins are accepted.
+
         if self.config.public_url.is_none()
             && !matches!(
                 a.host_str(),
@@ -459,8 +454,7 @@ async fn events(
     let mut receiver = app.current.subscribe();
     let stream = async_stream::stream! {
         let mut check = tokio::time::interval(Duration::from_secs(1));
-        // subscribe + borrow_and_update occurs before waiting for changes: no
-        // GET/subscription gap, even when collectors publish during handshakes.
+
         let initial = receiver.borrow_and_update().clone();
         yield Ok(Event::default().event("snapshot").id(event_id(&initial)).data(initial.to_string()));
         loop {
@@ -519,11 +513,20 @@ pub async fn serve(config: ServerConfig) -> Result<(), String> {
     let app = App::start(config)?;
     eprintln!("Magpie HUD Server listening on {}", app.config.listen);
     let publisher = app.clone();
-    let task = tokio::spawn(async move {
-        let mut timer = tokio::time::interval(Duration::from_millis(250));
-        loop {
-            timer.tick().await;
-            publisher.publish();
+    let task = tokio::task::spawn_blocking(move || {
+        let mut previous = publisher
+            .current
+            .borrow()
+            .get("revision")
+            .and_then(Value::as_u64);
+        while !publisher.shutdown.load(Ordering::Acquire) {
+            if let Some(snapshot) = publisher
+                .service
+                .wait_snapshot_if_changed(previous, Duration::from_secs(5))
+            {
+                previous = Some(snapshot.revision);
+                publisher.publish();
+            }
         }
     });
     let stopping = app.clone();
@@ -531,15 +534,15 @@ pub async fn serve(config: ServerConfig) -> Result<(), String> {
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             stopping.shutdown();
+            stopping.service.stop();
         })
         .await;
-    task.abort();
     app.shutdown();
     app.service.stop();
+    let _ = task.await;
     result.map_err(|_| "HUD HTTP 服务退出异常".into())
 }
-/// systemd stops a unit with SIGTERM; handle it like Ctrl-C so collectors and
-/// keychain-independent state finish before process exit.
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {

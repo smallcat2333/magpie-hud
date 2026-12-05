@@ -1,11 +1,10 @@
-//! 当日日志的会话聚合、真实请求状态与统计快照；不读取凭据或推测账号冷却时间。
-
-use chrono::{DateTime, Local, NaiveDate, Timelike};
+use chrono::{DateTime, Local, NaiveDate, Offset, Timelike};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// 固定日志槽；没有真实时间时显示明确占位。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Note {
@@ -14,28 +13,26 @@ pub struct Note {
     pub text: String,
 }
 
-/// 本地当日的一个小时段，金额未知与真实零值分别表达。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HourlyStats {
     pub tokens: u64,
     pub cost: Option<f64>,
-    /// 该小时只记录了部分观测区间，不能当作完整小时账单。
+
     #[serde(default)]
     pub cost_partial: bool,
 }
 
-/// 当日统计。费用来自 Magpie 按模型价格算出的美元金额，不是日志里的 Credits；速度按有效生成时间加权。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DailyStats {
     pub requests: u64,
     pub tokens: u64,
-    /// Magpie `/v1/magpie/usage?period=today` 的美元费用；未取到时为 None，不拿 Credits 代替。
+
     pub cost: Option<f64>,
-    /// 已计入费用的请求数；与 unpriced 一起说明覆盖范围。
+
     pub priced_requests: u64,
-    /// Magpie 明确未定价、因此没有计入 cost 的请求数。
+
     pub unpriced_requests: u64,
     pub credits: Option<f64>,
     pub credited_requests: u64,
@@ -43,21 +40,18 @@ pub struct DailyStats {
     pub generation_ms: f64,
     pub speed_samples: u64,
     pub tokens_per_second: Option<f64>,
-    /// 已完成请求的缓存命中率，cache_read / (in + cache_read)，0 到 1。分母为 0 时未知。
+
     pub cache_hit_rate: Option<f64>,
-    /// 缓存命中加权分子与分母。前端按所选身份重新相加，不能对比率取平均。
+
     pub cache_read_tokens: u64,
     pub cache_denominator_tokens: u64,
-    /// 已定价请求的平均费用。全部未定价、费用未知或没有已定价请求时为 None。
+
     pub cost_per_call: Option<f64>,
-    /// 按本地请求开始时间分为 24 段，与当日 Token 采用同一口径。
+
     pub hourly: [HourlyStats; 24],
 }
 
 impl DailyStats {
-    /// 将一个完成请求计入统计；路由分类器调用在入口处排除，不重复累计。
-    /// `handed_on` 中间尝试的 Token 仍按实际计费累计，但不再重复计入最终调用次数，
-    /// 与模型分布图和请求履历保持一致的请求数口径；`cache_write` 不额外叠加到总 Token。
     fn add(&mut self, record: &Record) {
         if !record.handed_on {
             self.requests += 1;
@@ -87,13 +81,10 @@ impl DailyStats {
     }
 }
 
-/// 单条速度样本可信的上限。生成窗口不足 1 秒还超过它，是首字时间被戳到请求末尾的假样本。
 const MAX_TRUSTED_TPS: f64 = 2000.0;
-/// 生成窗口达到这个长度时按实测保留，不再用速度上限筛选。
+
 const MIN_TRUSTED_WINDOW_MS: f64 = 1000.0;
 
-/// 生成窗口能否用于速度统计。窗口被记成接近零时，输出 / 窗口会算出每秒数千到数十万 token，
-/// 这种样本不进入任何速度合计的分子和分母。
 pub(crate) fn trustworthy_speed(output: u64, generation_ms: f64) -> bool {
     generation_ms.is_finite()
         && generation_ms > 0.0
@@ -101,12 +92,11 @@ pub(crate) fn trustworthy_speed(output: u64, generation_ms: f64) -> bool {
             || output as f64 * 1000.0 / generation_ms <= MAX_TRUSTED_TPS)
 }
 
-/// 一次已完成的外部记录，仅保留展示和聚合所需字段。
 #[derive(Clone, Debug)]
 struct Record {
     identity: String,
     route_id: Option<i64>,
-    /// 子 Agent 身份。根会话请求为空；不读取正文，只用于归属与上轮指标。
+
     subagent: String,
     timestamp_ms: i64,
     day: NaiveDate,
@@ -115,15 +105,15 @@ struct Record {
     time: String,
     session: String,
     agent: String,
-    /// 网关调用方密钥身份。只来自日志 callerKeyId / callerKeyName，不是供应商账号。
+
     caller_key_id: String,
     caller_key_name: String,
     request: String,
     account: String,
-    /// 日志 model（发送模型）。响应报告模型见 served，不在这里互相覆盖。
+
     model: String,
     served: Option<String>,
-    /// 管理员或设备来源标签。有 callerKeyId 时不替代密钥分组。
+
     via: String,
     provider: String,
     handed_on: bool,
@@ -132,13 +122,13 @@ struct Record {
     error: Option<String>,
     tries: u64,
     tokens: u64,
-    /// in/out 字段均有效时 Token 合计可知，真实 0 不视为缺失。
+
     tokens_known: bool,
-    /// 输出字段有效时可以参与 TPS 加权分子。
+
     output_known: bool,
     input: u64,
     cache_read: u64,
-    /// 上游标记缓存用量未知时，不将输入计入缓存命中率的分母。
+
     cache_unknown: bool,
     output: u64,
     duration_ms: Option<f64>,
@@ -149,20 +139,16 @@ struct Record {
 }
 
 impl Record {
-    /// 明确的 2xx 才算成功；取消和缺失状态不冒充成功。
     fn success(&self) -> bool {
         self.status
             .is_some_and(|status| (200..300).contains(&status))
     }
 
-    /// 可用于速度合计的生成时长。不可信的样本返回 None，分子分母都不计入。
     fn speed_duration(&self) -> Option<f64> {
         let duration = self.generation_ms?;
         (self.success() && trustworthy_speed(self.output, duration)).then_some(duration)
     }
 
-    /// 区分调用方取消和服务失败，防止把 499 变成账号冷却。
-    /// 已完成卡片优先显示响应报告模型；没有 served 时仍显示发送模型。
     fn shown_model(&self) -> &str {
         self.served
             .as_deref()
@@ -182,10 +168,7 @@ impl Record {
         }
     }
 
-    /// 日志的 t 是请求开始时间，ms 是本请求耗时；完成时刻为二者之和。
-    /// 不随轮询变化，刷新不会给已结束的卡续期。
     fn updated_at(&self) -> Option<String> {
-        // 只用有限的非负耗时；超大值饱和转换，不截断成 24 小时。
         let duration = self
             .duration_ms
             .filter(|ms| ms.is_finite() && *ms >= 0.0)
@@ -202,7 +185,6 @@ impl Record {
             .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
     }
 
-    /// 输出带原始状态码的简短中文说明，不虚构重试间隔。
     fn detail(&self, recovered: bool) -> String {
         match self.outcome() {
             "success" if self.tries > 1 => format!("重试 {} 次后完成", self.tries - 1),
@@ -214,7 +196,6 @@ impl Record {
         }
     }
 
-    /// 第一行展示请求本身，包含失败原因；第二行在会话快照中补充恢复依据。
     fn note(&self, recovered: bool) -> Note {
         let kind = match self.outcome() {
             "success" => {
@@ -258,20 +239,18 @@ impl Record {
     }
 }
 
-/// 每个真实账号的两行路由块；恢复只根据已记录失败后的成功或 tries 判定。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RouteCard {
     pub id: String,
     pub session_id: String,
     pub session_label: String,
-    /// 履历查询用的原始会话 ID。完成卡与展示 ID 相同（省略）；实时卡在
-    /// trace 原始会话与展示会话不同时给出，避免别名归并后丢掉请求归属。
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_session: Option<String>,
     pub account: String,
     pub model: String,
-    /// 响应报告模型。完成卡的 model 在有 served 时与它对齐，发送模型仍留在统计分组。
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served: Option<String>,
     pub provider: String,
@@ -286,24 +265,21 @@ pub struct RouteCard {
     pub tokens_per_second: Option<f64>,
     #[serde(default)]
     pub metrics_are_previous: bool,
-    /// 子 Agent 请求身份。根会话请求为 None；前端用它挂到父会话下方。
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_id: Option<String>,
-    /// 不含正文的通用标签。缺省时前端用「子 Agent」加短 ID。
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_label: Option<String>,
-    /// 实际命中的组链，从父组到子组，不含最终模型。只有实时 trace 的选中尝试
-    /// 能确定；日志与无法唯一判定时为空，不用候选全集拼链。
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route_groups: Vec<String>,
-    /// 最近真实请求活动时刻（RFC3339 UTC）。活跃卡随进度推进；完成卡固定为
-    /// 真实完成时刻，刷新不会续期。旧快照与无法确定时为空。
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     pub note: Note,
 }
 
-/// 会话的路由块、最新两行说明和当日统计，前端可无需再次读文件直接切换。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SessionView {
@@ -314,77 +290,75 @@ pub struct SessionView {
     pub agent: String,
     pub request: String,
     pub routes: Vec<RouteCard>,
-    /// 当前正在跑的子 Agent 请求。已完成的子请求不在这里，也不进 routes。
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<RouteCard>,
-    /// 每个子 Agent 最近一次已完成请求行。前端只在当前选中会话里与进行中行按子 ID 合并。
+
     #[serde(
         default,
         rename = "completedSubagents",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub completed_subagents: Vec<RouteCard>,
-    /// 每个子 Agent 最近一次已完成记录，供进行中行引用上轮指标；不发给前端。
+
     #[serde(skip)]
     pub subagent_history: HashMap<String, RouteCard>,
-    /// 根请求与子请求按账号各留最新一条，供额度匹配。统计仍只来自 daily。
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quota_routes: Vec<RouteCard>,
     pub notes: [Note; 2],
     pub daily: DailyStats,
-    /// 网关调用方密钥 ID。只在该会话已完成记录真实带有 callerKeyId 时填写。
+
     #[serde(default)]
     pub caller_key_id: String,
-    /// 网关调用方密钥名称。缺失保持空字符串，不用供应商账号或默认名代替。
+
     #[serde(default)]
     pub caller_key_name: String,
-    /// 无密钥时的设备/管理员来源。有 callerKeyId 时只作标签，不改变 sourceKey。
+
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub via: String,
 }
 
-/// 一个来源身份的当日完成统计。Agent 只做 claude-desktop 显示名转换，其余保持日志原值。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AgentStats {
     pub agent: String,
-    /// 网关 callerKeyId。空字符串表示日志没有提供，不能当成某个具体密钥。
+
     pub caller_key_id: String,
-    /// 有 callerKeyId 时取该 ID 最后一条非空名称。没有 ID 时，名称本身就是分组键。
+
     pub caller_key_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub via: String,
     pub daily: DailyStats,
-    /// 该分组实际出现过的会话 ID，只用于核对网关费用覆盖，不发给前端。
+
     #[serde(skip)]
     pub cost_sessions: Vec<String>,
 }
 
-/// 图、会话列表、全局统计使用同一次原子快照，revision 控制前端去重。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RouteSnapshot {
     pub revision: u64,
-    /// 仅随当日账本变化递增，避免实时路由刷新反复触发逐请求费用查询。
+
     pub ledger_revision: u64,
     pub date: String,
-    /// 日志中最早有效记录的本地日期，供前端限制历史左翻边界。
+
     pub earliest_date: String,
     pub state: String,
     pub watch_label: String,
     pub magpie_host: String,
     pub sessions: Vec<SessionView>,
-    /// 活跃请求和已结束 trace 的判定摘要，前端按请求身份保持最近一条。
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<crate::live::DecisionView>,
     pub daily: DailyStats,
-    /// 全部已完成记录按原始 Agent 与 callerKeyId 分组。进行中请求没有调用方密钥，不在这里。
+
     #[serde(default)]
     pub agent_stats: Vec<AgentStats>,
-    /// 今日已结束外部请求按会话、来源、模型和强度展开，供前端按当前筛选合计。
+
     #[serde(default)]
     pub model_usage: Vec<ModelUsage>,
-    /// 所有日期日志中同一密钥 ID 最新的名称，仅用于展示。
+
     pub caller_key_names: HashMap<String, String>,
     pub quotas: Vec<crate::telemetry::Quota>,
     pub quota_error: Option<String>,
@@ -393,10 +367,9 @@ pub struct RouteSnapshot {
     pub error: Option<String>,
 }
 
-/// 内存中的当日完成请求；启动流式读取历史，之后只追加新完整行。
 pub struct UsageLedger {
     day: NaiveDate,
-    /// 闭区间结束日。单日账本与 `day` 相同；月份扫描才放宽到整月。
+
     end_day: NaiveDate,
     earliest_day: Option<NaiveDate>,
     caller_key_names: HashMap<String, (i64, String)>,
@@ -408,12 +381,10 @@ pub struct UsageLedger {
 }
 
 impl UsageLedger {
-    /// 创建指定本地日期账本，支持测试跨日重置。
     pub fn new(day: NaiveDate) -> Self {
         Self::spanning(day, day)
     }
 
-    /// 创建闭区间账本。实时主账本仍用单日；月份热力查询用它一次收下整月。
     pub fn spanning(start: NaiveDate, end: NaiveDate) -> Self {
         Self {
             day: start,
@@ -428,7 +399,6 @@ impl UsageLedger {
         }
     }
 
-    /// 服务端纳入无会话的有效调用。不造会话行，统计与扫描函数共用这一开关。
     pub fn set_include_unassociated(&mut self, include: bool) {
         self.include_unassociated = include;
     }
@@ -437,7 +407,6 @@ impl UsageLedger {
         self.include_unassociated
     }
 
-    /// 供按日索引扫描注入文件级元数据（最早日期与最新 callerKey 名称），确保范围扫描与全扫一致。
     pub(crate) fn seed_index_metadata(
         &mut self,
         earliest_day: Option<NaiveDate>,
@@ -461,7 +430,6 @@ impl UsageLedger {
         }
     }
 
-    /// 本地日期变更时清空当日数据；返回是否发生变更。
     pub fn change_day(&mut self, day: NaiveDate) -> bool {
         if self.day == day {
             return false;
@@ -478,7 +446,6 @@ impl UsageLedger {
         true
     }
 
-    /// 文件轮转后从头重建，避免旧文件累计值与新文件重复。
     pub fn reset(&mut self) {
         let include = self.include_unassociated;
         let revision = self.revision + 1;
@@ -487,51 +454,48 @@ impl UsageLedger {
         self.revision = revision;
     }
 
-    /// 处理一行完整 JSON；外部坏行保留已有结果，分类器调用不算完成请求。
     pub fn ingest(&mut self, line: &[u8]) {
-        if line.iter().all(u8::is_ascii_whitespace) {
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() {
             return;
         }
-        let Ok(value) = serde_json::from_slice::<Value>(line) else {
+        if trimmed[0] != b'{' {
+            self.malformed += 1;
+            self.revision += 1;
+            return;
+        }
+        let Ok(raw) = serde_json::from_slice::<RawUsageLine<'_>>(trimmed) else {
             self.malformed += 1;
             self.revision += 1;
             return;
         };
-        if !value.is_object() {
-            self.malformed += 1;
-            self.revision += 1;
+        if raw.kind.as_str() == Some("routing") {
             return;
         }
-        if value.get("kind").and_then(Value::as_str) == Some("routing") {
+        let session = raw.session.as_str().unwrap_or("");
+        if session.is_empty() && !self.include_unassociated {
             return;
         }
-        // 无会话身份的记录无法归属会话。桌面直接忽略；服务端计入统计，但不造会话。
-        if string(&value, "session").unwrap_or("").is_empty() && !self.include_unassociated {
-            return;
-        }
-        let timestamp =
-            string(&value, "t").and_then(|text| DateTime::parse_from_rfc3339(text).ok());
-        // 无效日期不能正确归入当日，绝不将其计入今日金额或 token。
+        let timestamp = raw
+            .t
+            .as_str()
+            .and_then(|text| DateTime::parse_from_rfc3339(text).ok());
         let Some(timestamp) = timestamp else {
             self.malformed += 1;
             self.revision += 1;
             return;
         };
-        let local = timestamp.with_timezone(&Local);
-        let record_day = local.date_naive();
+        let (record_day, hour, time_bytes) = local_date_time(&timestamp);
         self.earliest_day = Some(
             self.earliest_day
                 .map_or(record_day, |earliest| earliest.min(record_day)),
         );
-        if let (Some(id), Some(name)) = (
-            string(&value, "callerKeyId"),
-            string(&value, "callerKeyName"),
-        ) {
-            let time = timestamp.timestamp_millis();
+        let timestamp_ms = timestamp.timestamp_millis();
+        if let (Some(id), Some(name)) = (raw.caller_key_id.as_str(), raw.caller_key_name.as_str()) {
             let update = self
                 .caller_key_names
                 .get(id)
-                .is_none_or(|(previous, _)| time >= *previous);
+                .is_none_or(|(previous, _)| timestamp_ms >= *previous);
             if update
                 && self
                     .caller_key_names
@@ -539,111 +503,105 @@ impl UsageLedger {
                     .map(|(_, previous)| previous.as_str())
                     != Some(name)
             {
-                self.caller_key_names.insert(id.into(), (time, name.into()));
+                self.caller_key_names
+                    .insert(id.into(), (timestamp_ms, name.into()));
                 self.revision += 1;
             } else if update {
-                self.caller_key_names.insert(id.into(), (time, name.into()));
+                self.caller_key_names
+                    .insert(id.into(), (timestamp_ms, name.into()));
             }
         }
         if record_day < self.day || record_day > self.end_day {
             return;
         }
-        let identity = record_identity(&value, timestamp.timestamp_millis());
+        let identity = raw_record_identity(&raw, timestamp_ms);
         if !self.seen.insert(identity.clone()) {
             return;
         }
-        let number = |key| value.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let duration = finite_number(&value, "ms");
+        let input_opt = raw.input.as_u64();
+        let output_opt = raw.output.as_u64();
+        let input = input_opt.unwrap_or(0);
+        let output = output_opt.unwrap_or(0);
+        let cache_read = raw.cache_read.as_u64().unwrap_or(0);
+        let duration = raw.ms.as_finite_f64();
+        let ttft = raw.ttft_ms.as_finite_f64();
         let generation = duration
-            .zip(finite_number(&value, "ttft_ms"))
+            .zip(ttft)
             .map(|(ms, ttft)| ms - ttft)
             .filter(|ms| *ms > 0.0);
-        let agent = string(&value, "agent").unwrap_or("Agent 未提供");
+        let agent = raw.agent.as_str().unwrap_or("Agent 未提供");
+        let cache_unknown = raw.cache_unknown.as_bool().unwrap_or(false);
+        let time = std::str::from_utf8(&time_bytes)
+            .unwrap_or("00:00:00")
+            .to_owned();
         self.records.push(Record {
             identity,
-            route_id: value.get("route_id").and_then(Value::as_i64),
-            subagent: string(&value, "subagent").unwrap_or("").into(),
-            timestamp_ms: timestamp.timestamp_millis(),
+            route_id: raw.route_id.as_i64(),
+            subagent: raw.subagent.as_str().unwrap_or("").into(),
+            timestamp_ms,
             day: record_day,
-            hour: local.hour() as usize,
+            hour,
             sequence: self.records.len() as u64,
-            time: local.format("%H:%M:%S").to_string(),
-            session: string(&value, "session")
-                .filter(|s| !s.is_empty())
-                .unwrap_or("")
-                .into(),
+            time,
+            session: session.into(),
             agent: if agent == "claude-desktop" {
                 "Claude Desktop".into()
             } else {
                 agent.into()
             },
-            caller_key_id: string(&value, "callerKeyId").unwrap_or("").into(),
-            caller_key_name: string(&value, "callerKeyName").unwrap_or("").into(),
-            request: string(&value, "req").unwrap_or("请求模型未提供").into(),
-            account: string(&value, "providerAccount")
-                .filter(|s| !s.is_empty())
-                .or_else(|| string(&value, "host"))
+            caller_key_id: raw.caller_key_id.as_str().unwrap_or("").into(),
+            caller_key_name: raw.caller_key_name.as_str().unwrap_or("").into(),
+            request: raw.req.as_str().unwrap_or("请求模型未提供").into(),
+            account: raw
+                .provider_account
+                .as_str()
+                .or_else(|| raw.host.as_str())
                 .unwrap_or("账号未提供")
                 .into(),
-            served: string(&value, "served").map(str::to_owned),
-            via: string(&value, "via").unwrap_or("").into(),
-            model: string(&value, "model")
-                .or_else(|| string(&value, "served"))
+            served: raw.served.as_str().map(str::to_owned),
+            via: raw.via.as_str().unwrap_or("").into(),
+            model: raw
+                .model
+                .as_str()
+                .or_else(|| raw.served.as_str())
                 .unwrap_or("服务模型未提供")
                 .into(),
-            handed_on: value
-                .get("handed_on")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            provider: string(&value, "provider").unwrap_or("").into(),
-            effort: string(&value, "effort").unwrap_or("强度未提供").into(),
-            status: value
-                .get("status")
-                .and_then(Value::as_u64)
-                .and_then(|s| u16::try_from(s).ok()),
-            error: string(&value, "err").map(str::to_owned),
-            tries: number("tries").max(1),
-            tokens: number("in")
-                .saturating_add(number("out"))
-                .saturating_add(number("cache_read")),
-            tokens_known: value.get("in").and_then(Value::as_u64).is_some()
-                && value.get("out").and_then(Value::as_u64).is_some(),
-            output_known: value.get("out").and_then(Value::as_u64).is_some(),
-            input: number("in"),
-            cache_read: number("cache_read"),
-            cache_unknown: value
-                .get("cache_unknown")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            output: number("out"),
+            handed_on: raw.handed_on.as_bool().unwrap_or(false),
+            provider: raw.provider.as_str().unwrap_or("").into(),
+            effort: raw.effort.as_str().unwrap_or("强度未提供").into(),
+            status: raw.status.as_u64().and_then(|s| u16::try_from(s).ok()),
+            error: raw.err.as_str().map(str::to_owned),
+            tries: raw.tries.as_u64().unwrap_or(0).max(1),
+            tokens: input.saturating_add(output).saturating_add(cache_read),
+            tokens_known: input_opt.is_some() && output_opt.is_some(),
+            output_known: output_opt.is_some(),
+            input,
+            cache_read,
+            cache_unknown,
+            output,
             duration_ms: duration,
-            ttft_ms: finite_number(&value, "ttft_ms"),
-            cache_hit_percent: if value
-                .get("cache_unknown")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
+            ttft_ms: ttft,
+            cache_hit_percent: if cache_unknown {
                 None
             } else {
-                finite_number(&value, "in")
-                    .zip(finite_number(&value, "cache_read"))
+                raw.input
+                    .as_finite_f64()
+                    .zip(raw.cache_read.as_finite_f64())
                     .and_then(|(input, cache)| {
                         (input + cache > 0.0).then(|| cache / (input + cache) * 100.0)
                     })
             },
             generation_ms: generation,
-            credits: finite_number(&value, "credits"),
+            credits: raw.credits.as_finite_f64(),
         });
         self.malformed = 0;
         self.revision += 1;
     }
 
-    /// 快照缓存还要观察历史最早日期：历史行不计当日请求，但可能扩展日历范围。
     pub(crate) fn snapshot_key(&self) -> (u64, Option<NaiveDate>) {
         (self.revision, self.earliest_day)
     }
 
-    /// 生成排序稳定的当日会话视图；仅展示会话最新请求和仍有失败依据的账号。
     pub fn snapshot(&self, host: &str, file_state: &str, error: Option<String>) -> RouteSnapshot {
         let mut grouped: BTreeMap<&str, Vec<&Record>> = BTreeMap::new();
         let mut daily = DailyStats::default();
@@ -656,7 +614,6 @@ impl UsageLedger {
         let agent_stats = agent_groups(&self.records);
         let mut sessions = Vec::new();
         for (session, records) in grouped {
-            // t 是请求开始时间；完成顺序以完整日志行的追加顺序为准。
             let latest = *records.iter().max_by_key(|record| record.sequence).unwrap();
             let root_records: Vec<_> = records
                 .iter()
@@ -733,8 +690,6 @@ impl UsageLedger {
             };
             let mut routes = Vec::new();
             if let Some(latest_root) = latest_root {
-                // 较新以文件追加顺序为准。current 永远保留；非 current 只保留比最新成功根更晚的
-                // 失败/取消/未知根卡片，跨账号与供应商。子请求不参与；失败后成功会清掉更早留档。
                 let latest_success = root_records
                     .iter()
                     .filter(|record| record.success())
@@ -878,7 +833,7 @@ impl UsageLedger {
                 .cmp(&a.latest_sequence)
                 .then(a.id.cmp(&b.id))
         });
-        // 全局 TPS 与其余按日指标共用全部完成请求；历史与今天保持相同口径。
+
         let mut notes = sessions
             .first()
             .map(|s| s.notes.clone())
@@ -947,7 +902,6 @@ impl UsageLedger {
         }
     }
 
-    /// 费用按需查询只复制当前范围的窄身份字段，不重新扫描日志。
     pub fn model_cost_rows(
         &self,
         session: Option<&str>,
@@ -980,7 +934,7 @@ impl UsageLedger {
                     timestamp: r.timestamp_ms,
                     date: r.day.to_string(),
                     hour: r.hour,
-                    // 保留原始会话：费用接口按日志会话精确匹配，规范别名只用于上面的筛选。
+
                     session: r.session.clone(),
                     source_key: composed_source_key(&agent, &id, &name),
                     agent,
@@ -1003,7 +957,6 @@ impl UsageLedger {
             .collect()
     }
 
-    /// 汇总该账本日期内全部有效记录（历史按日查看不截断到最近 10 个会话）。
     pub fn day_stats(&self) -> (DailyStats, Vec<AgentStats>, Option<NaiveDate>) {
         let mut daily = DailyStats::default();
         for record in &self.records {
@@ -1040,7 +993,6 @@ impl UsageLedger {
             .collect()
     }
 
-    /// 按本地日期汇总闭区间内每一天。Token 与调用数和单日 `day_stats` 同一口径。
     pub fn days_in_range(&self) -> (Vec<DayUsage>, Option<NaiveDate>) {
         let mut by_day: BTreeMap<NaiveDate, DayUsage> = BTreeMap::new();
         let mut day = self.day;
@@ -1070,7 +1022,6 @@ impl UsageLedger {
     }
 }
 
-/// 热力日历的一天。未来日期也可以是 0，由前端禁用，不在这里省略。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DayUsage {
     pub date: NaiveDate,
@@ -1078,7 +1029,6 @@ pub struct DayUsage {
     pub requests: u64,
 }
 
-/// 流式扫描只读日志中指定本地日期的六项统计与最早有效记录日期，不改动实时主账本。
 pub fn scan_day_stats(
     path: &std::path::Path,
     day: NaiveDate,
@@ -1100,7 +1050,6 @@ pub fn scan_day_stats_with(
     Ok(ledger.day_stats())
 }
 
-/// 详情查询仅输出统计字段；正文、凭据和原始错误文本不会进入详情窗口。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UsageDetailRow {
@@ -1125,7 +1074,7 @@ pub struct UsageDetailRow {
     pub cache_read: u64,
     pub tokens: u64,
     pub generation_ms: Option<f64>,
-    /// 用量不完整时不允许零填充后误配网关定价；仅后端内部使用。
+
     #[serde(skip)]
     pub cost_matchable: bool,
 }
@@ -1190,7 +1139,6 @@ pub fn scan_detail_rows_with(
     Ok(rows)
 }
 
-/// 一个会话来源下的模型/强度用量。空模型或强度保持账本的未知标记，不推测。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ModelUsage {
@@ -1200,22 +1148,20 @@ pub struct ModelUsage {
     pub caller_key_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub via: String,
-    /// success | failed | cancelled | unknown
+
     pub outcome: String,
     pub model: String,
     pub effort: String,
     pub requests: u64,
-    /// 已知 in/out 的请求 Token 合计；未完整记录的次数单独标识。
+
     pub tokens: u64,
     pub unknown_token_requests: u64,
-    /// 仅成功且输出与生成时长均有效的请求，按输出/时长加权 TPS。
+
     pub output_tokens: u64,
     pub generation_ms: f64,
     pub speed_samples: u64,
 }
 
-/// 有密钥时身份是 callerKeyId，显示名仍是密钥名称，via 只作标签。
-/// 没有密钥时用 via 分组并显示；via 也没有才退回 callerKeyName。空身份仍是「本机」。
 fn source_of(id: &str, name: &str, via: &str) -> (String, String, String) {
     if !id.is_empty() {
         (id.to_owned(), name.to_owned(), via.to_owned())
@@ -1233,7 +1179,6 @@ fn composed_source_key(agent: &str, id: &str, name: &str) -> String {
 
 type ModelUsageKey = (String, String, String, String, String, String, String);
 
-/// 按现有会话与 Agent/caller 分组口径展开模型用量，保留首次出现顺序。
 fn model_usage(records: &[Record]) -> Vec<ModelUsage> {
     let mut order = Vec::new();
     let mut groups: HashMap<ModelUsageKey, ModelUsage> = HashMap::new();
@@ -1304,8 +1249,6 @@ fn model_usage(records: &[Record]) -> Vec<ModelUsage> {
         .collect()
 }
 
-/// 按原始 Agent 与调用方身份汇总全部完成记录。费用不在这里填写。
-/// 有 callerKeyId 时按 ID 分组；没有 ID 时按 callerKeyName 分开，两边都空才共用一组。
 fn agent_groups(records: &[Record]) -> Vec<AgentStats> {
     let mut order: Vec<(String, String, String)> = Vec::new();
     let mut groups: HashMap<(String, String, String), AgentStats> = HashMap::new();
@@ -1365,7 +1308,6 @@ fn agent_groups(records: &[Record]) -> Vec<AgentStats> {
     stats
 }
 
-/// 会话展示用最后一条真实带有调用方字段的完成记录，不拿供应商账号填补。
 fn caller_identity(records: &[&Record]) -> (String, String, String) {
     let mut id = String::new();
     let mut name = String::new();
@@ -1384,7 +1326,6 @@ fn caller_identity(records: &[&Record]) -> (String, String, String) {
     source_of(&id, &name, &via)
 }
 
-/// 一次只读扫描所选本地月的每日 Token 与调用数，并返回日志中最早的有效日期。
 pub fn scan_month_usage(
     path: &std::path::Path,
     month_start: NaiveDate,
@@ -1445,29 +1386,294 @@ fn canonical_agent(agent: &str) -> String {
     }
 }
 
-/// 读取非空字符串字段；缺失和空值都保持未知。
-fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-}
-/// 金额和耗时必须是非负有限数字，缺失值保持未知。
-fn finite_number(value: &Value, key: &str) -> Option<f64> {
-    value
-        .get(key)
-        .and_then(Value::as_f64)
-        .filter(|n| n.is_finite() && *n >= 0.0)
+pub(crate) fn local_date_time(
+    timestamp: &DateTime<chrono::FixedOffset>,
+) -> (NaiveDate, usize, [u8; 8]) {
+    use std::cell::Cell;
+    thread_local! {
+        static CACHE: Cell<(i64, i32)> = const { Cell::new((i64::MIN, 0)) };
+    }
+    let secs = timestamp.timestamp();
+    let utc_day = secs.div_euclid(86_400);
+    let fixed_offset = CACHE.with(|cell| {
+        let (cached_day, cached_offset) = cell.get();
+        if cached_day == utc_day {
+            return Some(cached_offset);
+        }
+        let day_start = utc_day.checked_mul(86_400)?;
+        let start_dt = DateTime::from_timestamp(day_start, 0)?.with_timezone(&Local);
+        let end_dt = DateTime::from_timestamp(day_start + 86_399, 0)?.with_timezone(&Local);
+        let start_off = start_dt.offset().fix().local_minus_utc();
+        let end_off = end_dt.offset().fix().local_minus_utc();
+        if start_off == end_off {
+            cell.set((utc_day, start_off));
+            Some(start_off)
+        } else {
+            None
+        }
+    });
+    if let Some(offset_secs) = fixed_offset {
+        if let Some(local_secs) = secs.checked_add(i64::from(offset_secs)) {
+            if let Some(dt) = DateTime::from_timestamp(local_secs, 0) {
+                let naive = dt.naive_utc();
+                let (h, m, s) = (naive.hour(), naive.minute(), naive.second());
+                return (
+                    naive.date(),
+                    h as usize,
+                    [
+                        b'0' + (h / 10) as u8,
+                        b'0' + (h % 10) as u8,
+                        b':',
+                        b'0' + (m / 10) as u8,
+                        b'0' + (m % 10) as u8,
+                        b':',
+                        b'0' + (s / 10) as u8,
+                        b'0' + (s % 10) as u8,
+                    ],
+                );
+            }
+        }
+    }
+    let local = timestamp.with_timezone(&Local);
+    let (h, m, s) = (local.hour(), local.minute(), local.second());
+    (
+        local.date_naive(),
+        h as usize,
+        [
+            b'0' + (h / 10) as u8,
+            b'0' + (h % 10) as u8,
+            b':',
+            b'0' + (m / 10) as u8,
+            b'0' + (m % 10) as u8,
+            b':',
+            b'0' + (s / 10) as u8,
+            b'0' + (s % 10) as u8,
+        ],
+    )
 }
 
-/// 日志和定价接口共用的请求范围；原始会话/子身份不合并为展示别名。
+#[derive(Default)]
+enum JsonScalar<'a> {
+    #[default]
+    Missing,
+    Null,
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Str(Cow<'a, str>),
+    Other,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for JsonScalar<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for Visitor<'a> {
+            type Value = JsonScalar<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(JsonScalar::Null)
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(JsonScalar::Bool(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(JsonScalar::Int(v))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(JsonScalar::Uint(v))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(JsonScalar::Float(v))
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(JsonScalar::Str(Cow::Borrowed(v)))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(JsonScalar::Str(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(JsonScalar::Str(Cow::Owned(v)))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(JsonScalar::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(JsonScalar::Other)
+            }
+        }
+        deserializer.deserialize_any(Visitor(std::marker::PhantomData))
+    }
+}
+
+impl<'a> JsonScalar<'a> {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonScalar::Str(s) if !s.is_empty() => Some(s.as_ref()),
+            _ => None,
+        }
+    }
+    fn as_i64(&self) -> Option<i64> {
+        match *self {
+            JsonScalar::Int(v) => Some(v),
+            JsonScalar::Uint(v) => i64::try_from(v).ok(),
+            _ => None,
+        }
+    }
+    fn as_u64(&self) -> Option<u64> {
+        match *self {
+            JsonScalar::Uint(v) => Some(v),
+            JsonScalar::Int(v) => u64::try_from(v).ok(),
+            _ => None,
+        }
+    }
+    fn as_finite_f64(&self) -> Option<f64> {
+        let value = match *self {
+            JsonScalar::Uint(v) => v as f64,
+            JsonScalar::Int(v) => v as f64,
+            JsonScalar::Float(v) => v,
+            _ => return None,
+        };
+        (value.is_finite() && value >= 0.0).then_some(value)
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match *self {
+            JsonScalar::Bool(v) => Some(v),
+            _ => None,
+        }
+    }
+    fn write_identity<'b>(&self, buf: &'b mut String) -> &'b str {
+        use std::fmt::Write;
+        buf.clear();
+        match self {
+            JsonScalar::Missing => "",
+            JsonScalar::Null => "null",
+            JsonScalar::Bool(true) => "true",
+            JsonScalar::Bool(false) => "false",
+            JsonScalar::Int(v) => {
+                let _ = write!(buf, "{v}");
+                buf.as_str()
+            }
+            JsonScalar::Uint(v) => {
+                let _ = write!(buf, "{v}");
+                buf.as_str()
+            }
+            JsonScalar::Float(v) => {
+                if let Ok(s) = serde_json::to_string(v) {
+                    *buf = s;
+                }
+                buf.as_str()
+            }
+            JsonScalar::Str(s) => {
+                if let Ok(encoded) = serde_json::to_string(s.as_ref()) {
+                    *buf = encoded;
+                }
+                buf.as_str()
+            }
+            JsonScalar::Other => "",
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct RawUsageLine<'a> {
+    #[serde(default, borrow)]
+    kind: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    session: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    t: JsonScalar<'a>,
+    #[serde(default, borrow, rename = "callerKeyId")]
+    caller_key_id: JsonScalar<'a>,
+    #[serde(default, borrow, rename = "callerKeyName")]
+    caller_key_name: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    route_id: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    subagent: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    agent: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    req: JsonScalar<'a>,
+    #[serde(default, borrow, rename = "providerAccount")]
+    provider_account: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    host: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    served: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    via: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    model: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    handed_on: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    provider: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    effort: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    status: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    err: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    tries: JsonScalar<'a>,
+    #[serde(default, borrow, rename = "in")]
+    input: JsonScalar<'a>,
+    #[serde(default, borrow, rename = "out")]
+    output: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    cache_read: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    cache_unknown: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    ms: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    ttft_ms: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    credits: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    rid: JsonScalar<'a>,
+}
+
+fn raw_record_identity(raw: &RawUsageLine<'_>, timestamp_ms: i64) -> String {
+    let mut route_buf = String::new();
+    let mut status_buf = String::new();
+    request_identity(
+        raw.route_id.write_identity(&mut route_buf),
+        timestamp_ms,
+        raw.provider_account
+            .as_str()
+            .or_else(|| raw.host.as_str())
+            .unwrap_or(""),
+        raw.status.write_identity(&mut status_buf),
+        raw.rid.as_str().unwrap_or(""),
+        RequestScope {
+            session: raw.session.as_str().unwrap_or(""),
+            subagent: raw.subagent.as_str().unwrap_or(""),
+            provider: raw.provider.as_str().unwrap_or(""),
+        },
+    )
+}
+
 pub(crate) struct RequestScope<'a> {
     pub session: &'a str,
     pub subagent: &'a str,
     pub provider: &'a str,
 }
 
-/// 带版本的 JSON 元组自动转义字段，账号或 rid 中的分隔符不会造成碰撞。
 pub(crate) fn request_identity(
     route_id: &str,
     timestamp_ms: i64,
@@ -1490,7 +1696,6 @@ pub(crate) fn request_identity(
     .expect("请求身份仅含可序列化的字符串和整数")
 }
 
-/// 定价接口可能不回报子身份；仅在去掉子身份后仍唯一时允许配对。
 pub(crate) fn identity_without_subagent(identity: &str) -> Option<String> {
     type Fields = (
         String,
@@ -1522,32 +1727,6 @@ pub(crate) fn identity_without_subagent(identity: &str) -> Option<String> {
     ))
 }
 
-/// 当日账本、详情与履历共用同一去重口径；账号为空时与展示口径一致回退 host。
-fn record_identity(value: &Value, timestamp_ms: i64) -> String {
-    request_identity(
-        &value
-            .get("route_id")
-            .map(Value::to_string)
-            .unwrap_or_default(),
-        timestamp_ms,
-        string(value, "providerAccount")
-            .or_else(|| string(value, "host"))
-            .unwrap_or(""),
-        &value
-            .get("status")
-            .map(Value::to_string)
-            .unwrap_or_default(),
-        string(value, "rid").unwrap_or(""),
-        RequestScope {
-            session: string(value, "session").unwrap_or(""),
-            subagent: string(value, "subagent").unwrap_or(""),
-            provider: string(value, "provider").unwrap_or(""),
-        },
-    )
-}
-
-/// 履历查询的单行解析结果。与账本记录不同，计数保留“未记录”与真实 0 的区别，
-/// 并单独保留响应报告模型与 handed_on 中间尝试标记。
 #[derive(Clone, Debug)]
 pub(crate) struct RawHistoryRecord {
     pub identity: String,
@@ -1555,9 +1734,7 @@ pub(crate) struct RawHistoryRecord {
     pub session: String,
     pub subagent: String,
     pub timestamp_ms: i64,
-    /// 请求开始时间的本地日期，用于自然日窗口过滤。
     pub day: NaiveDate,
-    /// 日志 model 字段（发送模型）；响应报告模型单独见 served。
     pub model: String,
     pub served: Option<String>,
     pub provider: String,
@@ -1565,7 +1742,7 @@ pub(crate) struct RawHistoryRecord {
     pub effort: String,
     pub status: Option<u16>,
     pub tries: u64,
-    /// 失败后转交下一尝试的计费行；不是请求的最终结果，不作为独立请求展示。
+    #[cfg(test)]
     pub handed_on: bool,
     pub input: Option<u64>,
     pub output: Option<u64>,
@@ -1574,7 +1751,7 @@ pub(crate) struct RawHistoryRecord {
     pub ttft_ms: Option<f64>,
 }
 
-/// 履历单行解析结果：坏行计入提示，分类器调用与无会话身份按账本口径忽略。
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) enum ParsedHistoryLine {
     Malformed,
@@ -1582,62 +1759,140 @@ pub(crate) enum ParsedHistoryLine {
     Record(Box<RawHistoryRecord>),
 }
 
-/// 与账本同一 JSON 契约的窄解析；仅供按需履历查询复用，不改变当日聚合口径。
+#[cfg(test)]
 pub(crate) fn parse_history_line(line: &[u8]) -> ParsedHistoryLine {
-    if line.iter().all(u8::is_ascii_whitespace) {
+    parse_history_line_with(line, None)
+}
+
+pub(crate) struct HistoryLineFilter<'a> {
+    pub family: &'a HashSet<String>,
+    pub child: Option<&'a str>,
+    pub start_day: NaiveDate,
+    pub end_day: NaiveDate,
+}
+
+pub(crate) enum FilteredHistoryLine {
+    Malformed,
+    Ignored,
+    CoveredOnly(NaiveDate),
+    Matched(Box<RawHistoryRecord>),
+}
+
+pub(crate) fn parse_history_line_filtered(
+    line: &[u8],
+    filter: &HistoryLineFilter<'_>,
+) -> FilteredHistoryLine {
+    let trimmed = line.trim_ascii();
+    if trimmed.is_empty() {
+        return FilteredHistoryLine::Ignored;
+    }
+    if trimmed[0] != b'{' {
+        return FilteredHistoryLine::Malformed;
+    }
+    let Ok(raw) = serde_json::from_slice::<RawUsageLine<'_>>(trimmed) else {
+        return FilteredHistoryLine::Malformed;
+    };
+    if raw.kind.as_str() == Some("routing") {
+        return FilteredHistoryLine::Ignored;
+    }
+    let session = raw.session.as_str().unwrap_or("");
+    if session.is_empty() {
+        return FilteredHistoryLine::Ignored;
+    }
+    let Some(timestamp) = raw
+        .t
+        .as_str()
+        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+    else {
+        return FilteredHistoryLine::Malformed;
+    };
+    let (day, _, _) = local_date_time(&timestamp);
+    let subagent = raw.subagent.as_str().unwrap_or("");
+    let scope_matches = filter.family.contains(session)
+        && match filter.child {
+            Some(wanted) => subagent == wanted,
+            None => subagent.is_empty(),
+        };
+    let handed_on = raw.handed_on.as_bool().unwrap_or(false);
+    if !scope_matches || handed_on || day < filter.start_day || day > filter.end_day {
+        return FilteredHistoryLine::CoveredOnly(day);
+    }
+    FilteredHistoryLine::Matched(build_history_record(
+        &raw, session, subagent, &timestamp, day,
+    ))
+}
+
+#[cfg(test)]
+fn parse_history_line_with(line: &[u8], _unused: Option<()>) -> ParsedHistoryLine {
+    let trimmed = line.trim_ascii();
+    if trimmed.is_empty() {
         return ParsedHistoryLine::Ignored;
     }
-    let Ok(value) = serde_json::from_slice::<Value>(line) else {
+    if trimmed[0] != b'{' {
+        return ParsedHistoryLine::Malformed;
+    }
+    let Ok(raw) = serde_json::from_slice::<RawUsageLine<'_>>(trimmed) else {
         return ParsedHistoryLine::Malformed;
     };
-    if !value.is_object() {
-        return ParsedHistoryLine::Malformed;
-    }
-    if value.get("kind").and_then(Value::as_str) == Some("routing") {
+    if raw.kind.as_str() == Some("routing") {
         return ParsedHistoryLine::Ignored;
     }
-    // 无会话身份的记录无法准确归属会话，与账本一致直接忽略。
-    let session = string(&value, "session").unwrap_or("");
+    let session = raw.session.as_str().unwrap_or("");
     if session.is_empty() {
         return ParsedHistoryLine::Ignored;
     }
-    let Some(timestamp) =
-        string(&value, "t").and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+    let Some(timestamp) = raw
+        .t
+        .as_str()
+        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
     else {
         return ParsedHistoryLine::Malformed;
     };
-    let count = |key: &str| value.get(key).and_then(Value::as_u64);
-    ParsedHistoryLine::Record(Box::new(RawHistoryRecord {
-        identity: record_identity(&value, timestamp.timestamp_millis()),
-        route_id: value.get("route_id").and_then(Value::as_i64),
+    let (day, _, _) = local_date_time(&timestamp);
+    let subagent = raw.subagent.as_str().unwrap_or("");
+    ParsedHistoryLine::Record(build_history_record(
+        &raw, session, subagent, &timestamp, day,
+    ))
+}
+
+fn build_history_record(
+    raw: &RawUsageLine<'_>,
+    session: &str,
+    subagent: &str,
+    timestamp: &DateTime<chrono::FixedOffset>,
+    day: NaiveDate,
+) -> Box<RawHistoryRecord> {
+    let timestamp_ms = timestamp.timestamp_millis();
+    Box::new(RawHistoryRecord {
+        identity: raw_record_identity(raw, timestamp_ms),
+        route_id: raw.route_id.as_i64(),
         session: session.into(),
-        subagent: string(&value, "subagent").unwrap_or("").into(),
-        timestamp_ms: timestamp.timestamp_millis(),
-        day: timestamp.with_timezone(&Local).date_naive(),
-        model: string(&value, "model").unwrap_or("").into(),
-        served: string(&value, "served").map(str::to_owned),
-        provider: string(&value, "provider").unwrap_or("").into(),
-        account: string(&value, "providerAccount")
-            .filter(|s| !s.is_empty())
-            .or_else(|| string(&value, "host"))
+        subagent: subagent.into(),
+        timestamp_ms,
+        day,
+        model: raw.model.as_str().unwrap_or("").into(),
+        served: raw.served.as_str().map(str::to_owned),
+        provider: raw.provider.as_str().unwrap_or("").into(),
+        account: raw
+            .provider_account
+            .as_str()
+            .or_else(|| raw.host.as_str())
             .unwrap_or("账号未提供")
             .into(),
-        effort: string(&value, "effort").unwrap_or("").into(),
-        status: value
-            .get("status")
-            .and_then(Value::as_u64)
+        effort: raw.effort.as_str().unwrap_or("").into(),
+        status: raw
+            .status
+            .as_u64()
             .and_then(|status| u16::try_from(status).ok()),
-        tries: count("tries").unwrap_or(1).max(1),
-        handed_on: value
-            .get("handed_on")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        input: count("in"),
-        output: count("out"),
-        cache_read: count("cache_read"),
-        duration_ms: finite_number(&value, "ms"),
-        ttft_ms: finite_number(&value, "ttft_ms"),
-    }))
+        tries: raw.tries.as_u64().unwrap_or(1).max(1),
+        #[cfg(test)]
+        handed_on: raw.handed_on.as_bool().unwrap_or(false),
+        input: raw.input.as_u64(),
+        output: raw.output.as_u64(),
+        cache_read: raw.cache_read.as_u64(),
+        duration_ms: raw.ms.as_finite_f64(),
+        ttft_ms: raw.ttft_ms.as_finite_f64(),
+    })
 }
 
 #[cfg(test)]
@@ -1646,11 +1901,10 @@ mod tests {
     use chrono::TimeZone;
     use serde_json::json;
 
-    /// 构造固定日期样本，避免测试依赖机器时区和当前日期。
     fn fixture(id: u64, session: &str, status: u16) -> Value {
         json!({"route_id":id,"t":format!("2026-10-20T00:00:{:02}+00:00",id),"session":session,"providerAccount":"one@example.com","agent":"claude-desktop","model":"gpt-test","effort":"high","status":status,"in":100,"out":100,"cache_read":800,"ms":3000,"ttft_ms":1000})
     }
-    /// 将样本加入与其本地时间相同日期的账本。
+
     fn ledger() -> UsageLedger {
         UsageLedger::new(
             DateTime::parse_from_rfc3339("2026-10-20T00:00:00Z")
@@ -1660,7 +1914,6 @@ mod tests {
         )
     }
 
-    /// 首字时间被戳到请求末尾时，生成窗口只剩几十毫秒，折算速度失真，不计入速度统计。
     #[test]
     fn implausible_speed_samples_are_excluded() {
         let mut ledger = ledger();
@@ -1699,7 +1952,6 @@ mod tests {
         assert!(shown.iter().all(|speed| *speed <= 4000.0 + 1e-6));
     }
 
-    /// 小时桶与日总量一致；同一条完成记录去重，子请求计入所属会话。
     #[test]
     fn hourly_tokens_follow_local_time_and_session_scope() {
         let mut ledger = ledger();
@@ -1749,7 +2001,6 @@ mod tests {
             .all(|bucket| bucket.tokens == 0));
     }
 
-    /// 全局速度统计当天全部有效请求，和按日历史查询采用同一加权口径。
     #[test]
     fn global_speed_uses_all_day_sessions() {
         let mut ledger = ledger();
@@ -1765,7 +2016,6 @@ mod tests {
         assert_eq!(view.sessions[10].daily.tokens_per_second, Some(500.0));
     }
 
-    /// 检查当日分组、重复跳过、路由分类器排除和加权速度。
     #[test]
     fn aggregates_sessions_without_double_counting() {
         let mut ledger = ledger();
@@ -1785,7 +2035,7 @@ mod tests {
         assert_eq!(view.daily.tokens_per_second, Some(50.0));
         assert_eq!(view.sessions.len(), 2);
     }
-    /// 失败之后成功才显示恢复，取消不表示账号冷却，重试次数仅陈述日志事实。
+
     #[test]
     fn distinguishes_failure_cancel_and_recovery() {
         let mut ledger = ledger();
@@ -1803,7 +2053,7 @@ mod tests {
         assert_eq!(view.sessions[0].routes[0].state, "cancelled");
         assert!(!view.sessions[0].notes[0].text.contains("完成"));
     }
-    /// 缺费用和生成时间保持未知；无 session 的记录彻底排除，保留已标记的短记录。
+
     #[test]
     fn missing_fields_and_out_of_order_records_remain_truthful() {
         let mut ledger = ledger();
@@ -1825,7 +2075,6 @@ mod tests {
         assert_eq!(view.daily.requests, 2);
     }
 
-    /// 无密钥时 via 进入来源名和 sourceKey；有密钥时 via 只是标签，不改 sourceKey。
     #[test]
     fn via_groups_only_when_caller_key_is_absent() {
         let mut ledger = ledger();
@@ -1878,7 +2127,6 @@ mod tests {
         assert_eq!(view.daily.requests, 2);
     }
 
-    /// 所有无会话身份的记录都过滤，不受输出量影响；有身份短记录照常统计。
     #[test]
     fn drops_all_sessionless_records_and_keeps_identified_short_output() {
         let mut ledger = ledger();
@@ -1895,7 +2143,6 @@ mod tests {
         assert_eq!(view.daily.requests, 1);
     }
 
-    /// 子 Agent 只计入会话与全局统计一次，不占据父会话的完成卡片。
     #[test]
     fn completed_children_stay_out_of_root_routes_and_count_once() {
         let mut ledger = ledger();
@@ -1987,7 +2234,6 @@ mod tests {
         assert_eq!(beta.daily.requests, 1);
     }
 
-    /// 每个子 Agent 只暴露最新完成行；缓存命中率按全部完成记录加权，分母为零保持未知。
     #[test]
     fn completed_children_are_unique_and_cache_rate_is_weighted() {
         let mut ledger = ledger();
@@ -2025,7 +2271,6 @@ mod tests {
         assert_eq!(empty.cache_hit_rate, None);
     }
 
-    /// 从未成功的会话仍保留各账号最新失败、取消和未知根卡片。
     #[test]
     fn never_successful_session_keeps_failed_cancelled_and_unknown_roots() {
         let mut ledger = ledger();
@@ -2058,7 +2303,6 @@ mod tests {
         assert_eq!(view.sessions[0].completed_subagents.len(), 1);
     }
 
-    /// 较新成功根请求清掉同会话更早的失败根卡片，不跨会话；子请求成功不能清。
     #[test]
     fn newer_successful_root_clears_earlier_failed_roots_only_in_session() {
         let mut ledger = ledger();
@@ -2111,7 +2355,7 @@ mod tests {
 
         let mut success = fixture(7, "alpha", 200);
         success["providerAccount"] = json!("recovered@example.com");
-        // 开始时间早于失败行，完成顺序仍以文件追加为准。
+
         success["t"] = json!("2026-10-20T00:00:00+00:00");
         ledger.ingest(success.to_string().as_bytes());
         let cleared = ledger.snapshot("h", "ready", None);
@@ -2151,7 +2395,6 @@ mod tests {
         assert_eq!(alpha.daily.requests, 7);
     }
 
-    /// 较新成功根请求清掉更早失败对照；成功之后的失败仍留下，且不编造冷却秒数。
     #[test]
     fn keeps_failed_account_when_another_account_succeeds() {
         let mut ledger = ledger();
@@ -2175,7 +2418,6 @@ mod tests {
         assert_eq!(view.sessions[0].notes[1].kind, "会话");
     }
 
-    /// 请求开始时间可逆序，最新与恢复必须按文件完成顺序判断。
     #[test]
     fn completion_order_wins_over_start_timestamp() {
         let mut ledger = ledger();
@@ -2187,7 +2429,6 @@ mod tests {
         assert_eq!(view.sessions[1].routes[0].state, "recovered");
     }
 
-    /// 完成卡的 updatedAt 是 t + ms 的真实完成时刻，刷新不随轮询续期。
     #[test]
     fn completed_card_updated_at_uses_finish_time_and_stays_fixed() {
         let mut ledger = ledger();
@@ -2195,7 +2436,7 @@ mod tests {
         let first = ledger.snapshot("h", "ready", None);
         let card = &first.sessions[0].routes[0];
         assert_eq!(card.updated_at.as_deref(), Some("2026-10-20T00:00:04.000Z"));
-        // 现有 time 槽仍是日志里的开始时间 HH:mm:ss（本地时区）。
+
         let expected_time = DateTime::parse_from_rfc3339("2026-10-20T00:00:01Z")
             .unwrap()
             .with_timezone(&Local)
@@ -2203,7 +2444,7 @@ mod tests {
             .to_string();
         assert_eq!(card.time, expected_time);
         assert!(card.route_groups.is_empty(), "日志没有完整组链，不能猜");
-        // 重复快照与毫秒缺失都不改变已结束卡的时间。
+
         let second = ledger.snapshot("h", "ready", None);
         assert_eq!(second.sessions[0].routes[0].updated_at, card.updated_at);
         let mut no_duration = fixture(2, "beta", 200);
@@ -2221,7 +2462,6 @@ mod tests {
         );
     }
 
-    /// 跨日清空且坏行不清掉有效画面。
     #[test]
     fn resets_at_midnight_and_keeps_valid_on_bad_line() {
         let mut ledger = ledger();
@@ -2233,7 +2473,6 @@ mod tests {
         assert_eq!(ledger.snapshot("h", "ready", None).daily.requests, 0);
     }
 
-    /// 文案公式只使用真实字段；缺字段、无效分母和非有限耗时不冒充 0。
     #[test]
     fn formats_time_tokens_and_cache_without_inventing_values() {
         let mut ledger = ledger();
@@ -2266,8 +2505,6 @@ mod tests {
         );
     }
 
-    /// 回归 #14：无论上游 `in` 字段本身是否已含缓存写入，HUD 统一按 `in + out + cache_read` 计算总 Token，
-    /// 且缓存命中率分母仅取 `in + cache_read`，不把 `cache_write` 重复叠加。
     #[test]
     fn cache_write_is_not_double_counted_across_input_semantics() {
         let mut included = ledger();
@@ -2440,7 +2677,6 @@ mod tests {
         );
     }
 
-    /// 非对象、空文件和未换行记录都不形成路由，也不伪造时间。
     #[test]
     fn ignores_empty_non_object_and_incomplete_records() {
         let mut ledger = ledger();
@@ -2454,7 +2690,6 @@ mod tests {
         assert_eq!(view.state, "warning");
     }
 
-    /// 跨日日志能记住最早有效记录日期，且按日独立扫描不会污染实时账本，同时完整统计当天全部会话。
     #[test]
     fn scans_historical_day_and_tracks_earliest_date() {
         let directory =
@@ -2493,7 +2728,7 @@ mod tests {
         assert_eq!(earliest, Some(day1));
         assert_eq!(hist_daily.requests, 11);
         assert_eq!(hist_daily.speed_samples, 11);
-        // 历史单日汇总包含全部 11 个会话（总输出 2000 / 22s），不截断为 10 个。
+
         assert!((hist_daily.tokens_per_second.unwrap() - 2000.0 / 22.0).abs() < 1e-6);
         assert!(hist_agents
             .iter()
@@ -2501,7 +2736,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// 写一份只存在于临时目录的日志，测试结束后删除，不接触真实 Magpie 日志。
     fn temp_log(name: &str, body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let directory = std::env::temp_dir().join(format!(
             "magpie-hud-{name}-{}-{}",
@@ -2517,7 +2751,6 @@ mod tests {
         (directory, path)
     }
 
-    /// 一条可计入的完成记录。Token 固定为 in + out + cache_read。
     fn month_line(stamp: &str, route: u64, session: &str, kind: Option<&str>) -> String {
         let mut value = json!({
             "route_id": route,
@@ -2647,8 +2880,7 @@ mod tests {
         .unwrap();
         handed["handed_on"] = json!(true);
         ledger.ingest(handed.to_string().as_bytes());
-        // 同一真实完成行重复读入仍只计一次；handed_on 中间尝试的 Token 仍按实际计费累计，
-        // 但不增加最终请求调用次数，使 daily、日历与 model_usage 的调用次数口径一致。
+
         let duplicate = line(
             1,
             "s1",
@@ -2835,7 +3067,6 @@ mod tests {
         assert!(models.contains(&"group/smart-split"));
     }
 
-    /// 一次扫描整月：跨月按本地日归属，重复、分类器、匿名、坏行与超长行都不计入。
     #[test]
     fn month_scan_assigns_local_days_and_excludes_non_requests() {
         let at = |year, month, day| {
@@ -2871,7 +3102,7 @@ mod tests {
         assert_eq!(days.len(), 30);
         assert_eq!(days.first().unwrap().date, month_start);
         assert_eq!(days.last().unwrap().date, month_end);
-        // 三月的有效记录只用于确定最早日期，不进四月热力。
+
         assert_eq!(
             earliest,
             Some(
@@ -2906,7 +3137,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
-    /// UTC 时间按本地日期归属，跨时区的机器上也不会算到错误的月/日。
     #[test]
     fn month_scan_uses_local_date_for_utc_timestamp() {
         let stamp = "2026-04-01T12:00:00Z";
@@ -2929,7 +3159,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
-    /// 闰年二月必须给出 29 天，其中没有记录的日期也保留为 0。
     #[test]
     fn leap_february_returns_twenty_nine_days() {
         let stamp = Local
@@ -2953,7 +3182,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
-    /// 文件不存在时不能把整月伪装成全 0。
     #[test]
     fn missing_month_log_is_an_error() {
         let missing = std::env::temp_dir().join(format!(
@@ -3053,7 +3281,6 @@ mod tests {
         );
     }
 
-    /// 履历窄解析与账本使用同一精确身份去重，并保留 served 与 handed_on 语义。
     #[test]
     fn history_parse_shares_ledger_identity() {
         let now = Local::now();
@@ -3076,7 +3303,7 @@ mod tests {
             (Some(1), Some(2), None)
         );
         assert!(!record.handed_on);
-        // handed_on 行有自己的身份，但不是最终请求，由履历查询在入口排除。
+
         let handed = json!({"route_id":9,"t":now.to_rfc3339(),"session":"s","providerAccount":"c@d.e",
             "status":402,"handed_on":true});
         let record = match parse_history_line(handed.to_string().as_bytes()) {

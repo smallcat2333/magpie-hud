@@ -33,7 +33,6 @@ GPT_MODEL = "gpt-6.1-sol"
 OTHER_MODEL = "gpt-6.1-other"
 CANDIDATE_ID = "shared-candidate"
 
-
 class Gateway(BaseHTTPRequestHandler):
     """最小真实 HTTP 契约；锁内切换场景，不访问生产 Magpie。"""
 
@@ -68,18 +67,15 @@ class Gateway(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         """保持测试输出只有阶段和结论，不打印周期性轮询。"""
 
-
 def stage(name):
     """打印阶段，避免长时间等待时没有进度。"""
     print(json.dumps({"stage": name, "at": round(time.monotonic(), 3)}, ensure_ascii=False), flush=True)
-
 
 def free_port():
     """分配测试 WebView 调试端口，释放后交给其子进程监听。"""
     with socket.socket() as available:
         available.bind(("127.0.0.1", 0))
         return available.getsockname()[1]
-
 
 def connect(port, process, timeout=40):
     """连接本次测试窗口；记录调试端点状态，不猜测页面地址。"""
@@ -105,7 +101,6 @@ def connect(port, process, timeout=40):
         time.sleep(.25)
     raise AssertionError(f"WebView2 not ready: {last_error}")
 
-
 def command(client, method, params):
     """发送浏览器调试检查命令；不替换产品 DOM 或业务逻辑。"""
     client.next_id += 1
@@ -115,7 +110,6 @@ def command(client, method, params):
         if result.get("id") == client.next_id:
             assert "error" not in result, result
             return result.get("result", {})
-
 
 def screenshot(client, scratch, name):
     """把实际 WebView 截图只写入本次临时目录，不改项目文件。"""
@@ -128,7 +122,6 @@ def screenshot(client, scratch, name):
             path.write_bytes(base64.b64decode(result["result"]["data"]))
             return str(path)
 
-
 def quota(provider, user, used, resets_at, name=None):
     """构造一个精确账号额度；used 是已用百分比。"""
     return {
@@ -137,11 +130,9 @@ def quota(provider, user, used, resets_at, name=None):
         "windows": [{"name": "5 hours", "used": used, "remaining": 100 - used, "resetsAt": resets_at}],
     }
 
-
 def live_route(route_id, session, order, tries, done=False):
     """构造外层路由；账号归属只由候选 who 决定。"""
     return {"id": route_id, "session": session, "provider": "grok", "done": done, "order": order, "tries": tries}
-
 
 def active_request(request_id, route_id, session, model="group/smart-split", phase="upstream"):
     """构造进行中请求；外层 provider 故意保持 grok，真实归属看候选。"""
@@ -151,11 +142,9 @@ def active_request(request_id, route_id, session, model="group/smart-split", pha
         "model": model, "provider": "grok", "phase": phase, "started": started, "ms": 1200,
     }
 
-
 def reset_at(seconds):
     """生成带 +5 秒缓冲的重置时刻，避免分钟取整刚好跨边界。"""
     return (datetime.datetime.now().astimezone() + datetime.timedelta(seconds=seconds)).isoformat()
-
 
 def expected_reset(iso, now=None):
     """按产品规则从同一时刻计算两级倒计时，供 DOM 文本对照。"""
@@ -168,7 +157,6 @@ def expected_reset(iso, now=None):
     if minutes >= 60:
         return f"{minutes // 60}h{minutes % 60}m"
     return f"{minutes}m" if minutes else "<1m"
-
 
 GEOMETRY = r"""
 (() => {
@@ -228,7 +216,6 @@ GEOMETRY = r"""
 })()
 """
 
-
 def check_geometry(client, label):
     """读取实际路径屏幕坐标，确认起止点和底轨，不改 DOM。"""
     client.wait("document.querySelector('#route-lines path.branch') && document.querySelector('.route-card')")
@@ -253,18 +240,15 @@ def check_geometry(client, label):
             failures.append(f"{label} path{index} dash={path['dash']} animation={path['animation']}")
     return measured, failures
 
-
 def set_size(client, width, height):
     """用产品 Tauri API 改窗口逻辑尺寸，并等待布局标记收敛。"""
     client.evaluate(f"window.__TAURI__.webviewWindow.getCurrentWebviewWindow().setSize(new window.__TAURI__.dpi.LogicalSize({width},{height}))")
     layout = "tall" if width / height < 1.25 or width < 680 else "wide"
     client.wait(f"innerWidth==={width} && innerHeight==={height} && document.getElementById('hud').dataset.layout==='{layout}'", timeout=8)
 
-
 def select_session(client, value):
     """触发产品会话选择，不直接改额度 DOM。"""
     client.evaluate(f"(() => {{ const s=document.getElementById('session-select'); s.value={json.dumps(value)}; s.dispatchEvent(new Event('change')); }})()")
-
 
 def quota_view(client):
     """读取当前额度项的账号、百分比、倒计时和提示。"""
@@ -281,7 +265,6 @@ def quota_view(client):
 }))
 """)
 
-
 def startup_provider(client):
     """调用产品启动命令，读取当前会话卡的 provider。"""
     return client.evaluate(r"""
@@ -292,7 +275,6 @@ def startup_provider(client):
   })));
 })()
 """)
-
 
 def main():
     """启动隔离实例，按场景切换临时网关并记录真实 DOM 结论。"""
@@ -530,7 +512,6 @@ def main():
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

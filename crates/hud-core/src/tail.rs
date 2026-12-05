@@ -1,8 +1,3 @@
-//! 只读增量 JSONL 游标与按日字节索引。
-//!
-//! 实时游标每次只消费新增字节（单块最多 64KB），保留未写完的末行；文件轮转、截断或覆盖后重建当日账本。
-//! 大日志首次启动及历史日/月/详情查询复用按日增量字节索引，避免每次从文件头全量解析。
-
 use crate::usage::UsageLedger;
 use chrono::{DateTime, Local, NaiveDate};
 use serde::Deserialize;
@@ -16,7 +11,7 @@ use std::time::SystemTime;
 
 const CHUNK_SIZE: usize = 64 * 1024;
 const ANCHOR_SIZE: u64 = 256;
-/// 超过该大小的日志在首次启动或跨日全扫时先用按日字节索引定位目标日期起点。
+
 const INDEX_FAST_PATH_BYTES: u64 = 1024 * 1024;
 const MAX_INDEXED_FILES: usize = 8;
 
@@ -41,7 +36,7 @@ struct FileDayIndex {
     created: Option<SystemTime>,
     earliest_associated: Option<NaiveDate>,
     earliest_all: Option<NaiveDate>,
-    /// 每个本地日期对应的 `[first_line_start, last_line_end)` 字节范围。
+
     day_ranges: BTreeMap<NaiveDate, (u64, u64)>,
     caller_key_names: HashMap<String, (i64, String)>,
 }
@@ -103,6 +98,14 @@ impl FileDayIndex {
                 for segment in buffer[..count].split_inclusive(|byte| *byte == b'\n') {
                     let complete = segment.last() == Some(&b'\n');
                     pos += segment.len() as u64;
+                    if complete && !skipping_long && pending.is_empty() {
+                        if segment.len() <= CHUNK_SIZE {
+                            self.index_line(segment, line_start, pos);
+                        }
+                        self.indexed_offset = pos;
+                        line_start = pos;
+                        continue;
+                    }
                     if !skipping_long {
                         if pending.len() + segment.len() > CHUNK_SIZE {
                             pending.clear();
@@ -153,7 +156,7 @@ impl FileDayIndex {
         let Ok(timestamp) = DateTime::parse_from_rfc3339(t) else {
             return;
         };
-        let day = timestamp.with_timezone(&Local).date_naive();
+        let (day, _, _) = crate::usage::local_date_time(&timestamp);
         let has_session = probe.session.as_deref().is_some_and(|s| !s.is_empty());
         self.earliest_all = Some(self.earliest_all.map_or(day, |current| current.min(day)));
         if has_session {
@@ -264,7 +267,6 @@ fn query_day_index(
         .sync_and_query(path, file, length, created, range, include_unassociated)
 }
 
-/// 借助按日增量字节索引只读取 `[start, end]` 覆盖的日志区间；文件不存在时返回 `Ok(true)`。
 pub fn scan_range_into(
     path: &Path,
     ledger: &mut UsageLedger,
@@ -314,25 +316,23 @@ pub fn scan_range_into(
     Ok(false)
 }
 
-/// 游标只保存文件边界信息和一条未完成的行，不缓存整个原始日志。
 #[derive(Default)]
 pub struct LogCursor {
     offset: u64,
     pending: Vec<u8>,
     anchor: Vec<u8>,
     created: Option<std::time::SystemTime>,
+    modified: Option<std::time::SystemTime>,
     skipping_long_line: bool,
     pub missing: bool,
     day: Option<NaiveDate>,
 }
 
 impl LogCursor {
-    /// 处理文件的新完整行；返回是否观察到字节、日期或文件存在状态变化。
     pub fn update(&mut self, path: &Path, ledger: &mut UsageLedger) -> Result<bool, String> {
         self.update_for_day(path, ledger, Local::now().date_naive())
     }
 
-    /// 按指定本地日期流式读取日志，供当日实时游标与历史单日回溯共用。
     pub fn update_for_day(
         &mut self,
         path: &Path,
@@ -345,27 +345,47 @@ impl LogCursor {
             self.offset = 0;
             self.pending.clear();
             self.anchor.clear();
+            self.modified = None;
             self.skipping_long_line = false;
             self.day = Some(day);
+        }
+        if !day_changed && !self.missing && self.offset > 0 {
+            if let Ok(meta) = std::fs::metadata(path) {
+                let meta_created = meta.created().ok();
+                let meta_modified = meta.modified().ok();
+                if meta.len() == self.offset
+                    && meta_created == self.created
+                    && meta_modified == self.modified
+                    && meta_modified.is_some_and(|m| {
+                        m.elapsed()
+                            .is_ok_and(|age| age > std::time::Duration::from_secs(2))
+                    })
+                {
+                    return Ok(false);
+                }
+            }
         }
         let mut file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let changed = !self.missing || day_changed;
                 self.missing = true;
+                self.modified = None;
                 return Ok(changed);
             }
             Err(error) => return Err(format!("无法读取日志：{error}")),
         };
         let metadata = file.metadata().map_err(|e| e.to_string())?;
         let created = metadata.created().ok();
+        let modified = metadata.modified().ok();
         let length = metadata.len();
         let mut replaced = self.offset > length || (self.offset > 0 && self.created != created);
         if self.offset > 0 && !replaced && !self.anchor.is_empty() {
             file.seek(SeekFrom::Start(self.offset - self.anchor.len() as u64))
                 .map_err(|e| e.to_string())?;
-            let mut anchor = vec![0; self.anchor.len()];
-            replaced = file.read_exact(&mut anchor).is_err() || anchor != self.anchor;
+            let mut anchor = [0u8; ANCHOR_SIZE as usize];
+            let slice = &mut anchor[..self.anchor.len()];
+            replaced = file.read_exact(slice).is_err() || slice != self.anchor.as_slice();
         }
         if replaced {
             ledger.reset();
@@ -377,7 +397,7 @@ impl LogCursor {
         let changed = replaced || day_changed || self.missing || length != self.offset;
         self.missing = false;
         self.created = created;
-        // 面对大日志首次冷启动或跨日重读时，借按日索引跳过无关历史日期的完整 JSON 解析。
+        self.modified = modified;
         if self.offset == 0 && length > INDEX_FAST_PATH_BYTES {
             if let Ok(indexed) = query_day_index(
                 path,
@@ -395,35 +415,51 @@ impl LogCursor {
                 }
             }
         }
-        file.seek(SeekFrom::Start(self.offset))
-            .map_err(|e| e.to_string())?;
         let mut remaining = length - self.offset;
-        let mut buffer = vec![0; CHUNK_SIZE];
-        while remaining > 0 {
-            let amount = remaining.min(CHUNK_SIZE as u64) as usize;
-            let count = file
-                .read(&mut buffer[..amount])
+        if remaining > 0 {
+            file.seek(SeekFrom::Start(self.offset))
                 .map_err(|e| e.to_string())?;
-            if count == 0 {
-                break;
+            let mut buffer = vec![0; CHUNK_SIZE];
+            while remaining > 0 {
+                let amount = remaining.min(CHUNK_SIZE as u64) as usize;
+                let count = file
+                    .read(&mut buffer[..amount])
+                    .map_err(|e| e.to_string())?;
+                if count == 0 {
+                    break;
+                }
+                self.feed(&buffer[..count], ledger);
+                self.offset += count as u64;
+                remaining -= count as u64;
             }
-            self.feed(&buffer[..count], ledger);
-            self.offset += count as u64;
-            remaining -= count as u64;
+            let size = self.offset.min(ANCHOR_SIZE) as usize;
+            file.seek(SeekFrom::Start(self.offset - size as u64))
+                .map_err(|e| e.to_string())?;
+            self.anchor.resize(size, 0);
+            file.read_exact(&mut self.anchor)
+                .map_err(|e| e.to_string())?;
+        } else if self.anchor.len() != self.offset.min(ANCHOR_SIZE) as usize {
+            let size = self.offset.min(ANCHOR_SIZE) as usize;
+            file.seek(SeekFrom::Start(self.offset - size as u64))
+                .map_err(|e| e.to_string())?;
+            self.anchor.resize(size, 0);
+            file.read_exact(&mut self.anchor)
+                .map_err(|e| e.to_string())?;
         }
-        let size = self.offset.min(ANCHOR_SIZE) as usize;
-        file.seek(SeekFrom::Start(self.offset - size as u64))
-            .map_err(|e| e.to_string())?;
-        self.anchor.resize(size, 0);
-        file.read_exact(&mut self.anchor)
-            .map_err(|e| e.to_string())?;
         Ok(changed)
     }
 
-    /// 分块拆行，半行留给下一次读取；单行超过 64KB 时跳过并报告坏行。
     fn feed(&mut self, bytes: &[u8], ledger: &mut UsageLedger) {
         for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
             let complete = segment.last() == Some(&b'\n');
+            if complete && !self.skipping_long_line && self.pending.is_empty() {
+                if segment.len() > CHUNK_SIZE {
+                    ledger.ingest(b"invalid oversized jsonl record");
+                } else {
+                    ledger.ingest(segment);
+                }
+                continue;
+            }
             if !self.skipping_long_line {
                 if self.pending.len() + segment.len() > CHUNK_SIZE {
                     self.pending.clear();
@@ -450,7 +486,6 @@ mod tests {
     use serde_json::json;
     use std::io::Write;
 
-    /// 使用独立目录验证半行跨写、重复事件、截断和替换，不写真实日志。
     #[test]
     fn incrementally_reads_partial_and_replaced_files() {
         let directory =
@@ -540,12 +575,10 @@ mod tests {
         assert_eq!(daily2.tokens, 210);
         assert_eq!(earliest2, Some(d1));
 
-        // 仅扫 10 月范围时，仍能带回 11 月改名后的 callerKeyName 和最早日期 d1。
         let rows_oct = crate::usage::scan_detail_rows(&path, d2, d2).unwrap();
         assert_eq!(rows_oct.len(), 1);
         assert_eq!(rows_oct[0].caller_key_name, "新名");
 
-        // 追加新行后，增量索引可立刻看到新增日期。
         let d4 = NaiveDate::from_ymd_opt(2026, 11, 3).unwrap();
         let mut f = std::fs::OpenOptions::new()
             .append(true)
@@ -558,7 +591,6 @@ mod tests {
         assert_eq!(daily4.tokens, 410);
         assert_eq!(earliest4, Some(d1));
 
-        // 覆盖替换文件后，索引应失效并重建。
         std::fs::write(&path, format!("{}\n", row(9, d3, 50, "重置名"))).unwrap();
         let (daily_after, _, earliest_after) = crate::usage::scan_day_stats(&path, d3).unwrap();
         assert_eq!(daily_after.tokens, 60);

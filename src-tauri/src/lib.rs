@@ -1,5 +1,3 @@
-//! Tauri 窗口、托盘与只读日志监视。单一运行状态缓存当日统计和会话，前端启动主动拉取快照。
-
 mod backdrop;
 mod config;
 mod connection;
@@ -25,7 +23,6 @@ use tauri::{
     WebviewWindow,
 };
 
-/// 拖动期间只保留一个写盘线程，安静 250ms 后保存最后的正常矩形。
 struct WindowSave {
     normal: Mutex<Option<WindowPlacement>>,
     dirty: AtomicBool,
@@ -33,7 +30,6 @@ struct WindowSave {
 }
 
 impl WindowSave {
-    /// 用已验证的启动配置初始化；损坏或哨兵矩形视为没有历史位置。
     fn new(initial: Option<WindowPlacement>) -> Self {
         Self {
             normal: Mutex::new(initial),
@@ -42,7 +38,6 @@ impl WindowSave {
         }
     }
 
-    /// 记录稳定矩形。返回 true 表示配置内容实际变化，需要写盘。
     fn remember(&self, placement: WindowPlacement) -> bool {
         let mut normal = self.normal.lock().expect("窗口位置锁损坏");
         if *normal == Some(placement) {
@@ -52,13 +47,11 @@ impl WindowSave {
         true
     }
 
-    /// 最小化或隐藏时返回上次正常矩形，不把当前哨兵值带入配置。
     fn cached(&self) -> Option<WindowPlacement> {
         *self.normal.lock().expect("窗口位置锁损坏")
     }
 }
 
-/// 启动结果包含当前快照及原生置顶状态，订阅后拉取以消除首次事件丢失。
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StartupState {
@@ -69,13 +62,10 @@ struct StartupState {
     server_now: String,
 }
 
-/// 窗口创建尚未完成时，后续双击等待同一轮创建，避免并发注册相同标签。
 struct DetailsWindowLock(tauri::async_runtime::Mutex<()>);
 
-/// 已有同一路径实例时唤醒其窗口；第二个实例由 main.rs 调用后退出。
 pub use single::raise_existing_instance;
 
-/// 运行独立桌面应用；不修改 Magpie，不开启 HTTP 接口。
 pub fn run() {
     tauri::Builder::default()
         .manage(Arc::new(Mutex::new(Runtime::new())))
@@ -113,7 +103,6 @@ pub fn run() {
         .expect("MagpieHUD 启动失败");
 }
 
-/// 恢复保存的正常尺寸，限制到当前工作区，再显示并开始合并位置保存。
 fn setup_window(app: &AppHandle) -> tauri::Result<()> {
     let config = app
         .state::<Arc<Mutex<Runtime>>>()
@@ -133,7 +122,7 @@ fn setup_window(app: &AppHandle) -> tauri::Result<()> {
     backdrop::apply(&window)?;
     window.show()?;
     window.unminimize()?;
-    // 约束可能改变位置；显示后的稳定矩形才是下次启动应恢复的值。
+
     let _ = remember_window(app);
     let handle = app.clone();
     window.on_window_event(move |event| match event {
@@ -161,7 +150,6 @@ fn setup_window(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 托盘显示、隐藏、初始化位置和退出共用窗口辅助函数。
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = tauri::menu::MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
     let hide = tauri::menu::MenuItem::with_id(app, "hide", "隐藏窗口", true, None::<&str>)?;
@@ -229,7 +217,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             _ => {}
         })
         .build(app)?;
-    // 菜单点击只在托盘图标存在时注册；左键同样恢复并聚焦。
+
     tray.on_tray_icon_event(|tray, event| {
         if let tauri::tray::TrayIconEvent::Click {
             button: tauri::tray::MouseButton::Left,
@@ -243,7 +231,6 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 提供已缓存的快照，避免页面每次切会话都重读日志。
 #[tauri::command]
 fn startup_state(app: AppHandle) -> StartupState {
     let (snapshot, timezone, server_clock_offset_ms) = {
@@ -270,7 +257,6 @@ fn startup_state(app: AppHandle) -> StartupState {
     }
 }
 
-/// 单实例详情窗口；启动先订阅再读取上下文，避免首次打开丢失事件。
 #[tauri::command]
 async fn open_usage_details(app: AppHandle, context: details::DetailContext) -> Result<(), String> {
     if !["tokens", "speed", "cost", "cache", "calls", "average"].contains(&context.metric.as_str())
@@ -437,7 +423,6 @@ async fn query_month_usage(app: AppHandle, month: String) -> Result<Value, Strin
     desktop_data::query(app, "query_month_usage", json!({"month":month})).await
 }
 
-/// 切换真实置顶并保存：先校验配置并在锁外落盘，成功后再应用原生置顶，失败回滚配置，确保图标与原生状态一致。
 #[tauri::command]
 fn set_pinned(app: AppHandle, pinned: bool) -> Result<bool, String> {
     let window = app.get_webview_window("main").ok_or("窗口不存在")?;
@@ -466,7 +451,6 @@ fn set_pinned(app: AppHandle, pinned: bool) -> Result<bool, String> {
     Ok(pinned)
 }
 
-/// 备份损坏配置并恢复默认配置，同时解除配置错误锁定并重启数据源。
 #[tauri::command]
 fn reset_config_to_default(app: AppHandle) -> Result<(), String> {
     let path = config::config_path();
@@ -495,7 +479,6 @@ fn reset_config_to_default(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 在系统文件管理器中打开配置目录，便于手工排查或备份 config.json。
 #[tauri::command]
 fn open_config_dir() -> Result<(), String> {
     let path = config::config_path();
@@ -524,7 +507,6 @@ fn open_config_dir() -> Result<(), String> {
     Ok(())
 }
 
-/// 右键菜单和托盘菜单恢复默认尺寸，并在当前显示器工作区居中。
 #[tauri::command]
 fn reset_window_position(app: AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("窗口不存在")?;
@@ -560,7 +542,6 @@ fn reset_window_position(app: AppHandle) -> Result<(), String> {
     window.set_focus().map_err(|error| error.to_string())
 }
 
-/// 详情位置独立保存；关闭后的重置清除保存值，下次打开居中。
 fn reset_details_position(app: &AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("usage-details") {
         window.unminimize().map_err(|e| e.to_string())?;
@@ -659,14 +640,12 @@ fn schedule_details_save(app: &AppHandle) {
     });
 }
 
-/// 供界面隐藏按钮使用：先记住正常矩形，再隐藏到托盘。
 #[tauri::command]
 fn hide_window(app: AppHandle) -> Result<(), String> {
     hide_main_window(&app);
     Ok(())
 }
 
-/// 标题栏关闭按钮保存位置后直接退出，不弹确认。
 #[tauri::command]
 fn close_window(app: AppHandle) {
     let _ = remember_details(&app);
@@ -675,7 +654,6 @@ fn close_window(app: AppHandle) {
     app.exit(0);
 }
 
-/// 显示、取消最小化、限制到工作区并聚焦；托盘左键和“显示窗口”共用。
 fn show_main_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
@@ -686,7 +664,6 @@ fn show_main_window(app: &AppHandle) {
     let _ = window.set_focus();
 }
 
-/// 隐藏前保存最后的正常矩形，避免托盘恢复时回到哨兵位置。
 fn hide_main_window(app: &AppHandle) {
     let _ = remember_window(app);
     if let Some(window) = app.get_webview_window("main") {
@@ -694,7 +671,6 @@ fn hide_main_window(app: &AppHandle) {
     }
 }
 
-/// 250ms 合并写盘；正常矩形已由窗口事件缓存，写盘线程不再查询窗口。
 fn schedule_window_save(app: &AppHandle) {
     let save = app
         .state::<Arc<Mutex<Runtime>>>()
@@ -725,7 +701,6 @@ fn schedule_window_save(app: &AppHandle) {
     });
 }
 
-/// 配置写入改为锁内克隆、锁外原子落盘，成功后回写内存，失败保留内存状态并允许重试。
 fn persist_window(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<Arc<Mutex<Runtime>>>();
     let next = {
@@ -749,7 +724,6 @@ fn persist_window(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 同步捕获并保存最后正常矩形，用于关闭、隐藏、退出和初始化位置。
 fn remember_window(app: &AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("缺少窗口")?;
     let placement = stable_outer_placement(&window);
@@ -768,14 +742,13 @@ fn remember_window(app: &AppHandle) -> Result<(), String> {
     result
 }
 
-/// 拒绝最小化哨兵、零尺寸和非有限坐标，只接受可再次恢复的正常矩形。
 fn stable_outer_placement(window: &WebviewWindow) -> Option<WindowPlacement> {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, IsZoomed};
         let hwnd = HWND(window.hwnd().ok()?.0);
-        // 原生移动/缩放事件可能早于 Tauri 的最大化状态更新，不能缓存过渡矩形。
+
         if unsafe {
             IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool()
         } {
@@ -800,7 +773,6 @@ fn stable_outer_placement(window: &WebviewWindow) -> Option<WindowPlacement> {
     stable_window(&placement).then_some(placement)
 }
 
-/// 配置和运行中矩形共用的稳定性判断。
 fn stable_window(placement: &WindowPlacement) -> bool {
     [placement.x, placement.y, placement.width, placement.height]
         .iter()
@@ -811,7 +783,6 @@ fn stable_window(placement: &WindowPlacement) -> bool {
         && placement.y > -30_000.0
 }
 
-/// 优先使用 Tauri 当前显示器工作区，失败时退回 Win32 重叠面积选择。
 fn current_work_area(window: &WebviewWindow, current: PhysicalRect) -> Option<PhysicalRect> {
     if let Some(monitor) = window.current_monitor().ok().flatten() {
         let area = monitor.work_area();
@@ -845,7 +816,6 @@ fn current_work_area(window: &WebviewWindow, current: PhysicalRect) -> Option<Ph
     monitor_for_window(current, &areas)
 }
 
-/// 启动和托盘恢复时按实际工作区限制整窗。
 fn constrain_current(window: &WebviewWindow) -> tauri::Result<()> {
     let position = window.outer_position()?;
     let size = window.outer_size()?;
@@ -859,7 +829,7 @@ fn constrain_current(window: &WebviewWindow) -> tauri::Result<()> {
         return Ok(());
     };
     let next = constrain(current, work);
-    // 工作区不足时降低最小尺寸，正常桌面仍保留可操作的缩放下限。
+
     let scale = window.scale_factor()?;
     let (min_width, min_height) = if window.label() == "usage-details" {
         (480.0, 480.0)
@@ -878,7 +848,6 @@ fn constrain_current(window: &WebviewWindow) -> tauri::Result<()> {
 mod tests {
     use super::*;
 
-    /// 最小化哨兵、零尺寸和非有限值都不能进入持久配置。
     #[test]
     fn rejects_minimized_sentinel_and_empty_geometry() {
         assert!(!stable_window(&WindowPlacement {
@@ -907,7 +876,6 @@ mod tests {
         }));
     }
 
-    /// 相同矩形不重复记脏，变化后缓存仍是最后的正常值。
     #[test]
     fn remembers_only_changed_normal_geometry() {
         let save = WindowSave::new(None);
@@ -922,7 +890,6 @@ mod tests {
         assert_eq!(save.cached(), Some(first));
     }
 
-    /// 月份严格按要求格式，未来月份与非法月份在扫描前拒绝。
     #[test]
     fn rejects_invalid_and_future_months_before_scanning() {
         let today = chrono::NaiveDate::from_ymd_opt(2026, 10, 23).unwrap();

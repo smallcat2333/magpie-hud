@@ -1,5 +1,3 @@
-//! 详情数据集缓存与有界视图。
-//! 原始请求和费用组留在后端；`insert` 只交摘要，`view` 只交统计、图和一页表格。
 use crate::details::{CostGroup, Cycle, DetailData, DetailFilters};
 use crate::usage::UsageDetailRow;
 use chrono::{DateTime, NaiveDate};
@@ -62,7 +60,6 @@ fn default_slots() -> usize {
     MIN_CHART_SLOTS
 }
 
-/// 重置周期过滤。时间戳为毫秒，区间是半开 `[start, end)`。
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CycleFilter {
@@ -72,8 +69,6 @@ pub struct CycleFilter {
     pub end: i64,
 }
 
-/// 表格下钻。分组下钻比对 `field`/`key`；时间下钻按字典序比较 `[from, to]`（含端点）。
-/// 省略的字符串视为空，不构成限制。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Drill {
@@ -84,7 +79,6 @@ pub struct Drill {
     pub grain: String,
 }
 
-/// 一次有界视图请求。空字符串按默认值处理：趋势、小时、模型、Token、逐请求、时间降序。
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewRequest {
@@ -114,10 +108,10 @@ pub struct ViewRequest {
     pub chart_slots: usize,
     #[serde(default)]
     pub drill: Option<Drill>,
-    /// 前端依照当前显示标签的中文排序生成等价组，后端据此分页而不改变语言排序规则。
+
     #[serde(default)]
     pub label_order: Vec<Vec<String>>,
-    /// 为真时确认数据集仍有效后直接返回空视图，不扫描请求。
+
     #[serde(default)]
     pub empty: bool,
 }
@@ -144,7 +138,6 @@ impl Default for ViewRequest {
     }
 }
 
-/// 与 `ui/details-data.js` 的 `aggregate` 同形。空选择的 `cost` 为 0；有请求但费用组未完整命中时为 `null`。
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stats {
@@ -224,7 +217,6 @@ pub struct Facets {
     pub efforts: Vec<String>,
 }
 
-/// 数据集摘要。不含请求行，也不含费用组。
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DetailOverview {
@@ -242,7 +234,7 @@ struct CostRef {
     members: Vec<u32>,
     cost: f64,
     priced: u64,
-    /// 组里每个 id 都能在数据集中找到。缺任何一个则永远不能命中。
+
     matchable: bool,
 }
 
@@ -252,7 +244,7 @@ struct Dataset {
     rows: Vec<UsageDetailRow>,
     account_keys: Vec<String>,
     groups: Vec<CostRef>,
-    /// 每个请求当前指向的费用组（后写覆盖先写，与前端 Map 一致）。
+
     row_group: Vec<Option<u32>>,
     facets: Facets,
     cycles: Vec<Cycle>,
@@ -372,13 +364,12 @@ impl Acc {
 struct StoreInner {
     next_id: u64,
     epoch: u64,
-    /// 队首是最久未使用。
+
     lru: VecDeque<u64>,
     sets: HashMap<u64, Arc<Dataset>>,
     rows: usize,
 }
 
-/// 进程内详情缓存。数据集放在自己的锁里，视图计算在释放锁之后进行，不接触 Runtime。
 #[derive(Default)]
 pub struct DetailStore {
     inner: Mutex<StoreInner>,
@@ -397,9 +388,6 @@ impl Default for StoreInner {
 }
 
 impl StoreInner {
-    /// 进程级随机起点：重启后数据集编号不复用 1，旧详情页持有的过期 datasetId 不会
-    /// 命中新进程里恰好同号但内容不同的数据集。限制在 2^52 内，保证 JSON 精确传输
-    /// 且足够多次递增不回绕到 0。
     fn seed() -> u64 {
         use std::time::{SystemTime, UNIX_EPOCH};
         const MAX_SEED: u64 = 1u64 << 52;
@@ -420,7 +408,6 @@ impl DetailStore {
             .map_err(|_| "详情缓存锁损坏".into())
     }
 
-    /// 关闭窗口后清空缓存；迟到的查询不能重新填回旧数据，大对象在后台释放。
     pub fn clear(&self) -> Result<(), String> {
         let released = {
             let mut guard = self
@@ -550,7 +537,6 @@ impl Dataset {
             .collect()
     }
 
-    /// 一次扫过选中行。费用组只在「当前索引仍指向它，且它的全部成员都在选中集」时计入一次。
     fn aggregate<F>(
         &self,
         indices: &[u32],
@@ -717,7 +703,6 @@ fn account_key(provider: &str, account: &str) -> String {
     serde_json::to_string(&(provider, account)).unwrap_or_else(|_| "[]".into())
 }
 
-/// 与 `details::DetailFilters::matches` 相同：空列表和空会话都不限制。
 fn filters_match(filters: &DetailFilters, row: &UsageDetailRow, account_key: &str) -> bool {
     (filters.source_keys.is_empty() || filters.source_keys.iter().any(|key| key == &row.source_key))
         && (filters.models.is_empty() || filters.models.iter().any(|model| model == &row.model))
@@ -859,7 +844,6 @@ fn evict(inner: &mut StoreInner, protect: u64) {
     }
 }
 
-/// 从最久未使用开始淘汰，直到同时满足数据集个数和行数上限。不淘汰 `protect`。
 fn victims<F>(
     oldest_first: &[u64],
     mut size_of: F,
@@ -898,8 +882,6 @@ struct GroupBin {
 }
 
 fn render(ds: &Dataset, request: &ViewRequest) -> DetailView {
-    // 周期列表的统计用 view=groups 附带完整周期对象；只要带了 cycle 就按半开区间过滤。
-    // cycles 视图没选周期时，前端会传 empty，这里再兜底成空选择。
     let selection = if request.view == "cycles" && request.cycle.is_none() {
         Vec::new()
     } else {
@@ -973,7 +955,6 @@ fn render(ds: &Dataset, request: &ViewRequest) -> DetailView {
             group_page(&request.group, request, &groups)
         }
         _ => {
-            // chart
             if request.view == "trend" {
                 let axis = if drill.is_none() {
                     trend
@@ -1544,7 +1525,6 @@ fn cmp_value(left: Value, right: Value, descending: bool) -> std::cmp::Ordering 
     }
 }
 
-/// `None` 在两种方向下都排在最后；相等保持原顺序（稳定排序）。
 fn cmp_f64(left: Option<f64>, right: Option<f64>, descending: bool) -> std::cmp::Ordering {
     match (
         left.filter(|value| value.is_finite()),
@@ -1758,7 +1738,7 @@ mod tests {
         let half = view_of(&store, overview.dataset_id, |req| {
             req.filters.models = vec!["shared".into()]
         });
-        // 两个成员都在选中集里，费用只计一次。
+
         assert_eq!(half.stats.cost, Some(3.0));
         assert_eq!(half.stats.priced, 2);
         let one_side = view_of(&store, overview.dataset_id, |req| {
