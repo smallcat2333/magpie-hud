@@ -738,6 +738,18 @@ pub fn query(
     scope: HistoryScope,
     today: NaiveDate,
 ) -> Result<RouteHistoryData, String> {
+    query_with_extra(path, None, session, subagent, limit, scope, today)
+}
+
+pub fn query_with_extra(
+    path: &Path,
+    extra_path: Option<&Path>,
+    session: &str,
+    subagent: Option<&str>,
+    limit: usize,
+    scope: HistoryScope,
+    today: NaiveDate,
+) -> Result<RouteHistoryData, String> {
     let end_day = today;
     let start_day = today - Duration::days(DAY_WINDOW - 1);
     // 根履历按显式别名家族读日志；子履历严格按原始父会话 ID，不跨别名搬移子请求。
@@ -749,16 +761,38 @@ pub fn query(
         scope.family.clone()
     };
     let scan = cached_completed(path, &scan_family, subagent, start_day, end_day)?;
-    let mut warnings = scan.warnings.clone();
-    if scan.byte_limited {
+    let extra_scan = match extra_path.filter(|p| p.exists()) {
+        Some(extra) => Some(cached_completed(extra, &scan_family, subagent, start_day, end_day)?),
+        None => None,
+    };
+    let mut warnings = if extra_scan.as_ref().is_some_and(|s| !s.records.is_empty()) && !path.exists() {
+        Vec::new()
+    } else {
+        scan.warnings.clone()
+    };
+    let byte_limited = scan.byte_limited || extra_scan.as_ref().is_some_and(|s| s.byte_limited);
+    let malformed = scan.malformed + extra_scan.as_ref().map_or(0, |s| s.malformed);
+    let bytes_scanned = scan.bytes_scanned + extra_scan.as_ref().map_or(0, |s| s.bytes_scanned);
+    if byte_limited {
         warnings.push("更早记录未读取（本次只读日志末尾 4 MiB）".into());
     }
-    if scan.malformed > 0 {
-        warnings.push(format!("跳过 {} 条无法解析的超长或坏行", scan.malformed));
+    if malformed > 0 {
+        warnings.push(format!("跳过 {malformed} 条无法解析的超长或坏行"));
     }
     // 先合并实时行再去重复计数与截取：运行请求随最新时间自然置顶，
     // done 但日志未到的 trace 也不会因截取顺序与完成行重复出现。
-    let completed: Vec<RouteHistoryRow> = scan.records.iter().cloned().map(completed_row).collect();
+    let mut seen_ids = HashSet::new();
+    let mut completed: Vec<RouteHistoryRow> = Vec::new();
+    for rec in scan
+        .records
+        .iter()
+        .chain(extra_scan.iter().flat_map(|s| s.records.iter()))
+    {
+        if seen_ids.insert(rec.identity.clone()) {
+            completed.push(completed_row(rec.clone()));
+        }
+    }
+    completed.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     let mut rows = merge_live(completed, &scope.routes);
     // 轮次索引在截断前补齐：trace 已淘汰的请求仍能并进正确的输入组。
     annotate_turns(&mut rows, &scope.turns);
@@ -775,8 +809,8 @@ pub fn query(
         subagent: subagent.map(str::to_owned),
         start_date: start_day.to_string(),
         end_date: end_day.to_string(),
-        bytes_scanned: scan.bytes_scanned,
-        byte_limited: scan.byte_limited,
+        bytes_scanned,
+        byte_limited,
         row_limited,
         group_limited: row_limited,
         groups,

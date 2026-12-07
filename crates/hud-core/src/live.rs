@@ -226,14 +226,14 @@ pub struct Attempt {
 }
 
 /// concurrency 完整快照，空列表表示当前没有请求。
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq)]
 pub struct Activity {
     #[serde(default)]
     pub active: Vec<Active>,
 }
 
 /// upstream 可能等待首字或正在输出，不能据此声称已收到流式 Token。
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq)]
 pub struct Active {
     pub id: i64,
     #[serde(default)]
@@ -449,6 +449,10 @@ pub struct LiveState {
     pub aliases: HashMap<String, String>,
     /// 子 Agent 可读短标签，键是精确的 (父会话, 子 ID)。
     pub child_labels: HashMap<(String, String), String>,
+    /// Antigravity Desktop / CLI 的本地标题、子标签和运行中会话。
+    pub agy_names: HashMap<String, String>,
+    pub agy_child_labels: HashMap<String, String>,
+    pub agy_running: Vec<crate::agy::AgyRunningSession>,
     pub error: Option<String>,
 }
 
@@ -725,6 +729,142 @@ impl LiveState {
                     notes: [note, second], daily: DailyStats::default(), caller_key_id, caller_key_name, via: String::new() });
             }
         }
+        for agy in &self.agy_running {
+            let session_id = agy.root_session_id.as_str();
+            if session_id.is_empty() {
+                continue;
+            }
+            let child = agy.subagent_id.as_deref().filter(|id| !id.is_empty());
+            let label = if !agy.title.is_empty() {
+                agy.title.clone()
+            } else {
+                self.name(session_id)
+            };
+            let model = if !agy.model.is_empty() {
+                agy.model.clone()
+            } else {
+                "Antigravity".into()
+            };
+            let effort = if !agy.effort.is_empty() {
+                agy.effort.clone()
+            } else {
+                "运行中".into()
+            };
+            let time = crate::agy::format_running_time(agy.started_ms);
+            let detail = "Antigravity 运行中 · 完成后更新 TPS";
+            // 不把墙钟秒数拼入 note.text，避免 500ms 轮询无意义触发全量快照重绘。
+            let note = Note {
+                time: time.clone(),
+                kind: "进行中".into(),
+                text: format!("{label} · {} ({model}) · {effort} · {detail}", agy.agent),
+            };
+            let previous = if let Some(child_id) = child {
+                child_metrics.get(&(session_id.to_owned(), child_id.to_owned())).copied()
+            } else {
+                previous_metrics.get(session_id).copied()
+            };
+            let second = Note {
+                time: time.clone(),
+                kind: "统计".into(),
+                text: if previous.is_some() {
+                    "卡片数值为上轮已完成步骤；本步完成后事后更新 Token 与 TPS".into()
+                } else {
+                    "Antigravity 正在处理；本步完成后更新 Token 与 TPS".into()
+                },
+            };
+            let card = RouteCard {
+                id: format!("agy-live-{}", agy.conversation_id),
+                session_id: session_id.into(),
+                history_session: None,
+                session_label: label.clone(),
+                account: agy.agent.clone(),
+                model: model.clone(),
+                provider: crate::agy::PROVIDER.into(),
+                effort,
+                state: "running".into(),
+                detail: detail.into(),
+                error: None,
+                time,
+                current: true,
+                route_id: None,
+                tokens: previous.and_then(|(tokens, _)| tokens),
+                tokens_per_second: previous.and_then(|(_, speed)| speed),
+                live_tokens_per_second: None,
+                live_output_tokens: None,
+                metrics_are_previous: previous.is_some(),
+                subagent_id: child.map(str::to_owned),
+                subagent_label: child.map(|id| {
+                    agy.child_label
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| self.child_label(session_id, id))
+                }),
+                route_groups: Vec::new(),
+                served: None,
+                updated_at: Some(agy.updated_at.clone()),
+                note: note.clone(),
+            };
+            if child.is_some() {
+                child_sessions.insert(session_id.to_owned());
+                if let Some(session) = view.sessions.iter_mut().find(|s| s.id == session_id) {
+                    if let Some(existing) = session.subagents.iter_mut().find(|item| item.subagent_id == card.subagent_id) {
+                        *existing = card;
+                    } else {
+                        session.subagents.push(card);
+                    }
+                } else {
+                    view.sessions.push(SessionView {
+                        id: session_id.into(),
+                        label,
+                        timestamp_ms: agy.started_ms,
+                        latest_sequence: 0,
+                        agent: agy.agent.clone(),
+                        request: String::new(),
+                        routes: Vec::new(),
+                        subagents: vec![card],
+                        completed_subagents: Vec::new(),
+                        subagent_history: HashMap::new(),
+                        quota_routes: Vec::new(),
+                        notes: [note, second],
+                        daily: DailyStats::default(),
+                        caller_key_id: String::new(),
+                        caller_key_name: String::new(),
+                        via: String::new(),
+                    });
+                }
+                continue;
+            }
+            if let Some(session) = view.sessions.iter_mut().find(|s| s.id == session_id) {
+                if active_sessions.insert(session_id.to_owned()) {
+                    session.routes.clear();
+                    session.agent = agy.agent.clone();
+                    session.request = model;
+                    session.notes = [note, second];
+                }
+                session.routes.insert(0, card);
+            } else {
+                active_sessions.insert(session_id.to_owned());
+                view.sessions.push(SessionView {
+                    id: session_id.into(),
+                    label,
+                    timestamp_ms: agy.started_ms,
+                    latest_sequence: 0,
+                    agent: agy.agent.clone(),
+                    request: model,
+                    routes: vec![card],
+                    subagents: Vec::new(),
+                    completed_subagents: Vec::new(),
+                    subagent_history: HashMap::new(),
+                    quota_routes: Vec::new(),
+                    notes: [note, second],
+                    daily: DailyStats::default(),
+                    caller_key_id: String::new(),
+                    caller_key_name: String::new(),
+                    via: String::new(),
+                });
+            }
+        }
         for route in self.routes.values().filter(|route| route.done && route.kind.is_empty()
             && !route.session.is_empty() && !desktop_auxiliary(route)
             && !route.rule.as_ref().is_some_and(|rule| rule.compact)) {
@@ -993,12 +1133,18 @@ impl LiveState {
 
     /// 未找到标题时明确未命名；UUID 只保留在数据身份与悬停提示中。
     fn name(&self, id: &str) -> String {
-        self.names.get(id).cloned().unwrap_or_else(|| if id.is_empty() { "未标记会话".into() } else { "未命名会话".into() })
+        self.names
+            .get(id)
+            .or_else(|| self.agy_names.get(id))
+            .cloned()
+            .unwrap_or_else(|| if id.is_empty() { "未标记会话".into() } else { "未命名会话".into() })
     }
 
     /// 有元数据短标签时用它；否则退回「子 Agent」加 ID 前缀。
     fn child_label(&self, session: &str, child: &str) -> String {
-        self.child_labels.get(&(session.to_owned(), child.to_owned()))
+        self.child_labels
+            .get(&(session.to_owned(), child.to_owned()))
+            .or_else(|| self.agy_child_labels.get(child))
             .cloned()
             .filter(|label| !label.is_empty())
             .unwrap_or_else(|| fallback_child_label(child))
@@ -1758,12 +1904,16 @@ struct CliTitleCursor {
     len: u64,
     offset: u64,
     title: Option<String>,
+    incomplete_scan: bool,
 }
 
 /// 仅扫描当前快照的精确会话文件；缓存完整行偏移，追加时只处理新行。
 #[derive(Default)]
 pub struct CliTitles {
     files: HashMap<PathBuf, CliTitleCursor>,
+    /// 按项目目录缓存 mtime -> (session_id -> jsonl 路径)，避免每次做 projects × sessions 笛卡尔积 stat。
+    dir_index: HashMap<PathBuf, (Option<std::time::SystemTime>, HashMap<String, PathBuf>)>,
+    pending_catchup: bool,
 }
 
 impl CliTitles {
@@ -1773,42 +1923,115 @@ impl CliTitles {
         self.scan_root(&home.join("projects"), wanted)
     }
 
+    pub fn catching_up(&self) -> bool {
+        self.pending_catchup
+    }
+
     pub fn scan_root(&mut self, root: &Path, wanted: &HashSet<String>) -> HashMap<String, String> {
+        // 单轮最多扫描 16MB，避免启动瞬间同时读完数百 MB Claude 会话日志打满 CPU/磁盘。
+        const SCAN_BUDGET: u64 = 16 * 1024 * 1024;
+        let mut budget = SCAN_BUDGET;
+        let mut pending = false;
         let mut found = HashSet::new();
         let mut result = HashMap::new();
-        for project in directories(root) {
+        let project_dirs = directories(root);
+        let project_set: HashSet<PathBuf> = project_dirs.iter().cloned().collect();
+        self.dir_index.retain(|dir, _| project_set.contains(dir));
+        for project in &project_dirs {
+            let dir_mtime = fs::metadata(project).ok().and_then(|m| m.modified().ok());
+            let needs_reindex = self
+                .dir_index
+                .get(project)
+                .is_none_or(|(cached_mtime, _)| *cached_mtime != dir_mtime || dir_mtime.is_none());
+            if needs_reindex {
+                let mut entries_map = HashMap::new();
+                if let Ok(entries) = fs::read_dir(project) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let Some(name_str) = name.to_str() else { continue };
+                        let Some(id) = name_str.strip_suffix(".jsonl") else { continue };
+                        if safe_session_id(id) {
+                            entries_map.insert(id.to_owned(), entry.path());
+                        }
+                    }
+                }
+                self.dir_index.insert(project.clone(), (dir_mtime, entries_map));
+            }
+        }
+        for project in &project_dirs {
+            let Some((_, entries_map)) = self.dir_index.get(project) else { continue };
             for id in wanted.iter().filter(|id| safe_session_id(id)) {
-                let path = project.join(format!("{id}.jsonl"));
-                let Ok(meta) = fs::metadata(&path) else { continue };
+                let Some(path) = entries_map.get(id.as_str()) else { continue };
+                let Ok(meta) = fs::metadata(path) else { continue };
                 if !meta.is_file() { continue; }
                 found.insert(path.clone());
                 let cursor = self.files.entry(path.clone()).or_default();
-                if cursor.modified != meta.modified().ok() || cursor.len != meta.len() {
-                    if meta.len() <= cursor.len { *cursor = CliTitleCursor::default(); }
-                    if read_cli_titles(&path, id, cursor).is_ok() {
-                        cursor.modified = meta.modified().ok();
-                        cursor.len = meta.len();
+                let modified = meta.modified().ok();
+                let file_len = meta.len();
+                let needs_read = cursor.incomplete_scan || cursor.modified != modified || cursor.len != file_len;
+                if needs_read {
+                    if file_len < cursor.offset || (!cursor.incomplete_scan && cursor.modified != modified && file_len <= cursor.len) {
+                        *cursor = CliTitleCursor::default();
+                    }
+                    if budget > 0 {
+                        if let Ok((read_bytes, finished)) = read_cli_titles(path, id, cursor, budget) {
+                            budget = budget.saturating_sub(read_bytes);
+                            cursor.incomplete_scan = !finished;
+                            if finished {
+                                cursor.modified = modified;
+                                cursor.len = file_len;
+                            } else {
+                                pending = true;
+                            }
+                        }
+                    } else {
+                        cursor.incomplete_scan = true;
+                        pending = true;
                     }
                 }
                 if let Some(title) = &cursor.title { add_title(&mut result, id, title, 0); }
             }
         }
         self.files.retain(|path, _| found.contains(path));
+        self.pending_catchup = pending;
         result.into_iter().filter(|(_, (_, title))| !title.is_empty())
             .map(|(id, (_, title))| (id, title)).collect()
     }
 }
 
-/// 有界逐行读取：超长正文直接跳过，只反序列化显式 custom-title 元数据。
-fn read_cli_titles(path: &Path, id: &str, cursor: &mut CliTitleCursor) -> std::io::Result<()> {
+/// 快速子串匹配，避免在数百 MB 日志上逐字节做 `windows(14)` 切片比较。
+fn contains_custom_title(haystack: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"\"custom-title\"";
+    if haystack.len() < NEEDLE.len() {
+        return false;
+    }
+    let mut i = 0;
+    let limit = haystack.len() - NEEDLE.len();
+    while i <= limit {
+        let Some(offset) = haystack[i..=limit].iter().position(|&b| b == b'"') else {
+            return false;
+        };
+        let pos = i + offset;
+        if haystack[pos..].starts_with(NEEDLE) {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+/// 有界逐行读取：256KB 大缓冲 + 单轮字节预算，超长正文直接跳过，只反序列化显式 custom-title 元数据。
+fn read_cli_titles(path: &Path, id: &str, cursor: &mut CliTitleCursor, max_bytes: u64) -> std::io::Result<(u64, bool)> {
     use std::io::{BufRead, Seek, SeekFrom};
     const MAX_TITLE_LINE: usize = 16 * 1024;
     let mut file = fs::File::open(path)?;
     file.seek(SeekFrom::Start(cursor.offset))?;
-    let mut reader = std::io::BufReader::new(file);
+    let mut reader = std::io::BufReader::with_capacity(256 * 1024, file);
     let mut line = Vec::new();
     let mut oversized = false;
     let mut position = cursor.offset;
+    let mut read_total = 0u64;
+    let mut finished = true;
     loop {
         let bytes = reader.fill_buf()?;
         if bytes.is_empty() { break; }
@@ -1819,9 +2042,10 @@ fn read_cli_titles(path: &Path, id: &str, cursor: &mut CliTitleCursor) -> std::i
             else { oversized = true; line.clear(); }
         }
         position += count as u64;
+        read_total += count as u64;
         reader.consume(count);
         if end.is_some() {
-            if !oversized && line.windows(b"\"custom-title\"".len()).any(|part| part == b"\"custom-title\"") {
+            if !oversized && contains_custom_title(&line) {
                 if let Ok(row) = serde_json::from_slice::<CliTitleRow>(&line) {
                     if row.kind == "custom-title" && row.session_id == id {
                         let title: String = row.custom_title.split_whitespace().collect::<Vec<_>>()
@@ -1833,9 +2057,13 @@ fn read_cli_titles(path: &Path, id: &str, cursor: &mut CliTitleCursor) -> std::i
             cursor.offset = position;
             line.clear();
             oversized = false;
+            if read_total >= max_bytes {
+                finished = false;
+                break;
+            }
         }
     }
-    Ok(())
+    Ok((read_total, finished))
 }
 
 /// 缓存未变的标题文件；外部文件短暂写坏时保留上次有效标题，删除则移除。

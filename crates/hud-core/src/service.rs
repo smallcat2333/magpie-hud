@@ -1,16 +1,125 @@
 //! 无界面采集服务。HTTP 在锁外读取，快照刷新在锁内；不提供界面，也不回调事件。
 
-use crate::{details, history, http, live, query, telemetry, usage};
+use crate::{agy, details, history, http, live, query, telemetry, usage};
 use chrono::Local;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// 采集服务功耗档位。服务端默认恒为 Active；桌面端在全部窗口隐藏或完全被遮挡时切入 Background。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerMode {
+    Active,
+    Background,
+}
+
+const AGY_ACTIVE_INTERVAL: Duration = Duration::from_secs(2);
+#[cfg(not(test))]
+const AGY_BACKGROUND_INTERVAL: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const AGY_BACKGROUND_INTERVAL: Duration = Duration::from_millis(150);
+
+struct PowerState {
+    stop: bool,
+    background: bool,
+    generation: u64,
+}
+
+struct PowerSignal {
+    state: Mutex<PowerState>,
+    condvar: Condvar,
+}
+
+impl PowerSignal {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PowerState {
+                stop: false,
+                background: false,
+                generation: 0,
+            }),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).stop
+    }
+
+    fn is_background(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).background
+    }
+
+    fn mode(&self) -> PowerMode {
+        if self.is_background() {
+            PowerMode::Background
+        } else {
+            PowerMode::Active
+        }
+    }
+
+    fn set_background(&self, background: bool) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.background == background {
+            return false;
+        }
+        guard.background = background;
+        guard.generation = guard.generation.wrapping_add(1);
+        self.condvar.notify_all();
+        true
+    }
+
+    fn stop(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stop = true;
+        guard.generation = guard.generation.wrapping_add(1);
+        self.condvar.notify_all();
+    }
+
+    /// 阻塞直到退出或恢复为 Active；返回 false 表示服务已停止。
+    fn wait_until_active(&self) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.stop && guard.background {
+            guard = self.condvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        !guard.stop
+    }
+
+    /// 等待指定时长；停止或从 Background 恢复到 Active 时立即提前唤醒。
+    /// 返回 false 表示已停止。
+    fn sleep_or_wake(&self, wait: Duration) -> bool {
+        if wait.is_zero() {
+            return !self.is_stopped();
+        }
+        let deadline = Instant::now() + wait;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let start_gen = guard.generation;
+        while !guard.stop {
+            if guard.generation != start_gen && !guard.background {
+                return true;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return true;
+            };
+            let (next, _) = self
+                .condvar
+                .wait_timeout(guard, left)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+        false
+    }
+}
+
+enum LogSignal {
+    Fs(notify::Result<notify::Event>),
+    Wake,
+}
 
 #[derive(Clone, Debug)]
 pub struct ServiceConfig {
@@ -18,6 +127,7 @@ pub struct ServiceConfig {
     pub magpie_host: String,
     pub cache_dir: PathBuf,
     pub include_unassociated: bool,
+    pub agy: agy::AgyConfig,
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +182,9 @@ impl Default for Health {
 
 struct Core {
     usage_path: PathBuf,
+    agy_usage_path: Option<PathBuf>,
+    agy_config: agy::AgyConfig,
+    agy_pricing: agy::AgyPricing,
     magpie_host: String,
     include_unassociated: bool,
     /// 账本与游标单独加锁。日志线程先拿这把锁读文件，再拿 Core 锁替换底稿，
@@ -89,6 +202,7 @@ struct Core {
     channels: crate::health::Health,
     detail_store: Arc<crate::detail_view::DetailStore>,
     quota_refresh: Option<SyncSender<()>>,
+    log_wake: Option<Sender<LogSignal>>,
 }
 
 impl Core {
@@ -105,11 +219,34 @@ impl Core {
             telemetry.bind_cache(config.cache_dir.join("hourly-cost.json"));
             crate::health::Health::with_log(config.cache_dir.join("diagnostics.jsonl"))
         };
-        let update = reader.update(&config.usage_path, &config.magpie_host, None);
+        let agy_usage_path = config.agy.has_sources().then(|| {
+            if config.cache_dir.as_os_str().is_empty() {
+                std::env::temp_dir().join(format!("magpie-hud-agy-{}.jsonl", std::process::id()))
+            } else {
+                config.cache_dir.join("agy-usage.jsonl")
+            }
+        });
+        let agy_pricing = agy::AgyPricing::load(
+            Some(&config.usage_path.with_file_name("settings.json")),
+            (!config.cache_dir.as_os_str().is_empty())
+                .then(|| config.cache_dir.join("agy-prices.json"))
+                .as_deref(),
+        );
+        let update = reader.update_with_extra(
+            &config.usage_path,
+            agy_usage_path.as_deref(),
+            &config.magpie_host,
+            None,
+        );
+        telemetry.local_costs = reader.ledger.local_cost_summary(&agy_pricing);
+        telemetry.has_gateway_records = reader.ledger.has_gateway_records();
         let (log_error, missing) = (update.error, update.missing);
         let base = update.base;
         let mut core = Self {
             usage_path: config.usage_path.clone(),
+            agy_usage_path,
+            agy_config: config.agy.clone(),
+            agy_pricing,
             magpie_host: config.magpie_host.clone(),
             include_unassociated: config.include_unassociated,
             reader: Arc::new(Mutex::new(reader)),
@@ -122,6 +259,7 @@ impl Core {
             channels,
             detail_store: Arc::new(crate::detail_view::DetailStore::default()),
             quota_refresh: None,
+            log_wake: None,
         };
         core.note_log(log_error, missing);
         core.refresh();
@@ -141,6 +279,7 @@ impl Core {
         self.live.apply(&mut snapshot);
         self.telemetry.apply(&mut snapshot);
         self.channels.apply(&mut snapshot);
+        snapshot.trim_sessions(usage::SNAPSHOT_RECENT_SESSION_CAP);
         snapshot.revision = self.snapshot.revision;
         if snapshot != *self.snapshot {
             snapshot.revision = self.snapshot.revision + 1;
@@ -166,7 +305,7 @@ impl Core {
 
 pub struct Service {
     inner: Mutex<Core>,
-    stop: Arc<AtomicBool>,
+    power: Arc<PowerSignal>,
     joins: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -182,7 +321,7 @@ impl Service {
         }
         let service = Arc::new(Self {
             inner: Mutex::new(core),
-            stop: Arc::new(AtomicBool::new(false)),
+            power: Arc::new(PowerSignal::new()),
             joins: Mutex::new(Vec::new()),
         });
         if let Ok(base) = live::gateway_url(&config.magpie_host) {
@@ -190,7 +329,33 @@ impl Service {
         }
         service.spawn_logs();
         service.spawn_titles();
+        service.spawn_agy();
         service
+    }
+
+    pub fn power_mode(&self) -> PowerMode {
+        self.power.mode()
+    }
+
+    /// 切换采集功耗档位。切回 Active 时立即唤醒所有休眠采集线程补刷最新数据。
+    pub fn set_power_mode(&self, mode: PowerMode) {
+        let background = mode == PowerMode::Background;
+        if !self.power.set_background(background) {
+            return;
+        }
+        if !background {
+            let (quota, log) = {
+                let mut core = self.lock();
+                core.refresh();
+                (core.quota_refresh.clone(), core.log_wake.clone())
+            };
+            if let Some(sender) = quota {
+                let _ = sender.try_send(());
+            }
+            if let Some(sender) = log {
+                let _ = sender.send(LogSignal::Wake);
+            }
+        }
     }
 
     pub fn snapshot(&self) -> usage::RouteSnapshot {
@@ -244,12 +409,17 @@ impl Service {
             }
             "query_month_usage" => {
                 let args: MonthArgs = parse_args(args)?;
-                let (path, include) = {
+                let (path, agy_path, include) = {
                     let core = self.lock();
-                    (core.usage_path.clone(), core.include_unassociated)
+                    (
+                        core.usage_path.clone(),
+                        core.agy_usage_path.clone(),
+                        core.include_unassociated,
+                    )
                 };
-                serde_json::to_value(query::month_usage(
+                serde_json::to_value(query::month_usage_with_extra(
                     &path,
+                    agy_path.as_deref(),
                     &args.month,
                     Local::now().date_naive(),
                     include,
@@ -262,16 +432,20 @@ impl Service {
             // 旧协议：返回完整 DetailData（含全部请求行）。保留给 protocolVersion 1 客户端。
             "query_usage_details" => {
                 let args: DetailArgs = parse_args(args)?;
-                let (path, host, include) = {
+                let (path, agy_path, pricing, host, include) = {
                     let core = self.lock();
                     (
                         core.usage_path.clone(),
+                        core.agy_usage_path.clone(),
+                        core.agy_pricing.clone(),
                         core.magpie_host.clone(),
                         core.include_unassociated,
                     )
                 };
-                serde_json::to_value(details::query_mode(
+                serde_json::to_value(details::query_mode_with_extra(
                     &path,
+                    agy_path.as_deref(),
+                    &pricing,
                     &host,
                     &args.start,
                     &args.end,
@@ -284,16 +458,20 @@ impl Service {
             // query_usage_details_view 取一页。供 features.detailsPaged=true 的客户端。
             "query_usage_details_overview" => {
                 let args: DetailArgs = parse_args(args)?;
-                let (path, host, include) = {
+                let (path, agy_path, pricing, host, include) = {
                     let core = self.lock();
                     (
                         core.usage_path.clone(),
+                        core.agy_usage_path.clone(),
+                        core.agy_pricing.clone(),
                         core.magpie_host.clone(),
                         core.include_unassociated,
                     )
                 };
-                let data = details::query_mode(
+                let data = details::query_mode_with_extra(
                     &path,
+                    agy_path.as_deref(),
+                    &pricing,
                     &host,
                     &args.start,
                     &args.end,
@@ -323,7 +501,17 @@ impl Service {
     }
 
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Release);
+        self.power.stop();
+        let (quota, log) = {
+            let core = self.lock();
+            (core.quota_refresh.clone(), core.log_wake.clone())
+        };
+        if let Some(sender) = quota {
+            let _ = sender.try_send(());
+        }
+        if let Some(sender) = log {
+            let _ = sender.send(LogSignal::Wake);
+        }
         let joins =
             std::mem::take(&mut *self.joins.lock().unwrap_or_else(|error| error.into_inner()));
         for join in joins {
@@ -334,15 +522,28 @@ impl Service {
     fn date_stats(&self, date: &str) -> Result<query::DateStatsView, String> {
         let today = Local::now().date_naive();
         let day = query::parse_date(date, today)?;
-        let (path, host, include, created, modified, len) = {
+        let (path, agy_path, pricing, host, include, created, modified, len) = {
             let core = self.lock();
             if day == today && core.snapshot.date == today.to_string() {
                 return Ok(query::view_from_snapshot(&core.snapshot, today));
             }
             let metadata = std::fs::metadata(&core.usage_path).ok();
+            let agy_meta = core
+                .agy_usage_path
+                .as_deref()
+                .and_then(|p| std::fs::metadata(p).ok());
             let created = metadata.as_ref().and_then(|meta| meta.created().ok());
-            let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
-            let len = metadata.as_ref().map_or(0, std::fs::Metadata::len);
+            let modified = match (
+                metadata.as_ref().and_then(|meta| meta.modified().ok()),
+                agy_meta.as_ref().and_then(|meta| meta.modified().ok()),
+            ) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let len = metadata
+                .as_ref()
+                .map_or(0, std::fs::Metadata::len)
+                .saturating_add(agy_meta.as_ref().map_or(0, std::fs::Metadata::len));
             if day < today {
                 if let Some(view) =
                     core.history
@@ -353,6 +554,8 @@ impl Service {
             }
             (
                 core.usage_path.clone(),
+                core.agy_usage_path.clone(),
+                core.agy_pricing.clone(),
                 core.magpie_host.clone(),
                 core.include_unassociated,
                 created,
@@ -360,7 +563,15 @@ impl Service {
                 len,
             )
         };
-        let fetched = query::fetch_day(&path, &host, day, include, true)?;
+        let fetched = query::fetch_day_with_extra(
+            &path,
+            agy_path.as_deref(),
+            &pricing,
+            &host,
+            day,
+            include,
+            true,
+        )?;
         let mut core = self.lock();
         let view = query::assemble_day(day, today, &core.snapshot.earliest_date, fetched);
         if day < today {
@@ -379,16 +590,18 @@ impl Service {
             .limit
             .unwrap_or(history::DEFAULT_LIMIT)
             .clamp(1, history::MAX_LIMIT);
-        let (path, scope, today) = {
+        let (path, agy_path, scope, today) = {
             let core = self.lock();
             (
                 core.usage_path.clone(),
+                core.agy_usage_path.clone(),
                 core.live.history_scope(&args.session, subagent.as_deref()),
                 Local::now().date_naive(),
             )
         };
-        history::query(
+        history::query_with_extra(
             &path,
+            agy_path.as_deref(),
             &args.session,
             subagent.as_deref(),
             limit,
@@ -403,7 +616,7 @@ impl Service {
             Some(date) => query::parse_date(date, today)?,
             None => today,
         };
-        let (host, date, ledger_revision, rows) = {
+        let (host, pricing, date, ledger_revision, rows) = {
             let core = self.lock();
             let selected = args
                 .session
@@ -428,9 +641,11 @@ impl Service {
                 day.to_string()
             };
             let host = core.magpie_host.clone();
+            let pricing = core.agy_pricing.clone();
             let aliases = core.live.aliases.clone();
             let reader = use_ledger.then(|| Arc::clone(&core.reader));
             let path = core.usage_path.clone();
+            let agy_path = core.agy_usage_path.clone();
             let include = core.include_unassociated;
             drop(core);
             let (ledger_revision, rows) = if let Some(reader) = reader {
@@ -440,7 +655,9 @@ impl Service {
                     ledger.model_cost_rows(canonical.as_deref(), source.as_deref(), &aliases),
                 )
             } else {
-                let mut rows = usage::scan_detail_rows_with(&path, day, day, include)?;
+                let paths: Vec<&std::path::Path> =
+                    std::iter::once(path.as_path()).chain(agy_path.as_deref()).collect();
+                let mut rows = usage::scan_detail_rows_many(&paths, day, day, include)?;
                 if let Some(session) = canonical.as_deref() {
                     rows.retain(|row| row.session == session);
                 }
@@ -449,10 +666,11 @@ impl Service {
                 }
                 (0, rows)
             };
-            (host, date, ledger_revision, rows)
+            (host, pricing, date, ledger_revision, rows)
         };
-        Ok(details::model_costs_mode(
+        Ok(details::model_costs_with_pricing(
             rows,
+            &pricing,
             &host,
             &date,
             ledger_revision,
@@ -469,11 +687,13 @@ impl Service {
         }
         let today = Local::now().date_naive();
         let day = query::parse_date(&args.date, today)?;
-        let (path, host, reader, aliases, current) = {
+        let (path, agy_path, pricing, host, reader, aliases, current) = {
             let core = self.lock();
             let current = day == today && core.snapshot.date == today.to_string();
             (
                 core.usage_path.clone(),
+                core.agy_usage_path.clone(),
+                core.agy_pricing.clone(),
                 core.magpie_host.clone(),
                 Arc::clone(&core.reader),
                 core.live.aliases.clone(),
@@ -487,12 +707,14 @@ impl Service {
                 .ledger
                 .model_cost_rows(None, Some(source_key), &aliases)
         } else {
-            usage::scan_detail_rows_with(&path, day, day, self.include_unassociated())?
+            let paths: Vec<&std::path::Path> =
+                std::iter::once(path.as_path()).chain(agy_path.as_deref()).collect();
+            usage::scan_detail_rows_many(&paths, day, day, self.include_unassociated())?
                 .into_iter()
                 .filter(|row| row.source_key == source_key)
                 .collect()
         };
-        Ok(details::hourly_costs_mode(rows, &host, &args.date, true))
+        Ok(details::hourly_costs_with_pricing(rows, &pricing, &host, &args.date, true))
     }
 
     fn include_unassociated(&self) -> bool {
@@ -520,20 +742,30 @@ impl Service {
     }
 
     fn spawn_logs(self: &Arc<Self>) {
-        let path = self.lock().usage_path.clone();
+        let (sender, receiver) = mpsc::channel::<LogSignal>();
+        let path = {
+            let mut core = self.lock();
+            core.log_wake = Some(sender.clone());
+            core.usage_path.clone()
+        };
         let shared = self.clone_handle();
-        let stop = Arc::clone(&self.stop);
+        let power = Arc::clone(&self.power);
         self.spawn(move || {
-            let (sender, receiver) = mpsc::channel();
             let mut watcher: Option<RecommendedWatcher> = None;
             let mut watch_error: Option<String> = None;
             let mut retry_at = Instant::now();
             loop {
-                if stop.load(Ordering::Acquire) {
+                if power.is_stopped() {
                     break;
                 }
                 if watcher.is_none() && Instant::now() >= retry_at {
-                    match RecommendedWatcher::new(sender.clone(), notify::Config::default()) {
+                    let fs_sender = sender.clone();
+                    match RecommendedWatcher::new(
+                        move |res| {
+                            let _ = fs_sender.send(LogSignal::Fs(res));
+                        },
+                        notify::Config::default(),
+                    ) {
                         Ok(mut next) => {
                             let parent = path.parent().unwrap_or(std::path::Path::new("."));
                             let ancestor = parent.ancestors().find(|candidate| candidate.is_dir());
@@ -558,8 +790,18 @@ impl Service {
                     }
                     retry_at = Instant::now() + Duration::from_secs(5);
                 }
-                match receiver.recv_timeout(Duration::from_secs(1)) {
-                    Ok(Ok(event)) => {
+                let wait = if power.is_background() {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_secs(1)
+                };
+                let mut woken = false;
+                match receiver.recv_timeout(wait) {
+                    Ok(LogSignal::Wake) => {
+                        woken = true;
+                        while receiver.try_recv().is_ok() {}
+                    }
+                    Ok(LogSignal::Fs(Ok(event))) => {
                         let relevant = event
                             .paths
                             .iter()
@@ -568,25 +810,30 @@ impl Service {
                             if watcher.is_some() {
                                 watch_error = None;
                             }
-                            let deadline = Instant::now() + Duration::from_millis(150);
-                            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-                                if stop.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                match receiver.recv_timeout(left.min(Duration::from_millis(100))) {
-                                    Ok(Ok(_)) => {}
-                                    Ok(Err(_error)) => {
-                                        watch_error = Some("文件监视不可用".into());
-                                        watcher = None;
-                                        retry_at = Instant::now() + Duration::from_secs(5);
+                            if !power.is_background() {
+                                let deadline = Instant::now() + Duration::from_millis(150);
+                                while let Some(left) = deadline.checked_duration_since(Instant::now())
+                                {
+                                    if power.is_stopped() {
                                         break;
                                     }
-                                    Err(_) => break,
+                                    match receiver
+                                        .recv_timeout(left.min(Duration::from_millis(100)))
+                                    {
+                                        Ok(LogSignal::Fs(Ok(_))) | Ok(LogSignal::Wake) => {}
+                                        Ok(LogSignal::Fs(Err(_error))) => {
+                                            watch_error = Some("文件监视不可用".into());
+                                            watcher = None;
+                                            retry_at = Instant::now() + Duration::from_secs(5);
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                    }
                                 }
                             }
                         }
                     }
-                    Ok(Err(_error)) => {
+                    Ok(LogSignal::Fs(Err(_error))) => {
                         watch_error = Some("文件监视不可用".into());
                         watcher = None;
                         retry_at = Instant::now() + Duration::from_secs(5);
@@ -594,14 +841,18 @@ impl Service {
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         watch_error = Some("文件监视不可用".into());
                         watcher = None;
-                        if !sleep_interruptible(&stop, Duration::from_secs(1)) {
+                        if !power.sleep_or_wake(Duration::from_secs(1)) {
                             break;
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                if stop.load(Ordering::Acquire) {
+                if power.is_stopped() {
                     break;
+                }
+                // 后台休眠期间跳过无意义的日志重读，恢复前台收到 Wake 时立即补刷。
+                if power.is_background() && !woken {
+                    continue;
                 }
                 {
                     let mut core = shared.lock();
@@ -616,27 +867,93 @@ impl Service {
 
     /// 先在 reader 锁内读日志，释放后再拿 Core 锁替换底稿。两把锁不交叉持有。
     fn refresh_log(&self) {
-        let (reader, path, host) = {
+        let (reader, path, agy_path, pricing, host, prev_base) = {
             let core = self.lock();
             (
                 Arc::clone(&core.reader),
                 core.usage_path.clone(),
+                core.agy_usage_path.clone(),
+                core.agy_pricing.clone(),
                 core.magpie_host.clone(),
+                Arc::clone(&core.base),
             )
         };
-        let update = reader
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .update(&path, &host, None);
+        let (update, local_costs_update) = {
+            let mut guard = reader.lock().unwrap_or_else(|error| error.into_inner());
+            let update = guard.update_with_extra(&path, agy_path.as_deref(), &host, None);
+            let local_costs_update = if Arc::ptr_eq(&prev_base, &update.base) {
+                None
+            } else {
+                Some((
+                    guard.ledger.local_cost_summary(&pricing),
+                    guard.ledger.has_gateway_records(),
+                ))
+            };
+            (update, local_costs_update)
+        };
         let mut core = self.lock();
-        core.base = update.base;
+        let base_changed = !Arc::ptr_eq(&core.base, &update.base);
+        let prev_log_err = core.health.logs.error.clone();
+        let prev_log_avail = core.health.logs.available;
+        if let Some((local_costs, has_gateway)) = local_costs_update {
+            core.base = update.base;
+            core.telemetry.local_costs = local_costs;
+            core.telemetry.has_gateway_records = has_gateway;
+        } else if base_changed {
+            core.base = update.base;
+        }
         core.note_log(update.error, update.missing);
-        core.refresh();
+        let log_health_changed =
+            core.health.logs.error != prev_log_err || core.health.logs.available != prev_log_avail;
+        if base_changed || log_health_changed {
+            core.refresh();
+        }
+    }
+
+    fn spawn_agy(self: &Arc<Self>) {
+        let (agy_config, agy_path) = {
+            let core = self.lock();
+            (core.agy_config.clone(), core.agy_usage_path.clone())
+        };
+        let Some(ledger_path) = agy_path else { return };
+        if !agy_config.has_sources() {
+            return;
+        }
+        let shared = self.clone_handle();
+        let power = Arc::clone(&self.power);
+        self.spawn(move || {
+            let mut collector = agy::AgyCollector::new(agy_config, ledger_path);
+            while !power.is_stopped() {
+                let update = collector.poll();
+                let background = power.is_background();
+                if update.metadata_changed {
+                    let mut core = shared.lock();
+                    core.live.agy_names = update.titles;
+                    core.live.agy_child_labels = update.child_labels;
+                    core.live.agy_running = update.running;
+                    if !background {
+                        core.refresh();
+                    }
+                }
+                // 后台仍持续低频把新记录追加写入 agy-usage.jsonl，仅延迟到前台再重算内存快照。
+                if update.ledger_updated && !background {
+                    shared.refresh_log();
+                }
+                let interval = if power.is_background() {
+                    AGY_BACKGROUND_INTERVAL
+                } else {
+                    AGY_ACTIVE_INTERVAL
+                };
+                if !power.sleep_or_wake(interval) {
+                    break;
+                }
+            }
+        });
     }
 
     fn spawn_titles(self: &Arc<Self>) {
         let shared = self.clone_handle();
-        let stop = Arc::clone(&self.stop);
+        let power = Arc::clone(&self.power);
         self.spawn(move || {
             let mut titles = live::Titles::default();
             let mut cli_titles = live::CliTitles::default();
@@ -647,8 +964,17 @@ impl Service {
             let mut child_labels = std::collections::HashMap::new();
             let mut last_titles = Instant::now() - Duration::from_secs(3);
             let mut last_children = Instant::now() - Duration::from_secs(8);
-            while !stop.load(Ordering::Acquire) {
-                let title_due = last_titles.elapsed() >= Duration::from_secs(2) || titles.catching_up();
+            while !power.is_stopped() {
+                if power.is_background() {
+                    if !power.wait_until_active() {
+                        break;
+                    }
+                    last_titles = Instant::now() - Duration::from_secs(3);
+                    last_children = Instant::now() - Duration::from_secs(8);
+                }
+                let title_due = last_titles.elapsed() >= Duration::from_secs(2)
+                    || titles.catching_up()
+                    || cli_titles.catching_up();
                 let child_due = last_children.elapsed() >= Duration::from_secs(8);
                 if title_due || child_due {
                     let (wanted, children) = {
@@ -657,6 +983,10 @@ impl Service {
                             .snapshot
                             .sessions
                             .iter()
+                            .filter(|session| {
+                                session.agent != agy::AGENT_DESKTOP
+                                    && session.agent != agy::AGENT_CLI
+                            })
                             .map(|session| session.id.clone())
                             .collect();
                         let children = live::wanted_children(&core.snapshot);
@@ -674,17 +1004,22 @@ impl Service {
                         last_children = Instant::now();
                     }
                     let mut core = shared.lock();
-                    core.live.names = names.clone();
-                    core.live.aliases = aliases.clone();
-                    core.live.child_labels = child_labels.clone();
-                    core.refresh();
+                    if core.live.names != names
+                        || core.live.aliases != aliases
+                        || core.live.child_labels != child_labels
+                    {
+                        core.live.names = names.clone();
+                        core.live.aliases = aliases.clone();
+                        core.live.child_labels = child_labels.clone();
+                        core.refresh();
+                    }
                 }
-                let pause = if titles.catching_up() {
-                    Duration::from_millis(100)
+                let pause = if titles.catching_up() || cli_titles.catching_up() {
+                    Duration::from_millis(200)
                 } else {
                     Duration::from_millis(500)
                 };
-                if !sleep_interruptible(&stop, pause) {
+                if !power.sleep_or_wake(pause) {
                     break;
                 }
             }
@@ -693,17 +1028,25 @@ impl Service {
 
     fn trace_loop(self: &Arc<Self>, base: String) -> impl FnOnce() + Send + 'static {
         let shared = self.clone_handle();
-        let stop = Arc::clone(&self.stop);
+        let power = Arc::clone(&self.power);
         move || {
             let agent = http::client(Duration::from_secs(30));
-            while !stop.load(Ordering::Acquire) {
-                let seq = shared.lock().live.seq;
+            let mut resync = false;
+            while !power.is_stopped() {
+                if power.is_background() {
+                    resync = true;
+                    if !power.wait_until_active() {
+                        break;
+                    }
+                }
+                let seq = if resync { 0 } else { shared.lock().live.seq };
                 let url = format!(
                     "{base}/v1/magpie/trace?after={seq}{}",
                     if seq > 0 { "&wait=1" } else { "" }
                 );
                 match http::read_json::<live::TraceUpdate>(&agent, &url, true) {
                     Ok(update) => {
+                        resync = false;
                         let mut core = shared.lock();
                         core.live.update(update);
                         core.health.trace.succeed();
@@ -718,7 +1061,7 @@ impl Service {
                             .set(crate::health::Source::Trace, Some(error));
                         core.refresh();
                         drop(core);
-                        if !sleep_interruptible(&stop, Duration::from_secs(2)) {
+                        if !power.sleep_or_wake(Duration::from_secs(2)) {
                             break;
                         }
                     }
@@ -733,10 +1076,16 @@ impl Service {
         quota_receiver: Receiver<()>,
     ) -> impl FnOnce() + Send + 'static {
         let shared = self.clone_handle();
-        let stop = Arc::clone(&self.stop);
+        let power = Arc::clone(&self.power);
         move || {
             let agent = http::client(Duration::from_secs(5));
-            while !stop.load(Ordering::Acquire) {
+            while !power.is_stopped() {
+                if power.is_background() {
+                    if !power.wait_until_active() {
+                        break;
+                    }
+                    while quota_receiver.try_recv().is_ok() {}
+                }
                 let started = Instant::now();
                 let quotas = http::read_json::<telemetry::Quotas>(
                     &agent,
@@ -758,15 +1107,21 @@ impl Service {
                     core.refresh();
                 }
                 let wait = Duration::from_secs(60).saturating_sub(started.elapsed());
-                match recv_interruptible(&quota_receiver, &stop, wait) {
-                    Recv::Signal => {
-                        if !sleep_interruptible(&stop, Duration::from_secs(2)) {
+                match quota_receiver.recv_timeout(wait) {
+                    Ok(()) => {
+                        if power.is_stopped() {
+                            break;
+                        }
+                        if power.is_background() {
+                            continue;
+                        }
+                        if !power.sleep_or_wake(Duration::from_secs(2)) {
                             break;
                         }
                         while quota_receiver.try_recv().is_ok() {}
                     }
-                    Recv::Timeout => {}
-                    Recv::Stop => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         }
@@ -774,11 +1129,16 @@ impl Service {
 
     fn usage_loop(self: &Arc<Self>, base: String) -> impl FnOnce() + Send + 'static {
         let shared = self.clone_handle();
-        let stop = Arc::clone(&self.stop);
+        let power = Arc::clone(&self.power);
         let host = self.lock().magpie_host.clone();
         move || {
             let agent = http::client(Duration::from_secs(5));
-            while !stop.load(Ordering::Acquire) {
+            while !power.is_stopped() {
+                if power.is_background() {
+                    if !power.wait_until_active() {
+                        break;
+                    }
+                }
                 let started = Instant::now();
                 let usage = http::read_json::<telemetry::Usage>(
                     &agent,
@@ -799,10 +1159,7 @@ impl Service {
                     }
                     core.refresh();
                 }
-                if !sleep_interruptible(
-                    &stop,
-                    Duration::from_secs(5).saturating_sub(started.elapsed()),
-                ) {
+                if !power.sleep_or_wake(Duration::from_secs(5).saturating_sub(started.elapsed())) {
                     break;
                 }
             }
@@ -811,10 +1168,15 @@ impl Service {
 
     fn concurrency_loop(self: &Arc<Self>, base: String) -> impl FnOnce() + Send + 'static {
         let shared = self.clone_handle();
-        let stop = Arc::clone(&self.stop);
+        let power = Arc::clone(&self.power);
         move || {
             let agent = http::client(Duration::from_secs(2));
-            while !stop.load(Ordering::Acquire) {
+            while !power.is_stopped() {
+                if power.is_background() {
+                    if !power.wait_until_active() {
+                        break;
+                    }
+                }
                 let result = http::read_json::<live::Activity>(
                     &agent,
                     &format!("{base}/v1/magpie/concurrency"),
@@ -822,24 +1184,31 @@ impl Service {
                 );
                 {
                     let mut core = shared.lock();
-                    match result {
+                    let changed = match result {
                         Ok(activity) => {
+                            let dirty = core.live.activity != activity || core.live.error.is_some();
                             core.live.activity = activity;
                             core.live.error = None;
                             core.health.concurrency.succeed();
                             core.channels.set(crate::health::Source::Concurrency, None);
+                            dirty
                         }
                         Err(error) => {
+                            let dirty = !core.live.activity.active.is_empty()
+                                || core.live.error.as_deref() != Some(error.as_str());
                             core.live.activity = live::Activity::default();
                             core.live.error = Some(error.clone());
                             core.health.concurrency.fail(error.clone());
                             core.channels
                                 .set(crate::health::Source::Concurrency, Some(error));
+                            dirty
                         }
+                    };
+                    if changed {
+                        core.refresh();
                     }
-                    core.refresh();
                 }
-                if !sleep_interruptible(&stop, Duration::from_millis(500)) {
+                if !power.sleep_or_wake(Duration::from_millis(500)) {
                     break;
                 }
             }
@@ -889,41 +1258,6 @@ fn probe_value(probe: &Probe) -> Value {
 
 fn parse_args<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|_| "查询参数无效".to_string())
-}
-
-enum Recv {
-    Signal,
-    Timeout,
-    Stop,
-}
-
-fn recv_interruptible(receiver: &Receiver<()>, stop: &AtomicBool, wait: Duration) -> Recv {
-    let deadline = Instant::now() + wait;
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return Recv::Stop;
-        }
-        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-            return Recv::Timeout;
-        };
-        match receiver.recv_timeout(left.min(Duration::from_millis(200))) {
-            Ok(()) => return Recv::Signal,
-            Err(mpsc::RecvTimeoutError::Timeout) if left > Duration::from_millis(200) => {}
-            Err(mpsc::RecvTimeoutError::Timeout) => return Recv::Timeout,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Recv::Stop,
-        }
-    }
-}
-
-fn sleep_interruptible(stop: &AtomicBool, wait: Duration) -> bool {
-    let deadline = Instant::now() + wait;
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        if stop.load(Ordering::Acquire) {
-            return false;
-        }
-        std::thread::sleep(left.min(Duration::from_millis(100)));
-    }
-    !stop.load(Ordering::Acquire)
 }
 
 #[derive(Deserialize)]
@@ -1014,6 +1348,7 @@ mod tests {
             magpie_host: "example.com:9".into(),
             cache_dir: PathBuf::new(),
             include_unassociated,
+            agy: agy::AgyConfig::disabled(),
         }
     }
 
@@ -1126,5 +1461,369 @@ mod tests {
         assert!(Arc::ptr_eq(&clear, &again));
         service.stop();
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn agy_desktop_and_cli_collect_price_running_cards_and_queries_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("hud-core-agy-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let desktop = dir.join("antigravity");
+        let cli = dir.join("antigravity-cli");
+        let cache = dir.join("cache");
+        let magpie_usage = dir.join("magpie").join("usage.jsonl");
+        std::fs::create_dir_all(magpie_usage.parent().unwrap()).unwrap();
+        std::fs::write(&magpie_usage, "").unwrap();
+
+        let now = chrono::Utc::now();
+        let t1 = (now - chrono::Duration::seconds(40)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t2 = (now - chrono::Duration::seconds(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t3 = (now - chrono::Duration::seconds(20)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t4 = (now - chrono::Duration::seconds(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let db_now = now.format("%Y-%m-%d %H:%M:%S+00:00").to_string();
+
+        let d_log = desktop
+            .join("brain")
+            .join("agy-d1")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        std::fs::create_dir_all(d_log.parent().unwrap()).unwrap();
+        std::fs::write(
+            &d_log,
+            format!(
+                "{{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{t1}\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":1000000,\"cache_read_tokens\":0,\"output_tokens\":1000}}\n\
+                 {{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"{t2}\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        let c_log = cli
+            .join("brain")
+            .join("agy-c1")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        std::fs::create_dir_all(c_log.parent().unwrap()).unwrap();
+        std::fs::write(
+            &c_log,
+            format!(
+                "{{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{t3}\",\"model\":\"gemini-4-hydrogen-medium\",\"input_tokens\":1000000,\"cache_read_tokens\":1000000,\"output_tokens\":500}}\n\
+                 {{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"{t4}\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        let init_db = |db_path: &std::path::Path, cid: &str, title: &str, status: &str| {
+            let conn = rusqlite::Connection::open(db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    killed INTEGER NOT NULL DEFAULT 0,
+                    last_modified_time TEXT NOT NULL DEFAULT '',
+                    last_user_input_time TEXT NOT NULL DEFAULT '',
+                    agent_name TEXT NOT NULL DEFAULT ''
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,?3,'','',0,?4,?4,'')",
+                rusqlite::params![cid, title, status, db_now],
+            )
+            .unwrap();
+        };
+        init_db(&desktop.join("conversation_summaries.db"), "agy-d1", "Desktop 实时任务", "CASCADE_RUN_STATUS_RUNNING");
+        init_db(&cli.join("conversation_summaries.db"), "agy-c1", "CLI 后台任务", "CASCADE_RUN_STATUS_IDLE");
+
+        let service = Service::start(ServiceConfig {
+            usage_path: magpie_usage,
+            magpie_host: "example.com:9".into(),
+            cache_dir: cache,
+            include_unassociated: false,
+            agy: agy::AgyConfig {
+                enabled: true,
+                desktop_dir: Some(desktop),
+                cli_dir: Some(cli),
+            },
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let snapshot = loop {
+            let s = service.snapshot();
+            if s.daily.requests >= 2 && s.sessions.iter().any(|sess| sess.id == "agy-d1" && sess.routes.iter().any(|c| c.state == "running")) {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "timeout waiting for AGY collector: requests={} sessions={}", s.daily.requests, s.sessions.len());
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        // 来源严格拆分为 Antigravity Desktop 与 Antigravity CLI
+        assert!(snapshot.agent_stats.iter().any(|g| g.agent == agy::AGENT_DESKTOP && g.daily.requests == 1));
+        assert!(snapshot.agent_stats.iter().any(|g| g.agent == agy::AGENT_CLI && g.daily.requests == 1));
+
+        // 官方 API 定价验证：
+        // Desktop neon: 1M in ($3.00) + 1000 out ($0.015) = $3.015
+        // CLI hydrogen: 1M in ($1.50) + 1M cache ($0.075) + 500 out ($0.00375) = $1.57875
+        let expected_total = 3.015 + 1.57875;
+        assert!((snapshot.daily.cost.unwrap() - expected_total).abs() < 1e-6);
+        assert_eq!(snapshot.daily.priced_requests, 2);
+        assert_eq!(snapshot.daily.unpriced_requests, 0);
+
+        // 事后 TPS 验证：Desktop 1000/10s=100, CLI 500/10s=50 -> 加权 (1500/20s=75)
+        assert!((snapshot.daily.tokens_per_second.unwrap() - 75.0).abs() < 1e-6);
+
+        // Desktop 运行中卡片验证
+        let d_session = snapshot.sessions.iter().find(|s| s.id == "agy-d1").unwrap();
+        assert_eq!(d_session.label, "Desktop 实时任务");
+        assert_eq!(d_session.routes[0].state, "running");
+        assert_eq!(d_session.routes[0].model, "gemini-4-neon");
+        assert_eq!(d_session.routes[0].tokens, Some(1_001_000));
+        assert!((d_session.routes[0].tokens_per_second.unwrap() - 100.0).abs() < 1e-6);
+
+        // 详情 / 模型费用 / 小时费用 / 履历 / 月度查询验证（无需 Magpie 在线）
+        let today = Local::now().date_naive().to_string();
+        let details_val = service.query("query_usage_details", json!({"start": today, "end": today})).unwrap();
+        assert_eq!(details_val["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(details_val["costs"].as_array().unwrap().len(), 2);
+
+        let model_costs = service.query("query_model_costs", json!({"date": today})).unwrap();
+        assert_eq!(model_costs["fetchFailed"], false);
+        assert_eq!(model_costs["rows"].as_array().unwrap().len(), 2);
+
+        let desktop_key = serde_json::to_string(&[agy::AGENT_DESKTOP, ""]).unwrap();
+        let hourly = service.query("query_hourly_costs", json!({"date": today, "sourceKey": desktop_key})).unwrap();
+        assert_eq!(hourly["fetchFailed"], false);
+        let h_sum: f64 = hourly["hours"].as_array().unwrap().iter().filter_map(|h| h["cost"].as_f64()).sum();
+        assert!((h_sum - 3.015).abs() < 1e-6);
+
+        let hist = service.query("query_route_history", json!({"session": "agy-c1"})).unwrap();
+        assert_eq!(hist["rows"].as_array().unwrap().len(), 1);
+
+        let month = &today[..7];
+        let month_val = service.query("query_month_usage", json!({"month": month})).unwrap();
+        assert!(month_val["agentDays"].as_array().unwrap().iter().any(|a| a["agent"] == agy::AGENT_DESKTOP));
+        assert!(month_val["agentDays"].as_array().unwrap().iter().any(|a| a["agent"] == agy::AGENT_CLI));
+
+        service.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_power_mode_pauses_polling_and_resumes_immediately() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let dir = std::env::temp_dir().join(format!("hud-core-power-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let usage_path = dir.join("usage.jsonl");
+        let stamp = Local::now().to_rfc3339();
+        std::fs::write(&usage_path, format!("{}\n", sample_line("s1", &stamp, 1))).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let concurrency_hits = Arc::new(AtomicUsize::new(0));
+        let server_stop_clone = Arc::clone(&server_stop);
+        let hits_clone = Arc::clone(&concurrency_hits);
+        let server = std::thread::spawn(move || {
+            while !server_stop_clone.load(AtomicOrdering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.contains("/v1/magpie/concurrency") {
+                            hits_clone.fetch_add(1, AtomicOrdering::Relaxed);
+                            r#"{"active":[]}"#
+                        } else if req.contains("/v1/magpie/trace") {
+                            r#"{"pid":1,"seq":1,"ids":[],"routes":[]}"#
+                        } else if req.contains("/v1/magpie/quotas") {
+                            r#"{"data":[]}"#
+                        } else if req.contains("/v1/magpie/usage") {
+                            r#"{"summary":{},"hourly":[]}"#
+                        } else {
+                            "{}"
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let service = Service::start(ServiceConfig {
+            usage_path: usage_path.clone(),
+            magpie_host: format!("127.0.0.1:{port}"),
+            cache_dir: PathBuf::new(),
+            include_unassociated: false,
+            agy: agy::AgyConfig::disabled(),
+        });
+        assert_eq!(service.power_mode(), PowerMode::Active);
+
+        // 等待活跃模式下至少打中一次 concurrency
+        let active_deadline = Instant::now() + Duration::from_secs(3);
+        while concurrency_hits.load(AtomicOrdering::Relaxed) == 0 && Instant::now() < active_deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(concurrency_hits.load(AtomicOrdering::Relaxed) >= 1);
+
+        // 切入后台模式：暂停 concurrency 轮询与日志重读
+        service.set_power_mode(PowerMode::Background);
+        assert_eq!(service.power_mode(), PowerMode::Background);
+        std::thread::sleep(Duration::from_millis(200));
+        let paused_hits = concurrency_hits.load(AtomicOrdering::Relaxed);
+
+        // 后台期间追加日志并等待超过 1 个 concurrency 周期（500ms）
+        let mut file = std::fs::OpenOptions::new().append(true).open(&usage_path).unwrap();
+        writeln!(file, "{}", sample_line("s2", &stamp, 2)).unwrap();
+        drop(file);
+        std::thread::sleep(Duration::from_millis(800));
+        let hits_after_bg = concurrency_hits.load(AtomicOrdering::Relaxed);
+        assert_eq!(
+            hits_after_bg, paused_hits,
+            "后台模式下不应继续轮询 /v1/magpie/concurrency"
+        );
+        assert_eq!(
+            service.snapshot().daily.requests, 1,
+            "后台模式下应延迟重读 usage.jsonl"
+        );
+
+        // 切回前台模式：应立即唤醒并同步新增日志与恢复 concurrency 轮询
+        let resumed_at = Instant::now();
+        service.set_power_mode(PowerMode::Active);
+        assert_eq!(service.power_mode(), PowerMode::Active);
+        let resume_deadline = Instant::now() + Duration::from_secs(2);
+        while (service.snapshot().daily.requests < 2
+            || concurrency_hits.load(AtomicOrdering::Relaxed) <= hits_after_bg)
+            && Instant::now() < resume_deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(service.snapshot().daily.requests, 2, "恢复前台应立即补读日志");
+        assert!(
+            concurrency_hits.load(AtomicOrdering::Relaxed) > hits_after_bg,
+            "恢复前台应立即恢复并发轮询"
+        );
+        assert!(resumed_at.elapsed() < Duration::from_secs(2));
+
+        service.stop();
+        server_stop.store(true, AtomicOrdering::Release);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_power_mode_keeps_agy_collecting_to_disk_and_syncs_on_resume() {
+        let dir = std::env::temp_dir().join(format!("hud-core-agy-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let desktop = dir.join("antigravity");
+        let cache = dir.join("cache");
+        let magpie_usage = dir.join("magpie").join("usage.jsonl");
+        std::fs::create_dir_all(magpie_usage.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&desktop).unwrap();
+        std::fs::write(&magpie_usage, "").unwrap();
+
+        let service = Service::start(ServiceConfig {
+            usage_path: magpie_usage,
+            magpie_host: "example.com:9".into(),
+            cache_dir: cache.clone(),
+            include_unassociated: false,
+            agy: agy::AgyConfig {
+                enabled: true,
+                desktop_dir: Some(desktop.clone()),
+                cli_dir: None,
+            },
+        });
+
+        // 切入后台后才产生新的 Antigravity 对话记录
+        service.set_power_mode(PowerMode::Background);
+        std::thread::sleep(Duration::from_millis(80));
+
+        let now = chrono::Utc::now();
+        let t1 = (now - chrono::Duration::seconds(20))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t2 = (now - chrono::Duration::seconds(10))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let db_now = now.format("%Y-%m-%d %H:%M:%S+00:00").to_string();
+        let conn = rusqlite::Connection::open(desktop.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                killed INTEGER NOT NULL DEFAULT 0,
+                last_modified_time TEXT NOT NULL DEFAULT '',
+                last_user_input_time TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('agy-bg-1','后台记录','CASCADE_RUN_STATUS_IDLE','','',0,?1,?1,'')",
+            rusqlite::params![db_now],
+        )
+        .unwrap();
+        drop(conn);
+        let d_log = desktop
+            .join("brain")
+            .join("agy-bg-1")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        std::fs::create_dir_all(d_log.parent().unwrap()).unwrap();
+        std::fs::write(
+            &d_log,
+            format!(
+                "{{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{t1}\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":1000,\"cache_read_tokens\":0,\"output_tokens\":200}}\n\
+                 {{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"{t2}\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        // 即使保持 Background，agy-usage.jsonl 也应持续落盘，不漏记数据
+        let ledger_path = cache.join("agy-usage.jsonl");
+        let bg_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < bg_deadline {
+            if std::fs::read_to_string(&ledger_path)
+                .map(|text| text.contains("agy-bg-1"))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let disk_content = std::fs::read_to_string(&ledger_path).unwrap_or_default();
+        assert!(
+            disk_content.contains("agy-bg-1"),
+            "后台低频模式下 spawn_agy 必须持续落盘 agy-usage.jsonl"
+        );
+
+        // 恢复前台后立刻进入快照统计
+        service.set_power_mode(PowerMode::Active);
+        let resume_deadline = Instant::now() + Duration::from_secs(2);
+        while service.snapshot().daily.requests < 1 && Instant::now() < resume_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(service.snapshot().daily.requests, 1);
+
+        service.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

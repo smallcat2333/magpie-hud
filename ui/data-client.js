@@ -29,9 +29,39 @@
   let loginTask = null;
   let loginOpen = false;
   let authProbe = false;
+  let docHidden = Boolean(document.hidden);
+  let shellVisible = true;
+  let suspended = docHidden;
 
   document.documentElement.dataset.hudShell = shell ? 'desktop' : 'browser';
+  document.documentElement.dataset.hudSuspended = suspended ? 'true' : 'false';
   if (preview) document.documentElement.dataset.hudPreview = '1';
+
+  function syncSuspended() {
+    const next = docHidden || !shellVisible;
+    document.documentElement.dataset.hudSuspended = next ? 'true' : 'false';
+    if (next === suspended) return;
+    suspended = next;
+    const detail = { visible: !suspended, suspended };
+    emit('hud-visibility', detail);
+    if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('hud-visibility-change', { detail }));
+    }
+  }
+
+  function noteVisibility(payload) {
+    if (typeof payload?.visible === 'boolean') {
+      shellVisible = payload.visible;
+      syncSuspended();
+    }
+  }
+
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      docHidden = Boolean(document.hidden);
+      syncSuspended();
+    });
+  }
 
   function fail(message, fields) {
     const error = new Error(message);
@@ -228,6 +258,7 @@
   if (shell) {
     window.__TAURI__.event.listen('source-change', message => noteSource(message?.payload)).catch(() => {});
     window.__TAURI__.event.listen('connection-status', message => noteConnection(message?.payload)).catch(() => {});
+    window.__TAURI__.event.listen('hud-visibility', message => noteVisibility(message?.payload)).catch(() => {});
   }
 
   function connectEvents() {
@@ -414,6 +445,7 @@
   }
 
   function noteDesktopState(state) {
+    if (typeof state?.visible === 'boolean') noteVisibility(state);
     if (typeof state?.timezone === 'string' && state.timezone) serverTimeZone = state.timezone;
     noteClockSource(state);
     return noteSnapshotDate(state?.snapshot);
@@ -535,6 +567,7 @@
     get preview() { return preview; },
     get generation() { return generation; },
     get stale() { return stale; },
+    get suspended() { return suspended; },
     get envelope() { return envelope; },
     get capabilities() { return capabilities; },
     today() { return serverToday; },

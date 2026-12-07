@@ -243,3 +243,8 @@ html[data-hud-shell="browser"] .hud[data-layout="tall"] .window-bar{grid-templat
 .connection-hint,.connection-status,.connection-instance{margin:0;color:var(--muted);font-size:12px;line-height:1.5;white-space:pre-line}
 .connection-status:not(:empty){color:var(--warning)}
 .connection-panel button{user-select:none}
+/* 桌面端由原生 Win32 Acrylic / macOS HudWindow 提供系统磨砂；CSS backdrop-filter 在透明根容器上无 DOM 背景可模糊，却会导致全屏离屏模糊纹理暴涨。 */
+html[data-hud-shell="desktop"] .hud{backdrop-filter:none}
+/* 窗口隐藏或完全被遮挡时暂停全部持续动画与背景模糊合成，露出瞬间恢复。 */
+html[data-hud-suspended="true"] *,html[data-hud-suspended="true"] *::before,html[data-hud-suspended="true"] *::after{animation-play-state:paused!important;transition-duration:0s!important}
+html[data-hud-suspended="true"] .hud{backdrop-filter:none}

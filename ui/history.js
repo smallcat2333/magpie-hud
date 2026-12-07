@@ -235,9 +235,11 @@
     return entry.pending;
   }
 
+  const isHidden = () => Boolean(document.hidden || window.HudData?.suspended);
+
   async function load(force) {
     if (!view) return;
-    if (document.hidden) {
+    if (isHidden()) {
       clearTimeout(refreshTimer);
       return;
     }
@@ -267,7 +269,7 @@
       if (view === current && token === generation && request === requestSequence) {
         panel.setAttribute('aria-busy', 'false');
         position();
-        if (!document.hidden) refreshTimer = setTimeout(() => load(false), REFRESH_MS);
+        if (!isHidden()) refreshTimer = setTimeout(() => load(false), REFRESH_MS);
       }
     }
   }
@@ -447,10 +449,12 @@
   window.addEventListener('resize', position);
   document.addEventListener('scroll', event => { if (view && !panel.contains(event.target)) position(); }, true);
   window.addEventListener('blur', () => { if (!view?.pinned) close(false); });
-  document.addEventListener('visibilitychange', () => {
+  const syncHistoryVisibility = () => {
     clearTimeout(refreshTimer);
-    if (!document.hidden && view) load(false);
-  });
+    if (!isHidden() && view) load(false);
+  };
+  document.addEventListener('visibilitychange', syncHistoryVisibility);
+  window.addEventListener('hud-visibility-change', syncHistoryVisibility);
   if (window.HudData.preview) window.addEventListener('hud-preview-history', event => {
     const { session, subagent = '', data } = event.detail;
     fixtures.set(keyOf({ session, subagent }), data);

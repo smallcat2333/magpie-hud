@@ -40,6 +40,13 @@
   let sessionFrontRank = 0;
   let quotaRenderKey = '';
   let quotaOrderTimer = 0;
+  let clockTimer = 0;
+  let renderDirty = false;
+  let selectorOptionsKey = '';
+  let lastQuotaLayoutKey = '';
+  let lastRouteStructKey = '';
+  let lastRedactLedgerRev = -1;
+  const isSuspended = () => Boolean(document.hidden || window.HudData?.suspended);
 
   /** 文本节点保留完整 title，显示受 CSS 单行省略约束。 */
   function text(id, value) {
@@ -370,10 +377,14 @@
     top.append(headingDivider, headingAccount);
     copy.append(clock);
     button.append(icon, copy, metrics);
+    button._card = card;
+    button._session = session;
     button.addEventListener('click', () => {
-      selectedCard = card.id;
+      const currentCard = button._card || card;
+      const currentSession = button._session || session;
+      selectedCard = currentCard.id;
       routeList.querySelectorAll('.route-card,.subagent-row').forEach(element => element.classList.toggle('selected', element === button));
-      renderNotes([card.note], [session]);
+      renderNotes([currentCard.note], [currentSession]);
     });
     attachCardHistory(button, {
       session: card.historySession || session.id, subagent: card.subagentId || '',
@@ -597,6 +608,8 @@
     created.title = start ? `请求创建时间 ${card.time}` : '请求创建时间未提供';
     created.setAttribute('aria-label', created.title);
     button.replaceChildren(button.querySelector('.model-icon'), name, model, created, state, effort, metrics);
+    button._card = card;
+    button._session = session;
     attachCardHistory(button, {
       session: card.historySession || session.id, subagent: card.subagentId || card.id,
       label, source: sourceLabel(session),
@@ -697,12 +710,16 @@
   }
 
   function scheduleActiveSpeed(now, clock) {
+    clearTimeout(activeSpeedTimer);
+    activeSpeedTimer = 0;
+    if (isSuspended() || !activeSpeedWindow || !activeTrendWindow) return;
     const delay = Math.min(activeSpeedWindow.deadline - now, activeTrendWindow.deadline - clock);
     activeSpeedTimer = setTimeout(publishActiveSpeed, Math.max(1, Math.ceil(delay)));
   }
 
   function publishActiveSpeed() {
-    if (!activeSpeedWindow) return;
+    activeSpeedTimer = 0;
+    if (!activeSpeedWindow || isSuspended()) return;
     const now = performance.now();
     const clock = window.HudData.now();
     if (sampleActiveSpeed(now, clock)) showActiveTrend(clock);
@@ -720,6 +737,8 @@
       activeTrendSession = sessionId;
       activeSpeedWindow = window.hudLiveSpeed.createAverage(now);
       activeTrendWindow = window.hudLiveSpeed.createTrend(clock);
+      scheduleActiveSpeed(now, clock);
+    } else if (!activeSpeedTimer && !isSuspended()) {
       scheduleActiveSpeed(now, clock);
     }
     if (!linkStale()) {
@@ -754,7 +773,7 @@
     text('cost-unit', stats.cost == null ? '' : 'USD');
     text('cost-coverage', stats.cost == null ? (stats.unpricedRequests ? `${stats.unpricedRequests} 条未定价` : '等待 Magpie 费用') : `${stats.pricedRequests} 条已定价${stats.unpricedRequests ? ` · ${stats.unpricedRequests} 条未定价` : ''}${costError ? ' · 旧读数' : ''}`);
     metric('cost-metric', 'daily-cost', callCost(stats.cost),
-      `费用估值 · ${scope}\n${stats.cost == null ? '未定价' : `$${stats.cost.toFixed(6)} USD`}\n${costError || 'Magpie 当日美元等价费用，含内部分类调用；订阅账号为用量估值。'}\n${stats.pricedRequests} 次已定价，${stats.unpricedRequests} 次未定价。`);
+      `费用估值 · ${scope}\n${stats.cost == null ? '未定价' : `$${stats.cost.toFixed(6)} USD`}\n${costError || 'Magpie 当日美元等价费用（含内部分类）与 Antigravity 官方 API 估算定价；订阅账号为用量估值。'}\n${stats.pricedRequests} 次已定价，${stats.unpricedRequests} 次未定价。`);
     metric('speed-metric', 'daily-speed', Number.isFinite(stats.tokensPerSecond) ? compactFormat.format(stats.tokensPerSecond).replace('K', 'k') : '—',
       `TPS · ${scope}\n${Number.isFinite(stats.tokensPerSecond) ? `${stats.tokensPerSecond.toFixed(3)} tok/s\n` : ''}${historical ? '所选日期全部有效请求' : sessionSpeedScope(scope)}加权输出速度 = Σ输出 Token / Σ(总耗时 − 首字耗时)；${stats.speedSamples} 条有效记录，不包含等待首字的时间。`);
     const cache = stats.cacheHitRate;
@@ -764,8 +783,8 @@
       `调用次数 · ${scope}\n当日 ${stats.requests} 次已结束调用，含主会话和子 Agent，不含内部分类调用。`);
     const average = stats.costPerCall;
     metric('average-metric', 'daily-average', callCost(average), `单次调用费用 · ${scope}\n${Number.isFinite(average)
-      ? `$${average.toFixed(8)} USD / 次 = Magpie 费用 / ${stats.pricedRequests} 次已定价调用（含内部分类），不计未定价调用。${costError ? '\n费用为旧读数' : ''}`
-      : '暂无可用的已定价调用，等待 Magpie 费用读数。'}`);
+      ? `$${average.toFixed(8)} USD / 次 = 当日费用 / ${stats.pricedRequests} 次已定价调用，不计未定价调用。${costError ? '\n费用为旧读数' : ''}`
+      : '暂无可用的已定价调用，等待费用读数。'}`);
     text('stats-scope', scope);
   }
 
@@ -779,6 +798,8 @@
     const key = name.toLowerCase().replace(/[\s_-]/g, '');
     if (key === 'claudedesktop') return 'Claude Desktop';
     if (key === 'claude' || key === 'claudecode') return 'Claude Code';
+    if (key === 'antigravitydesktop') return 'Antigravity Desktop';
+    if (key === 'antigravitycli' || key === 'agycli') return 'Antigravity CLI';
     if (key === 'codex') return 'Codex';
     const known = { kiro: 'Kiro', cursor: 'Cursor', windsurf: 'Windsurf', codeium: 'Windsurf', trae: 'Trae', qoder: 'Qoder', codebuddy: 'CodeBuddy', roocode: 'Roo Code', roo: 'Roo Code', goose: 'Goose', kilocode: 'Kilo Code', kilo: 'Kilo Code', cline: 'Cline', opencode: 'OpenCode', cherrystudio: 'Cherry Studio', copilot: 'GitHub Copilot', geminicli: 'Gemini CLI', antigravity: 'Antigravity' };
     if (known[key]) return known[key];
@@ -929,6 +950,8 @@
     selector.value = '*';
     selectedCard = null;
     renderedIds.clear();
+    lastRouteStructKey = '';
+    selectorOptionsKey = '';
     quotaOrderTimer = clearTimeout(quotaOrderTimer);
     updateSelector(sessionsForView());
     closeAgentOptions(true);
@@ -987,7 +1010,6 @@
   /** 按当前会话选择决定额度展示项；“最近会话”汇总当天全部会话。 */
   function renderQuotas(sessions, forceOrder) {
     const list = byId('quota-list');
-    const before = window.hudMotion.capture([...quotaViews.values()].map(view => view.item), node => node.dataset.quotaKey);
     const scroll = list.scrollTop;
     const accounts = new Map();
     sessions.flatMap(session => [...(session.quotaRoutes || []), ...session.routes, ...(session.subagents || [])]).forEach(card => {
@@ -1027,6 +1049,10 @@
       const ranks = new Map(quotaRenderKey.split('\n').map((key, index) => [key, index]));
       entries.sort((a, b) => (ranks.get(a.key) ?? Infinity) - (ranks.get(b.key) ?? Infinity));
     } else quotaRenderKey = orderKey;
+    const layoutKey = entries.map(entry => entry.key).join('\n');
+    const orderChanged = layoutKey !== lastQuotaLayoutKey;
+    const before = orderChanged ? window.hudMotion.capture([...quotaViews.values()].map(view => view.item), node => node.dataset.quotaKey) : null;
+    lastQuotaLayoutKey = layoutKey;
     const next = new Map(entries.map(entry => [entry.key, entry]));
     for (const [key, view] of quotaViews) {
       if (!next.has(key)) {
@@ -1066,7 +1092,9 @@
     freshness.title = list.title;
     list.scrollTop = scroll;
     updateQuotaClocks();
-    window.hudMotion.layout(before, [...quotaViews.values()].map(view => view.item), node => node.dataset.quotaKey);
+    if (orderChanged && before) {
+      window.hudMotion.layout(before, [...quotaViews.values()].map(view => view.item), node => node.dataset.quotaKey);
+    }
   }
 
   byId('quota-scope').addEventListener('change', () => { quotaRenderKey = ''; render(false); });
@@ -1466,8 +1494,74 @@
     if (quotaTooltipView === view) { renderQuotaTooltip(view); positionQuotaTooltip(); }
   }
 
+  /** 卡片结构键：相同顺序与外观时直接原地更新读数，避免每 500ms 整棵重建 DOM 引起闪动与主线程卡顿。 */
+  function cardStructSignature(card, session, isChild) {
+    const groups = Array.isArray(card.routeGroups) ? card.routeGroups.filter(Boolean).join('\u001f') : '';
+    return [
+      card.id, confirmedState(card.state), Boolean(card.current) && !linkStale(),
+      isChild ? (card.subagentId || card.id) : session.label,
+      isChild ? (card.subagentLabel || '') : '',
+      isChild ? Boolean(card.grace) : '',
+      card.account, card.model, card.provider || '', card.effort, groups,
+      selectedCard === card.id,
+    ].join('\u001e');
+  }
+
+  function updateCardInPlace(button, card, session) {
+    button._card = card;
+    button._session = session;
+    const tooltip = `${maskAccount(card.account)}\n${session.label}: ${session.id || '日志未提供会话 ID'}\n${card.model} · ${card.effort}\n${card.time} · ${card.detail}${card.error ? `\n${card.error}` : ''}`;
+    const groups = Array.isArray(card.routeGroups) ? card.routeGroups.filter(group => typeof group === 'string' && group) : [];
+    const fullTooltip = groups.length ? `${tooltip}\n路由 ${[...groups, card.model].join(' → ')}` : tooltip;
+    if (button.title !== fullTooltip) {
+      button.title = fullTooltip;
+      button.setAttribute('aria-label', fullTooltip.replaceAll('\n', '，'));
+    }
+    const metrics = button.querySelector('.card-metrics');
+    if (metrics) {
+      const { value, live, text: speedText } = window.hudLiveSpeed.cardSpeed(card, isLiveState(card.state));
+      if (value !== null) metrics.dataset.speed = speedBucket(value);
+      else delete metrics.dataset.speed;
+      const tokensEl = metrics.querySelector('.card-tokens');
+      const nextTokens = card.tokens == null ? '-- TOK' : `${compact(card.tokens)} TOK`;
+      if (tokensEl && tokensEl.textContent !== nextTokens) tokensEl.textContent = nextTokens;
+      const tpsEl = metrics.querySelector('.card-tps');
+      if (tpsEl && tpsEl.textContent !== speedText) tpsEl.textContent = speedText;
+      const previous = Boolean(card.metricsArePrevious);
+      let metricsTitle = [card.tokens == null ? '' : `${Number(card.tokens).toLocaleString('zh-CN')} Token`, previous
+        ? '进行中请求尚无精确用量；这里显示该会话上一轮已完成请求。Token = 输入 + 输出 + 缓存读取；TPS = 输出 / (总耗时 − 首字耗时)。'
+        : '本次请求 Token = 输入 + 输出 + 缓存读取；TPS = 输出 / (总耗时 − 首字耗时)。暂无上轮记录时，进行中等待最终用量。'].filter(Boolean).join('\n');
+      if (live) {
+        const fallback = window.hudLiveSpeed.cardSpeed(card, false);
+        metrics.dataset.live = 'true';
+        metrics.dataset.fallbackSpeed = fallback.value === null ? '' : speedBucket(fallback.value);
+        metrics.dataset.fallbackText = fallback.text;
+        metrics.dataset.fallbackTitle = metricsTitle;
+        const output = Number.isInteger(card.liveOutputTokens) && card.liveOutputTokens >= 0
+          ? `；本轮已输出 ≈${card.liveOutputTokens.toLocaleString('zh-CN')} Token` : '';
+        const tokenDetail = card.tokens == null ? '暂无上一轮 Token 记录。' : 'Token 为上一轮已完成请求。';
+        metricsTitle = `TPS 为本轮实时估算（网关按已输出 Token 推算）${output}。${tokenDetail}完成后更新为精确值。`;
+      } else {
+        delete metrics.dataset.live;
+      }
+      if (metrics.title !== metricsTitle) metrics.title = metricsTitle;
+    }
+    const clock = button.querySelector('.card-time');
+    if (clock && clock.dataset.updatedAt !== (card.updatedAt || '')) {
+      clock.dataset.updatedAt = card.updatedAt || '';
+      const timeEl = clock.querySelector('time');
+      if (timeEl) timeEl.dateTime = card.updatedAt || '';
+      clock.title = card.updatedAt ? `最近请求活动 ${new Date(card.updatedAt).toLocaleString('zh-CN', { hour12: false })}` : '更新时间未提供';
+    }
+  }
+
   /** 根据当前会话选择生成分支和两行说明，保留滚动位置。 */
   function render(animate) {
+    if (isSuspended()) {
+      renderDirty = true;
+      return;
+    }
+    renderDirty = false;
     window.hudHistory?.beforeRender();
     const forceQuotaOrder = !quotaOrderTimer;
     if (!quotaOrderTimer) quotaOrderTimer = setTimeout(() => { quotaOrderTimer = 0; render(false); }, 60_000);
@@ -1488,8 +1582,6 @@
     const { protectedSessions, recent } = orderedSessions(visibleSessions);
     const chooseSessions = () => session ? [session] : [...protectedSessions, ...recent.slice(0, Math.max(0, visibleSessionCapacity() - protectedSessions.length))];
     let sessions = chooseSessions();
-    const before = window.hudMotion.capture(routeList.querySelectorAll('.route-card'), node => node.dataset.motionKey);
-    const oldScroll = routeList.scrollTop;
     hud.dataset.state = linkStale() ? 'disconnected' : snapshot.state;
     text('watch-label', watchText(snapshot));
     byId('watch-label').title = snapshot.error || window.HudData.connectionError() || watchText(snapshot);
@@ -1530,6 +1622,72 @@
       sessions = chooseSessions();
       renderSources(sessions);
     }
+
+    // 预检可见卡片结构是否与当前 DOM 完全一致：一致则原地更新读数，避免重建 DOM 导致线条卡顿和闪烁。
+    const displayedGroups = [...routeList.children];
+    const displayedIds = displayedGroups.map(el => el.dataset.sessionId);
+    const displayedSessionList = displayedIds.length
+      ? displayedIds.map(id => sessions.find(item => item.id === id)).filter(Boolean)
+      : [];
+    const buildStructKey = list => [
+      hud.dataset.layout, hud.dataset.sources, Boolean(session),
+      ...list.map(item => {
+        const card = primaryCard(item);
+        const children = subagentsForView(item, Boolean(session));
+        return `${item.id}|${cardStructSignature(card, item, false)}|${children.map(c => cardStructSignature(c, item, true)).join(',')}`;
+      }),
+    ].join('\n');
+
+    // 当候选会话数等于已显示数（或只多出在宽窗会被裁掉的尾部非活跃项）且前部结构一致时，走原地快路径。
+    let canPatchInPlace = false;
+    if (lastRouteStructKey && displayedSessionList.length === displayedGroups.length && displayedSessionList.length > 0) {
+      let candidateVisible = sessions;
+      if (!session && hud.dataset.layout === 'wide' && sessions.length > displayedSessionList.length) {
+        const trimmed = [...sessions];
+        while (trimmed.length > displayedSessionList.length) {
+          const idx = trimmed.findLastIndex(item => !sessionIsActive(item));
+          if (idx < 0) break;
+          trimmed.splice(idx, 1);
+        }
+        candidateVisible = trimmed;
+      }
+      if (candidateVisible.length === displayedSessionList.length && buildStructKey(candidateVisible) === lastRouteStructKey) {
+        sessions = candidateVisible;
+        canPatchInPlace = true;
+      }
+    }
+
+    if (canPatchInPlace) {
+      sessions.forEach((item, idx) => {
+        const group = displayedGroups[idx];
+        const card = primaryCard(item);
+        const primaryEl = group.querySelector(':scope > .route-card');
+        if (primaryEl) updateCardInPlace(primaryEl, card, item);
+        const children = subagentsForView(item, Boolean(session));
+        const subEls = group.querySelectorAll('.subagent-row');
+        children.forEach((childCard, cIdx) => {
+          if (subEls[cIdx]) updateCardInPlace(subEls[cIdx], childCard, item);
+        });
+      });
+      renderSources(sessions);
+      const totalCount = selectedAgent === '*' && Number.isInteger(snapshot.totalSessions) && snapshot.totalSessions > visibleSessions.length
+        ? snapshot.totalSessions : visibleSessions.length;
+      text('session-count', session ? session.label : `${totalCount}会话, 显示${sessions.length}个`);
+      byId('source-node').title = [...new Set(sessions.map(sourceLabel))].join('\n');
+      const inbound = byId('inbound-active');
+      const hasRequests = sessions.some(item => item.routes.some(card => isLiveState(card.state)) || activeSubagents(item).length);
+      inbound.classList.toggle('flowing', hasRequests);
+      inbound.style.opacity = sessions.length ? '1' : '0';
+      const picked = sessions.flatMap(item => [primaryCard(item), ...subagentsForView(item, Boolean(session))]).find(card => card.id === selectedCard);
+      if (picked) renderNotes([picked.note], sessions.filter(item => item.id === picked.sessionId));
+      else { selectedCard = null; renderNotes(session ? session.notes : selectedAgent !== '*' && sessions.length ? sessions[0].notes : snapshot.notes, sessions); }
+      updateCardTimes();
+      window.hudHistory?.reconcile();
+      return;
+    }
+
+    const before = window.hudMotion.capture(routeList.querySelectorAll('.route-card'), node => node.dataset.motionKey);
+    const oldScroll = routeList.scrollTop;
     const fragment = document.createDocumentFragment();
     const newIds = [];
     const currentIds = new Set();
@@ -1577,7 +1735,10 @@
       }
     }
     renderSources(sessions);
-    text('session-count', session ? session.label : `${visibleSessions.length}会话, 显示${sessions.length}个`);
+    lastRouteStructKey = sessions.length ? buildStructKey(sessions) : '';
+    const totalCount = selectedAgent === '*' && Number.isInteger(snapshot.totalSessions) && snapshot.totalSessions > visibleSessions.length
+      ? snapshot.totalSessions : visibleSessions.length;
+    text('session-count', session ? session.label : `${totalCount}会话, 显示${sessions.length}个`);
     byId('source-node').title = [...new Set(sessions.map(sourceLabel))].join('\n');
     routeList.scrollTop = oldScroll;
     byId('empty-route').hidden = sessions.length > 0;
@@ -1592,7 +1753,7 @@
     updateCardTimes();
     fitRouteGroups();
     const moving = window.hudMotion.layout(before, routeList.querySelectorAll('.route-card'), node => node.dataset.motionKey);
-    requestDraw(animate ? newIds : []);
+    drawLines(animate ? newIds : []);
     if (moving) followCardMotion();
     window.hudHistory?.reconcile();
   }
@@ -1615,7 +1776,8 @@
     const layer = byId('source-lines');
     const bounds = document.querySelector('.transit').getBoundingClientRect();
     const router = document.querySelector('.router-emblem').getBoundingClientRect();
-    layer.setAttribute('viewBox', `0 0 ${bounds.width} ${bounds.height}`);
+    const sourceVb = `0 0 ${bounds.width} ${bounds.height}`;
+    if (layer.getAttribute('viewBox') !== sourceVb) layer.setAttribute('viewBox', sourceVb);
     const present = new Set();
     let index = 0;
     const sources = [...sourceViews].sort((a, b) => a[1].getBoundingClientRect().top - b[1].getBoundingClientRect().top);
@@ -1639,9 +1801,10 @@
       const endX = router.left - bounds.left;
       const endY = router.top + router.height * port - bounds.top;
       const lane = Math.max(1, Math.min(x, endX) - 14) + (index - 1) * Math.min(6, 14 / Math.max(1, sources.length - 1));
-      path.setAttribute('d', stacked
+      const nextD = stacked
         ? `M${x} ${y}C${lane} ${y} ${lane} ${endY} ${endX} ${endY}`
-        : `M${x} ${y}C${x + (endX - x) * .5} ${y} ${endX - 12} ${endY} ${endX} ${endY}`);
+        : `M${x} ${y}C${x + (endX - x) * .5} ${y} ${endX - 12} ${endY} ${endX} ${endY}`;
+      if (path.getAttribute('d') !== nextD) path.setAttribute('d', nextD);
       const flowing = entry.dataset.active === 'true';
       if (path.dataset.active !== String(flowing)) {
         path.setAttribute('class', `route-active${flowing ? ' flowing' : ''}`);
@@ -1665,7 +1828,8 @@
     const startX = (tall ? node.left + node.width / 2 : router.right) - layer.left;
     const origin = (tall ? node.bottom : router.top + router.height / 2) - layer.top;
     const visibleIds = new Set();
-    lineLayer.setAttribute('viewBox', `0 0 ${layer.width} ${layer.height}`);
+    const nextVb = `0 0 ${layer.width} ${layer.height}`;
+    if (lineLayer.getAttribute('viewBox') !== nextVb) lineLayer.setAttribute('viewBox', nextVb);
     const parents = [...routeList.querySelectorAll('.route-card:not(.subagent-row)')].map(card => card.getBoundingClientRect());
     const columns = new Map();
     if (tall) parents.forEach(rect => {
@@ -1708,24 +1872,30 @@
       const { path } = view;
       const state = [...card.classList].find(name => ['running', 'waiting', 'success', 'recovered', 'failed', 'cancelled', 'unknown', 'delegating', 'intermission'].includes(name)) || 'unknown';
       const isChild = card.classList.contains('subagent-row');
+      let nextD;
       if (isChild) {
         // 子项排在整组主卡之后，从组末端引出，避免并发根请求时穿过中间主卡。
         const parents = card.closest('.session-group').querySelectorAll(':scope > .route-card');
         const parent = parents[parents.length - 1].getBoundingClientRect();
         const stemX = x - 10;
-        path.setAttribute('d', `M${stemX} ${parent.bottom - layer.top}L${stemX} ${y - 7}C${stemX} ${y - 2} ${x - 5} ${y} ${x} ${y}`);
+        nextD = `M${stemX} ${parent.bottom - layer.top}L${stemX} ${y - 7}C${stemX} ${y - 2} ${x - 5} ${y} ${x} ${y}`;
       } else if (tall) {
         const spine = Math.round(x) - 14;
-        path.setAttribute('d', `M${spine} ${y - 12}C${spine} ${y - 4} ${x - 8} ${y} ${x} ${y}`);
-      } else path.setAttribute('d',
-        `M${startX} ${origin}C${startX + Math.max(18, (x - startX) * .45)} ${origin} ${startX + Math.max(18, (x - startX) * .25)} ${y} ${x} ${y}`);
+        nextD = `M${spine} ${y - 12}C${spine} ${y - 4} ${x - 8} ${y} ${x} ${y}`;
+      } else nextD =
+        `M${startX} ${origin}C${startX + Math.max(18, (x - startX) * .45)} ${origin} ${startX + Math.max(18, (x - startX) * .25)} ${y} ${x} ${y}`;
+      if (view.d !== nextD) {
+        path.setAttribute('d', nextD);
+        view.d = nextD;
+      }
       if (['running', 'waiting'].includes(state)) {
         if (!view.base) {
           view.base = document.createElementNS(namespace, 'path');
           view.base.setAttribute('class', 'branch-base');
         }
-        view.base.setAttribute('class', `branch-base ${state}`);
-        view.base.setAttribute('d', path.getAttribute('d'));
+        const baseCls = `branch-base ${state}`;
+        if (view.base.getAttribute('class') !== baseCls) view.base.setAttribute('class', baseCls);
+        if (view.base.getAttribute('d') !== nextD) view.base.setAttribute('d', nextD);
         place(view.base);
       } else if (view.base) {
         view.base.remove();
@@ -1736,7 +1906,7 @@
         view.state = state;
       }
       place(path);
-      if (isNew && newIds.includes(id) && !reduced.matches && !document.hidden) {
+      if (isNew && newIds.includes(id) && !reduced.matches && !isSuspended()) {
         path.animate([{ opacity: .3, strokeWidth: 2 }, { opacity: 1, strokeWidth: 3, offset: .4 }, { opacity: .86, strokeWidth: 2 }], { duration: 320 });
       }
     });
@@ -1761,8 +1931,12 @@
 
   /** 在一帧中合并布局重算，避免多次 ResizeObserver 通知造成抖动。 */
   function requestDraw(ids = []) {
+    if (isSuspended()) {
+      renderDirty = true;
+      return;
+    }
     cancelAnimationFrame(frame);
-    frame = requestAnimationFrame(() => { fitRouteGroups(); drawLines(ids); });
+    frame = requestAnimationFrame(() => { frame = 0; if (!isSuspended()) { fitRouteGroups(); drawLines(ids); } });
   }
 
   /** 完整 ID 用于选择，显示会话名；不会把两个前缀相同的会话合并。 */
@@ -1771,9 +1945,17 @@
     updateAgentSelector(sessions);
     sessions = filterAgent(sessions);
     const previous = selector.value;
-    const options = [new Option('最近会话', '*')];
-    sessions.forEach(session => options.push(new Option(`${session.label} · ${shortAccount(maskAccount((session.routes.length ? primaryCard(session).account : '') || activeSubagents(session)[0]?.account || session.completedSubagents?.[0]?.account || '账号未提供'))}`, session.id)));
-    selector.replaceChildren(...options);
+    const rows = sessions.map(session => [
+      session.id,
+      `${session.label} · ${shortAccount(maskAccount((session.routes.length ? primaryCard(session).account : '') || activeSubagents(session)[0]?.account || session.completedSubagents?.[0]?.account || '账号未提供'))}`,
+    ]);
+    const nextKey = rows.map(([id, text]) => `${id}\u001f${text}`).join('\n');
+    if (nextKey !== selectorOptionsKey) {
+      selectorOptionsKey = nextKey;
+      const options = [new Option('最近会话', '*')];
+      rows.forEach(([id, text]) => options.push(new Option(text, id)));
+      selector.replaceChildren(...options);
+    }
     selector.value = sessions.some(session => session.id === previous) ? previous : '*';
   }
 
@@ -1783,16 +1965,73 @@
     if (snapshot && next.revision === snapshot.revision && snapshot.state === next.state) return;
     snapshot = next;
     window.HudData.noteToday(next.latestDate || next.date);
-    for (const session of next.sessions || []) {
-      window.hudRedact.remember(session.callerKeyName);
-      for (const card of [...(session.routes || []), ...(session.subagents || []), ...(session.completedSubagents || []), ...(session.quotaRoutes || [])]) window.hudRedact.remember(card.account);
+    const ledgerRev = next.ledgerRevision ?? -1;
+    if (ledgerRev !== lastRedactLedgerRev) {
+      lastRedactLedgerRev = ledgerRev;
+      for (const session of next.sessions || []) {
+        window.hudRedact.remember(session.callerKeyName);
+        for (const card of [...(session.routes || []), ...(session.subagents || []), ...(session.completedSubagents || []), ...(session.quotaRoutes || [])]) window.hudRedact.remember(card.account);
+      }
+      for (const quota of next.quotas || []) window.hudRedact.remember(quota.user || quota.name);
+      Object.values(next.callerKeyNames || {}).forEach(window.hudRedact.remember);
+    } else {
+      for (const session of next.sessions || []) {
+        for (const card of session.routes || []) if (isLiveState(card.state)) window.hudRedact.remember(card.account);
+        for (const card of session.subagents || []) window.hudRedact.remember(card.account);
+      }
     }
-    for (const quota of next.quotas || []) window.hudRedact.remember(quota.user || quota.name);
-    Object.values(next.callerKeyNames || {}).forEach(window.hudRedact.remember);
+    if (isSuspended()) {
+      renderDirty = true;
+      return;
+    }
     updateChildPresence(next);
     updateSessionOrder(next);
     updateSelector(sessionsForView());
     render(animate);
+  }
+
+  function startClockTimer() {
+    if (clockTimer || isSuspended()) return;
+    clockTimer = setInterval(() => {
+      if (isSuspended()) { stopClockTimer(); return; }
+      updateCardTimes();
+      quotaCarousel();
+      updateQuotaClocks();
+    }, 1000);
+  }
+
+  function stopClockTimer() {
+    if (!clockTimer) return;
+    clearInterval(clockTimer);
+    clockTimer = 0;
+  }
+
+  function pauseRenderWork() {
+    stopClockTimer();
+    cancelAnimationFrame(frame);
+    frame = 0;
+    cancelAnimationFrame(motionFrame);
+    motionFrame = 0;
+    clearTimeout(activeSpeedTimer);
+    activeSpeedTimer = 0;
+    clearTimeout(quotaOrderTimer);
+    quotaOrderTimer = 0;
+    clearTimeout(childGraceTimer);
+    childGraceTimer = 0;
+    clearTimeout(sessionOrderTimer);
+    sessionOrderTimer = 0;
+    hideQuotaTooltip();
+  }
+
+  function resumeRenderWork() {
+    startClockTimer();
+    if (!snapshot) return;
+    updateChildPresence(snapshot);
+    updateSessionOrder(snapshot);
+    updateSelector(sessionsForView());
+    render(false);
+    quotaCarousel();
+    updateQuotaClocks();
   }
 
   /** IPC 或网页传输错误必须可见，置顶失败不静默更换图标。 */
@@ -1809,6 +2048,7 @@
 
   /** 断线先留下最后的路由，但去掉仍在流动的运行态。 */
   function softenLiveRoutes() {
+    lastRouteStructKey = '';
     if (linkStale()) hud.dataset.state = 'disconnected';
     if (!snapshot) resetActiveSpeed();
     else if (activeSpeedWindow) {
@@ -1850,6 +2090,10 @@
     selectedCard = null;
     renderedIds.clear();
     agentOptionsKey = '';
+    selectorOptionsKey = '';
+    lastQuotaLayoutKey = '';
+    lastRouteStructKey = '';
+    lastRedactLedgerRev = -1;
     softenLiveRoutes();
   }
 
@@ -2108,7 +2352,7 @@
     document.addEventListener('focusin', event => {
       if (!agentSelector.contains(event.target) && !agentOptions.contains(event.target)) closeAgentOptions();
     });
-    selector.addEventListener('change', () => { selectedCard = null; renderedIds.clear(); quotaOrderTimer = clearTimeout(quotaOrderTimer); render(false); });
+    selector.addEventListener('change', () => { selectedCard = null; renderedIds.clear(); lastRouteStructKey = ''; quotaOrderTimer = clearTimeout(quotaOrderTimer); render(false); });
     // 两个筛选共用滚轮规则；各自累积与限速，边界停止不循环。
     const bindWheel = (control, optionsFor, indexFor, selectIndex) => {
       let deltaSum = 0;
@@ -2145,15 +2389,26 @@
       (index, options) => chooseAgent(options[index].dataset.agent));
     routeList.addEventListener('scroll', () => requestDraw(), { passive: true });
     byId('source-node').addEventListener('scroll', () => requestDraw(), { passive: true });
-    setInterval(() => { updateCardTimes(); quotaCarousel(); updateQuotaClocks(); }, 1000);
-    new ResizeObserver(() => render(false)).observe(hud);
-    new ResizeObserver(() => requestDraw()).observe(document.querySelector('.routing'));
+    let wasSuspended = isSuspended();
+    const syncVisibility = () => {
+      const next = isSuspended();
+      if (next === wasSuspended) return;
+      wasSuspended = next;
+      if (next) pauseRenderWork();
+      else resumeRenderWork();
+    };
+    if (!wasSuspended) startClockTimer();
+    new ResizeObserver(() => { lastRouteStructKey = ''; if (!isSuspended()) render(false); else renderDirty = true; }).observe(hud);
+    new ResizeObserver(() => { lastRouteStructKey = ''; if (!isSuspended()) requestDraw(); else renderDirty = true; }).observe(document.querySelector('.routing'));
     document.querySelector('.content').addEventListener('scroll', () => requestDraw(), { passive: true });
     reduced.addEventListener('change', () => requestDraw());
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) render(false); });
+    document.addEventListener('visibilitychange', syncVisibility);
+    window.addEventListener('hud-visibility-change', syncVisibility);
     byId('redact').addEventListener('click', () => window.hudRedact.toggle());
     window.addEventListener('hud-redact-change', () => {
       agentOptionsKey = '';
+      selectorOptionsKey = '';
+      lastRouteStructKey = '';
       quotaTooltipKey = '';
       if (!snapshot) return;
       updateSelector(sessionsForView());

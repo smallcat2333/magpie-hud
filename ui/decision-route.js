@@ -8,6 +8,7 @@
   const content = document.getElementById('decision-content');
   const routes = document.getElementById('routes');
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const isSuspended = () => Boolean(document.hidden || window.HudData?.suspended);
   const ns = 'http://www.w3.org/2000/svg';
   const states = { running: '进行中', waiting: '等待中', success: '已完成', failed: '失败', cancelled: '已取消', unknown: '结果未知' };
   const sources = { classified: '本轮判定', held: '沿用轮初', missing: '轮初判定缺失', revised: '重新判定', unknown: '判定来源未记录' };
@@ -198,6 +199,8 @@
   function drawWires(view) {
     frame = 0;
     clearTimeout(wireTimer);
+    wireTimer = 0;
+    if (isSuspended()) return;
     let nextFinish = Infinity;
     const now = performance.now();
     const items = [...content.querySelectorAll('.decision-step')], box = content.getBoundingClientRect();
@@ -241,8 +244,17 @@
       }
     }
   }
-  new ResizeObserver(() => { if (!frame) frame = requestAnimationFrame(render); }).observe(content);
+  new ResizeObserver(() => { if (!isSuspended() && !frame) frame = requestAnimationFrame(render); }).observe(content);
   reduced.addEventListener('change', () => render());
+  window.addEventListener('hud-visibility-change', event => {
+    if (!event.detail?.suspended) return;
+    closeDetail();
+    clearTimeout(detailTimer);
+    clearTimeout(restoreTimer);
+    clearTimeout(wireTimer); wireTimer = 0;
+    clearTimeout(timer); timer = 0;
+    cancelAnimationFrame(frame); frame = 0;
+  });
 
   function reconcile(parts, view) {
     const existing = new Map([...content.querySelectorAll('.decision-step')].map(item => [item.dataset.key, item]));
@@ -287,6 +299,11 @@
 
   function render() {
     frame = 0;
+    if (isSuspended()) {
+      clearTimeout(wireTimer);
+      wireTimer = 0;
+      return;
+    }
     const scope = hoverScope || focusScope, view = scope ? previewDecision(scope) : current;
     root.dataset.preview = String(Boolean(scope)); root.dataset.state = view?.state || 'unknown';
     heading.textContent = view ? [view.label || '未命名会话', view.subagent].filter(Boolean).join(' · ') : scope?.label || '当前范围';
@@ -303,8 +320,11 @@
     current = next; startedAt = performance.now(); pending = null; render();
   }
   function schedule() {
-    clearTimeout(timer); if (!pending) return;
+    clearTimeout(timer);
+    timer = 0;
+    if (!pending || isSuspended()) return;
     timer = setTimeout(() => {
+      timer = 0;
       const candidate = latest.get(pending); pending = null; if (candidate) choose(candidate);
     }, Math.max(0, 1000 - (performance.now() - startedAt)));
   }

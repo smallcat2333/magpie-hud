@@ -14,14 +14,26 @@ pub struct Note {
     pub text: String,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+/// 实时推送给前端的快照中保留的最近非活跃会话上限（全部活跃会话另行完整保留）。
+pub const SNAPSHOT_RECENT_SESSION_CAP: usize = 30;
+
 /// 本地当日的一个小时段，金额未知与真实零值分别表达。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HourlyStats {
     pub tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
     /// 该小时只记录了部分观测区间，不能当作完整小时账单。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub cost_partial: bool,
 }
 
@@ -139,6 +151,8 @@ struct Record {
     cache_hit_percent: Option<f64>,
     generation_ms: Option<f64>,
     credits: Option<f64>,
+    /// 本地直采（不经过 Magpie 网关）的记录标记，如 Antigravity Desktop / CLI。
+    local_source: bool,
 }
 
 impl Record {
@@ -260,11 +274,16 @@ pub struct RouteCard {
     pub effort: String,
     pub state: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub time: String,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub current: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_per_second: Option<f64>,
     /// 进行中请求的实时输出速度（网关估算 Token ÷ 正文时长）；完成或无数据时为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,7 +291,7 @@ pub struct RouteCard {
     /// 进行中请求已输出的估算 Token（网关 estTok）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_output_tokens: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub metrics_are_previous: bool,
     /// 子 Agent 请求身份。根会话请求为 None；前端用它挂到父会话下方。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -358,6 +377,9 @@ pub struct RouteSnapshot {
     pub watch_label: String,
     pub magpie_host: String,
     pub sessions: Vec<SessionView>,
+    /// 当日裁剪前的实际总会话数；前端在全部来源视图展示总会话计数。
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub total_sessions: usize,
     /// 活跃请求和已结束 trace 的判定摘要，前端按请求身份保持最近一条。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<crate::live::DecisionView>,
@@ -575,6 +597,12 @@ impl UsageLedger {
             },
             generation_ms: generation,
             credits: finite_number(&value, "credits"),
+            local_source: value
+                .get("agy_local")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || string(&value, "rid")
+                    .is_some_and(|rid| rid.starts_with(crate::agy::RID_PREFIX)),
         };
         if prior_day {
             if let Some(request) = record.recent_request(i64::MIN, i64::MAX) {
@@ -835,6 +863,7 @@ impl UsageLedger {
             }
             .into(),
             magpie_host: host.into(),
+            total_sessions: sessions.len(),
             sessions,
             decisions: Vec::new(),
             daily,
@@ -882,9 +911,26 @@ impl UsageLedger {
                 caller_key_id: id, caller_key_name: name, via,
                 provider: r.provider.clone(), account: r.account.clone(), model: r.model.clone(), effort: r.effort.clone(),
                 outcome: r.outcome().into(), input: r.input, output: r.output, cache_read: r.cache_read, tokens: r.tokens,
-                generation_ms: r.speed_duration(), cost_matchable: r.tokens_known,
+                generation_ms: r.speed_duration(), cost_matchable: r.tokens_known, local_source: r.local_source,
             }
         }).collect()
+    }
+
+    /// 统计账本中全部本地直采（AGY）记录的官方定价费用汇总。
+    pub fn local_cost_summary(&self, pricing: &crate::agy::AgyPricing) -> crate::agy::LocalCostSummary {
+        let mut summary = crate::agy::LocalCostSummary::default();
+        for r in self.records.iter().filter(|r| r.local_source) {
+            let cost = r
+                .tokens_known
+                .then(|| pricing.price(&r.model, r.input, r.output, r.cache_read))
+                .flatten();
+            summary.record(&r.session, &canonical_agent(&r.agent), r.hour, cost);
+        }
+        summary
+    }
+
+    pub fn has_gateway_records(&self) -> bool {
+        self.records.iter().any(|r| !r.local_source)
     }
 
     /// 汇总该账本日期内全部有效记录（历史按日查看不截断到最近 10 个会话）。
@@ -931,6 +977,122 @@ impl UsageLedger {
     }
 }
 
+fn is_live_card_state(state: &str) -> bool {
+    matches!(state, "running" | "waiting" | "active" | "pending")
+}
+
+fn session_is_active(session: &SessionView) -> bool {
+    session.routes.iter().any(|c| is_live_card_state(&c.state))
+        || session.subagents.iter().any(|c| is_live_card_state(&c.state))
+}
+
+fn session_accounts(session: &SessionView) -> Vec<(String, String)> {
+    session
+        .quota_routes
+        .iter()
+        .chain(session.routes.iter())
+        .chain(session.subagents.iter())
+        .filter(|card| !card.provider.is_empty() && !card.account.is_empty())
+        .map(|card| (card.provider.to_lowercase(), card.account.clone()))
+        .collect()
+}
+
+fn session_source_tuple(session: &SessionView) -> (String, String, String) {
+    let (id, name, _) = source_of(&session.caller_key_id, &session.caller_key_name, &session.via);
+    (canonical_agent(&session.agent), id, name)
+}
+
+impl RouteSnapshot {
+    /// 裁剪下发给前端的会话列表为「全部活跃 + 最近 max_recent 个非活跃」，
+    /// 并兜底保留每个额度账号与来源的最新一条会话，同时把被裁会话的 `model_usage` 折叠到全局/来源汇总，
+    /// 保证统计、额度条和来源列表零丢失，同时大幅降低 IPC 序列化体积。
+    pub fn trim_sessions(&mut self, max_recent: usize) {
+        self.total_sessions = self.sessions.len();
+        if self.sessions.len() <= max_recent {
+            return;
+        }
+        let mut keep = vec![false; self.sessions.len()];
+        let mut recent_kept = 0usize;
+        for (idx, session) in self.sessions.iter().enumerate() {
+            if session_is_active(session) {
+                keep[idx] = true;
+            } else if recent_kept < max_recent {
+                keep[idx] = true;
+                recent_kept += 1;
+            }
+        }
+        let mut covered_accounts = HashSet::<(String, String)>::new();
+        let mut covered_sources = HashSet::<(String, String, String)>::new();
+        for (idx, session) in self.sessions.iter().enumerate() {
+            if !keep[idx] {
+                continue;
+            }
+            covered_sources.insert(session_source_tuple(session));
+            for acc in session_accounts(session) {
+                covered_accounts.insert(acc);
+            }
+        }
+        for (idx, session) in self.sessions.iter().enumerate() {
+            if keep[idx] {
+                continue;
+            }
+            let src = session_source_tuple(session);
+            let accounts = session_accounts(session);
+            let adds_source = !covered_sources.contains(&src);
+            let adds_account = accounts.iter().any(|acc| !covered_accounts.contains(acc));
+            if adds_source || adds_account {
+                keep[idx] = true;
+                covered_sources.insert(src);
+                for acc in accounts {
+                    covered_accounts.insert(acc);
+                }
+            }
+        }
+        let mut kept_sessions = Vec::with_capacity(self.sessions.len().min(max_recent + 24));
+        let mut kept_ids = HashSet::new();
+        for (session, is_kept) in self.sessions.drain(..).zip(keep) {
+            if is_kept {
+                kept_ids.insert(session.id.clone());
+                kept_sessions.push(session);
+            }
+        }
+        self.sessions = kept_sessions;
+
+        if self.model_usage.is_empty() {
+            return;
+        }
+        let mut folded: Vec<ModelUsage> = Vec::with_capacity(self.model_usage.len());
+        let mut index = HashMap::<(String, String, String, String, String, String, String), usize>::new();
+        for mut row in self.model_usage.drain(..) {
+            if !row.session.is_empty() && !kept_ids.contains(&row.session) {
+                row.session.clear();
+            }
+            let key = (
+                row.session.clone(),
+                row.agent.clone(),
+                row.caller_key_id.clone(),
+                row.caller_key_name.clone(),
+                row.model.clone(),
+                row.effort.clone(),
+                row.outcome.clone(),
+            );
+            if let Some(&pos) = index.get(&key) {
+                let target = &mut folded[pos];
+                target.requests = target.requests.saturating_add(row.requests);
+                target.tokens = target.tokens.saturating_add(row.tokens);
+                target.unknown_token_requests = target.unknown_token_requests.saturating_add(row.unknown_token_requests);
+                target.output_tokens = target.output_tokens.saturating_add(row.output_tokens);
+                target.generation_ms += row.generation_ms;
+                target.speed_samples = target.speed_samples.saturating_add(row.speed_samples);
+            } else {
+                index.insert(key, folded.len());
+                folded.push(row);
+            }
+        }
+        self.model_usage = folded;
+    }
+}
+
 /// 热力日历的一天。未来日期也可以是 0，由前端禁用，不在这里省略。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DayUsage {
@@ -962,6 +1124,32 @@ pub fn scan_day_stats_with(
     Ok(ledger.day_stats())
 }
 
+/// 联合扫描主日志与可选本地派生账本（如 AGY）的指定单日统计与本地定价汇总。
+pub fn scan_day_stats_many(
+    paths: &[&std::path::Path],
+    day: NaiveDate,
+    include_unassociated: bool,
+    pricing: &crate::agy::AgyPricing,
+) -> Result<(DailyStats, Vec<AgentStats>, Option<NaiveDate>, crate::agy::LocalCostSummary, bool), String> {
+    let mut ledger = UsageLedger::new(day);
+    ledger.set_include_unassociated(include_unassociated);
+    let mut any_present = false;
+    for path in paths {
+        let mut cursor = crate::tail::LogCursor::default();
+        cursor.update_for_day(path, &mut ledger, day)?;
+        if !cursor.missing {
+            any_present = true;
+        }
+    }
+    if !any_present {
+        return Err("历史日志文件未找到，无法确认所选日期统计".into());
+    }
+    let (daily, agents, earliest) = ledger.day_stats();
+    let local_costs = ledger.local_cost_summary(pricing);
+    let has_gateway = ledger.has_gateway_records();
+    Ok((daily, agents, earliest, local_costs, has_gateway))
+}
+
 /// 详情查询仅输出统计字段；正文、凭据和原始错误文本不会进入详情窗口。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -990,6 +1178,9 @@ pub struct UsageDetailRow {
     /// 用量不完整时不允许零填充后误配网关定价；仅后端内部使用。
     #[serde(skip)]
     pub cost_matchable: bool,
+    /// 本地直采（AGY）记录标记；仅后端内部用于走官方定价而不是查询 Magpie 逐请求接口。
+    #[serde(skip)]
+    pub local_source: bool,
 }
 
 pub fn scan_detail_rows(path: &std::path::Path, start: NaiveDate, end: NaiveDate)
@@ -1001,11 +1192,21 @@ pub fn scan_detail_rows(path: &std::path::Path, start: NaiveDate, end: NaiveDate
 pub fn scan_detail_rows_with(path: &std::path::Path, start: NaiveDate, end: NaiveDate, include_unassociated: bool)
     -> Result<Vec<UsageDetailRow>, String>
 {
+    scan_detail_rows_many(&[path], start, end, include_unassociated)
+}
+
+pub fn scan_detail_rows_many(paths: &[&std::path::Path], start: NaiveDate, end: NaiveDate, include_unassociated: bool)
+    -> Result<Vec<UsageDetailRow>, String>
+{
     let mut ledger = UsageLedger::spanning(start, end);
     ledger.set_include_unassociated(include_unassociated);
-    let mut cursor = crate::tail::LogCursor::default();
-    cursor.update_for_day(path, &mut ledger, start)?;
-    if cursor.missing { return Err("用量日志文件未找到".into()); }
+    let mut any_present = false;
+    for path in paths {
+        let mut cursor = crate::tail::LogCursor::default();
+        cursor.update_for_day(path, &mut ledger, start)?;
+        if !cursor.missing { any_present = true; }
+    }
+    if !any_present { return Err("用量日志文件未找到".into()); }
     let mut rows: Vec<_> = ledger.records.iter().map(|r| {
         let agent = canonical_agent(&r.agent);
         let (id, mut name, via) = source_of(&r.caller_key_id, &r.caller_key_name, &r.via);
@@ -1022,7 +1223,7 @@ pub fn scan_detail_rows_with(path: &std::path::Path, start: NaiveDate, end: Naiv
             via,
             provider: r.provider.clone(), account: r.account.clone(), model: r.model.clone(), effort: r.effort.clone(),
             outcome: r.outcome().into(), input: r.input, output: r.output, cache_read: r.cache_read, tokens: r.tokens,
-            generation_ms: r.speed_duration(), cost_matchable: r.tokens_known,
+            generation_ms: r.speed_duration(), cost_matchable: r.tokens_known, local_source: r.local_source,
         }
     }).collect();
     rows.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| a.id.cmp(&b.id)));
@@ -1256,11 +1457,21 @@ pub fn scan_month_scoped_usage(
 pub fn scan_month_scoped_usage_with(
     path: &std::path::Path, start: NaiveDate, end: NaiveDate, include_unassociated: bool,
 ) -> Result<(Vec<DayUsage>, Vec<(String, String, String, Vec<DayUsage>)>, Option<NaiveDate>), String> {
+    scan_month_scoped_usage_many(&[path], start, end, include_unassociated)
+}
+
+pub fn scan_month_scoped_usage_many(
+    paths: &[&std::path::Path], start: NaiveDate, end: NaiveDate, include_unassociated: bool,
+) -> Result<(Vec<DayUsage>, Vec<(String, String, String, Vec<DayUsage>)>, Option<NaiveDate>), String> {
     let mut ledger = UsageLedger::spanning(start, end);
     ledger.set_include_unassociated(include_unassociated);
-    let mut cursor = crate::tail::LogCursor::default();
-    cursor.update_for_day(path, &mut ledger, start)?;
-    if cursor.missing { return Err("历史日志文件未找到，无法确认月份用量".into()); }
+    let mut any_present = false;
+    for path in paths {
+        let mut cursor = crate::tail::LogCursor::default();
+        cursor.update_for_day(path, &mut ledger, start)?;
+        if !cursor.missing { any_present = true; }
+    }
+    if !any_present { return Err("历史日志文件未找到，无法确认月份用量".into()); }
     let (days, earliest) = ledger.days_in_range();
     Ok((days, ledger.scoped_days_in_range(), earliest))
 }
@@ -1271,6 +1482,8 @@ fn canonical_agent(agent: &str) -> String {
         "claudedesktop" => "Claude Desktop".into(),
         "claude" | "claudecode" => "Claude Code".into(),
         "codex" => "Codex".into(),
+        "antigravitydesktop" => crate::agy::AGENT_DESKTOP.into(),
+        "antigravitycli" | "agycli" => crate::agy::AGENT_CLI.into(),
         _ => agent.into(),
     }
 }
@@ -2439,5 +2652,59 @@ mod tests {
         };
         assert!(record.handed_on);
         assert_ne!(record.identity, ledger.records[0].identity);
+    }
+
+    #[test]
+    fn trim_sessions_keeps_active_recent_quotas_sources_and_folds_model_usage() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let mut ledger = UsageLedger::new(day);
+        let tz = Local::now().format("%:z").to_string();
+        // 插入 12 条不同会话：前 2 条带独特账号与来源，后 10 条为同来源新会话
+        for i in 0..12 {
+            let (agent, provider, account) = match i {
+                0 => ("Claude Code", "claude", "rare-account@example.com"),
+                1 => ("Codex", "codex", "codex-account@example.com"),
+                _ => ("Antigravity CLI", "antigravity", "Antigravity CLI"),
+            };
+            let line = serde_json::json!({
+                "route_id": i + 1,
+                "t": format!("2026-12-07T10:{:02}:00{tz}", i),
+                "session": format!("s-{i}"),
+                "agent": agent,
+                "provider": provider,
+                "providerAccount": account,
+                "model": "gemini-4-neon",
+                "effort": "high",
+                "status": 200,
+                "in": 100,
+                "out": 50,
+                "cache_read": 0,
+                "ms": 2000,
+                "ttft_ms": 500
+            })
+            .to_string();
+            ledger.ingest(line.as_bytes());
+        }
+        let mut snapshot = ledger.snapshot("h", "ready", None);
+        // 把非最近 3 条的 s-3 标记为活跃运行中
+        if let Some(sess) = snapshot.sessions.iter_mut().find(|s| s.id == "s-3") {
+            sess.routes[0].state = "running".into();
+        }
+        let total_tokens_before: u64 = snapshot.model_usage.iter().map(|m| m.tokens).sum();
+        snapshot.trim_sessions(3);
+        assert_eq!(snapshot.total_sessions, 12);
+        // 保留：1 条活跃 (s-3) + 3 条最新非活跃 (s-11, s-10, s-9) + 2 条独特来源/账号兜底 (s-1, s-0) = 6 条
+        let kept_ids: HashSet<_> = snapshot.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(kept_ids.len(), 6);
+        assert!(kept_ids.contains("s-3"));
+        assert!(kept_ids.contains("s-11"));
+        assert!(kept_ids.contains("s-10"));
+        assert!(kept_ids.contains("s-9"));
+        assert!(kept_ids.contains("s-1"));
+        assert!(kept_ids.contains("s-0"));
+        // 模型用量总计不丢失，且被裁会话折叠到了 session == ""
+        let total_tokens_after: u64 = snapshot.model_usage.iter().map(|m| m.tokens).sum();
+        assert_eq!(total_tokens_after, total_tokens_before);
+        assert!(snapshot.model_usage.iter().any(|m| m.session.is_empty() && m.requests == 6));
     }
 }

@@ -48,6 +48,12 @@ pub struct ServerConfig {
     /// Friendly device names for independent Magpie caller keys. Labels do not
     /// change the caller key identity or provide hardware authentication.
     pub caller_key_aliases: std::collections::BTreeMap<String, String>,
+    /// Enable direct local collection of Antigravity Desktop / CLI transcripts.
+    pub agy_enabled: bool,
+    /// Optional custom Antigravity Desktop root (defaults to ~/.gemini/antigravity).
+    pub agy_desktop_dir: Option<PathBuf>,
+    /// Optional custom Antigravity CLI root (defaults to ~/.gemini/antigravity-cli).
+    pub agy_cli_dir: Option<PathBuf>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -63,6 +69,9 @@ impl Default for ServerConfig {
             public_url: None,
             timezone: None,
             caller_key_aliases: Default::default(),
+            agy_enabled: false,
+            agy_desktop_dir: None,
+            agy_cli_dir: None,
         }
     }
 }
@@ -124,11 +133,25 @@ impl App {
             }
             Err(_) => return Err("无法读取 HUD 实例标识".into()),
         };
+        let agy = hud_core::agy::AgyConfig::resolve(
+            config.agy_enabled,
+            config
+                .agy_desktop_dir
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .unwrap_or(""),
+            config
+                .agy_cli_dir
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .unwrap_or(""),
+        );
         let service = Service::start(ServiceConfig {
             usage_path: config.usage_jsonl_path.clone(),
             magpie_host: config.magpie_host.clone(),
             cache_dir: config.data_dir.join("cache"),
             include_unassociated: true,
+            agy,
         });
         let (current, _) = watch::channel(Arc::new(Value::Null));
         let app = Arc::new(Self {
