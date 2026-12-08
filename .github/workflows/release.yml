@@ -275,6 +275,8 @@ jobs:
       - name: Build macOS app and disk image
         shell: bash
         env:
+          MACOS_SIGNED: ${{ steps.sign-prep.outputs.signed }}
+          MACOS_NOTARIZED: ${{ steps.sign-prep.outputs.notarized }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ env.RESOLVED_APPLE_SIGNING_IDENTITY }}
@@ -283,6 +285,12 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
+          if [[ "${MACOS_SIGNED}" != "true" ]]; then
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
+          fi
+          if [[ "${MACOS_NOTARIZED}" != "true" ]]; then
+            unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          fi
           cargo tauri build --ci --target aarch64-apple-darwin --bundles app,dmg -- --locked
 
       - name: Prepare and verify macOS release assets
