@@ -22,6 +22,10 @@ fn is_zero_usize(value: &usize) -> bool {
     *value == 0
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// 实时推送给前端的快照中保留的最近非活跃会话上限（全部活跃会话另行完整保留）。
 pub const SNAPSHOT_RECENT_SESSION_CAP: usize = 30;
 
@@ -153,6 +157,12 @@ struct Record {
     credits: Option<f64>,
     /// 本地直采（不经过 Magpie 网关）的记录标记，如 Antigravity Desktop / CLI。
     local_source: bool,
+    /// 响应停止原因（如 tool_calls / tool_use / end_turn / stop / completed），用于无显式轮次时的任务切分。
+    stop: String,
+    /// 显式用户输入轮次序号（Antigravity transcript.jsonl 的 USER_INPUT 序号）。
+    turn: Option<i64>,
+    /// 该轮用户输入开始时间戳（毫秒），用于计算墙钟单任务耗时。
+    turn_start_ms: Option<i64>,
 }
 
 impl Record {
@@ -390,6 +400,9 @@ pub struct RouteSnapshot {
     /// 今日已结束外部请求按会话、来源、模型和强度展开，供前端按当前筛选合计。
     #[serde(default)]
     pub model_usage: Vec<ModelUsage>,
+    /// 当日模型中已知的每百万 Token 定价（USD / 1M），来自 settings.json / 自定义价格 / 内置表。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_prices: BTreeMap<String, crate::agy::ModelPrice>,
     /// 最近结束的已完成请求区间，前端按分钟回填 TPS 与并发趋势，打开时不必从零累计。
     #[serde(default)]
     pub recent_requests: Vec<RecentRequest>,
@@ -603,6 +616,9 @@ impl UsageLedger {
                 .unwrap_or(false)
                 || string(&value, "rid")
                     .is_some_and(|rid| rid.starts_with(crate::agy::RID_PREFIX)),
+            stop: string(&value, "stop").unwrap_or("").into(),
+            turn: value.get("turn").and_then(Value::as_i64),
+            turn_start_ms: value.get("turn_start_ms").and_then(Value::as_i64),
         };
         if prior_day {
             if let Some(request) = record.recent_request(i64::MIN, i64::MAX) {
@@ -869,6 +885,7 @@ impl UsageLedger {
             daily,
             agent_stats,
             model_usage: model_usage(&self.records),
+            model_prices: BTreeMap::new(),
             recent_requests: self.recent_requests(Local::now().timestamp_millis()),
             caller_key_names: self.caller_key_names.iter().map(|(id, (_, name))| (id.clone(), name.clone())).collect(),
             quotas: Vec::new(),
@@ -1084,6 +1101,15 @@ impl RouteSnapshot {
                 target.output_tokens = target.output_tokens.saturating_add(row.output_tokens);
                 target.generation_ms += row.generation_ms;
                 target.speed_samples = target.speed_samples.saturating_add(row.speed_samples);
+                target.cache_read_tokens = target.cache_read_tokens.saturating_add(row.cache_read_tokens);
+                target.cache_denominator_tokens = target.cache_denominator_tokens.saturating_add(row.cache_denominator_tokens);
+                target.task_count = target.task_count.saturating_add(row.task_count);
+                target.task_duration_ms += row.task_duration_ms;
+                target.task_duration_samples = target.task_duration_samples.saturating_add(row.task_duration_samples);
+                target.task_model_ms += row.task_model_ms;
+                target.speed_tps_x10.extend_from_slice(&row.speed_tps_x10);
+                target.task_durations.extend_from_slice(&row.task_durations);
+                target.task_model_durations.extend_from_slice(&row.task_model_durations);
             } else {
                 index.insert(key, folded.len());
                 folded.push(row);
@@ -1124,13 +1150,23 @@ pub fn scan_day_stats_with(
     Ok(ledger.day_stats())
 }
 
+/// 单日历史统计联合扫描结果（含主日志与可选本地派生账本）。
+pub struct DayStatsScan {
+    pub daily: DailyStats,
+    pub agent_stats: Vec<AgentStats>,
+    pub model_usage: Vec<ModelUsage>,
+    pub earliest: Option<NaiveDate>,
+    pub local_costs: crate::agy::LocalCostSummary,
+    pub has_gateway: bool,
+}
+
 /// 联合扫描主日志与可选本地派生账本（如 AGY）的指定单日统计与本地定价汇总。
 pub fn scan_day_stats_many(
     paths: &[&std::path::Path],
     day: NaiveDate,
     include_unassociated: bool,
     pricing: &crate::agy::AgyPricing,
-) -> Result<(DailyStats, Vec<AgentStats>, Option<NaiveDate>, crate::agy::LocalCostSummary, bool), String> {
+) -> Result<DayStatsScan, String> {
     let mut ledger = UsageLedger::new(day);
     ledger.set_include_unassociated(include_unassociated);
     let mut any_present = false;
@@ -1144,10 +1180,18 @@ pub fn scan_day_stats_many(
     if !any_present {
         return Err("历史日志文件未找到，无法确认所选日期统计".into());
     }
-    let (daily, agents, earliest) = ledger.day_stats();
+    let (daily, agent_stats, earliest) = ledger.day_stats();
+    let model_usage = model_usage_grouped(&ledger.records, true);
     let local_costs = ledger.local_cost_summary(pricing);
     let has_gateway = ledger.has_gateway_records();
-    Ok((daily, agents, earliest, local_costs, has_gateway))
+    Ok(DayStatsScan {
+        daily,
+        agent_stats,
+        model_usage,
+        earliest,
+        local_costs,
+        has_gateway,
+    })
 }
 
 /// 详情查询仅输出统计字段；正文、凭据和原始错误文本不会进入详情窗口。
@@ -1252,7 +1296,57 @@ pub struct ModelUsage {
     pub output_tokens: u64,
     pub generation_ms: f64,
     pub speed_samples: u64,
+    /// 缓存命中率加权分子与分母（与 DailyStats 同口径，未知缓存不计入）。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cache_read_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cache_denominator_tokens: u64,
+    /// 归属到该模型的单轮任务数与墙钟/纯模型耗时之和（用于计算单任务平均耗时、单任务均 Token/费用）。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub task_count: u64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub task_duration_ms: f64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub task_duration_samples: u64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub task_model_ms: f64,
+    /// 单条有效请求的输出速度样本（0.1 token/s 整数），供前端做箱线图 Q1–Q3 去极值均值。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speed_tps_x10: Vec<u32>,
+    /// 单轮任务的墙钟耗时样本（毫秒），供前端做箱线图 Q1–Q3 去极值均值。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_durations: Vec<u32>,
+    /// 单轮任务的纯模型耗时样本（毫秒，与 task_durations 位置对齐）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_model_durations: Vec<u32>,
 }
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
+/// 明确表示本轮尚未结束、下条请求属于同一任务的停止原因。
+pub(crate) fn is_continuation_stop(stop: &str) -> bool {
+    matches!(
+        stop.trim().to_ascii_lowercase().as_str(),
+        "tool_calls" | "tool_use" | "function_call" | "max_tokens" | "length"
+    )
+}
+
+/// 明确表示本轮已经结束的停止原因（不含 OpenAI Responses API 的 `completed`，因其工具步也返回 completed）。
+pub(crate) fn is_terminal_stop(stop: &str) -> bool {
+    matches!(
+        stop.trim().to_ascii_lowercase().as_str(),
+        "end_turn" | "stop" | "stop_sequence"
+    )
+}
+
+/// 显式工具续行的最大相邻间隔（3 分钟，覆盖编译/测试命令执行）。
+pub(crate) const TASK_TOOL_GAP_MS: i64 = 180_000;
+/// 无显式轮次且无工具标记时的默认连续执行间隔（45 秒）。
+pub(crate) const TASK_IDLE_GAP_MS: i64 = 45_000;
+/// 单任务耗时合理上限（2 小时），过滤异常跨天时钟跳变。
+pub(crate) const MAX_TASK_DURATION_MS: f64 = 7_200_000.0;
 
 /// 趋势回填覆盖的时长。比 30 分钟图多留余量，快照缓存期间也够前端裁剪。
 const RECENT_REQUEST_SPAN_MS: i64 = 40 * 60_000;
@@ -1321,21 +1415,29 @@ fn composed_source_key(agent: &str, id: &str, name: &str) -> String {
 
 /// 按现有会话与 Agent/caller 分组口径展开模型用量，保留首次出现顺序。
 fn model_usage(records: &[Record]) -> Vec<ModelUsage> {
+    model_usage_grouped(records, false)
+}
+
+fn model_usage_grouped(records: &[Record], fold_sessions: bool) -> Vec<ModelUsage> {
     let mut order = Vec::new();
     let mut groups: HashMap<(String, String, String, String, String, String, String), ModelUsage> = HashMap::new();
     for record in records.iter().filter(|record| !record.handed_on) {
+        let session = if fold_sessions { String::new() } else { record.session.clone() };
         let (id, name, via) = source_of(&record.caller_key_id, &record.caller_key_name, &record.via);
         let name_key = if id.is_empty() { name.clone() } else { String::new() };
-        let key = (record.session.clone(), record.agent.clone(), id.clone(), name_key,
+        let key = (session.clone(), record.agent.clone(), id.clone(), name_key,
             record.model.clone(), record.effort.clone(), record.outcome().into());
         if !groups.contains_key(&key) {
             order.push(key.clone());
             groups.insert(key.clone(), ModelUsage {
-                session: record.session.clone(), agent: record.agent.clone(),
+                session, agent: record.agent.clone(),
                 caller_key_id: id.clone(), caller_key_name: if id.is_empty() { name } else { String::new() }, via,
                 outcome: record.outcome().into(), model: record.model.clone(), effort: record.effort.clone(),
                 requests: 0, tokens: 0, unknown_token_requests: 0,
                 output_tokens: 0, generation_ms: 0.0, speed_samples: 0,
+                cache_read_tokens: 0, cache_denominator_tokens: 0,
+                task_count: 0, task_duration_ms: 0.0, task_duration_samples: 0, task_model_ms: 0.0,
+                speed_tps_x10: Vec::new(), task_durations: Vec::new(), task_model_durations: Vec::new(),
             });
         }
         let group = groups.get_mut(&key).expect("刚插入的模型用量");
@@ -1356,6 +1458,115 @@ fn model_usage(records: &[Record]) -> Vec<ModelUsage> {
                 group.output_tokens = group.output_tokens.saturating_add(record.output);
                 group.generation_ms += duration;
                 group.speed_samples += 1;
+                if record.output > 0 {
+                    let tps_x10 = ((record.output as f64 * 10_000.0) / duration).round();
+                    if tps_x10.is_finite() && tps_x10 > 0.0 {
+                        group.speed_tps_x10.push((tps_x10.min(u32::MAX as f64) as u32).max(1));
+                    }
+                }
+            }
+        }
+        let denominator = record.input.saturating_add(record.cache_read);
+        if !record.cache_unknown && denominator > 0 {
+            group.cache_read_tokens = group.cache_read_tokens.saturating_add(record.cache_read);
+            group.cache_denominator_tokens = group.cache_denominator_tokens.saturating_add(denominator);
+        }
+    }
+    // 按 (session, subagent) 切分单轮任务，把任务数与墙钟/纯模型耗时归属到该任务主导的模型桶。
+    let mut timelines: HashMap<(&str, &str), Vec<&Record>> = HashMap::new();
+    for record in records.iter().filter(|record| !record.handed_on) {
+        timelines
+            .entry((record.session.as_str(), record.subagent.as_str()))
+            .or_default()
+            .push(record);
+    }
+    for ((session_id, _subagent), mut timeline) in timelines {
+        timeline.sort_by(|a, b| a.timestamp_ms.cmp(&b.timestamp_ms).then_with(|| a.sequence.cmp(&b.sequence)));
+        let mut tasks: Vec<Vec<&Record>> = Vec::new();
+        let mut prev_end_ms: i64 = 0;
+        let mut prev_turn: Option<i64> = None;
+        let mut prev_stop: &str = "";
+        for record in timeline {
+            let start_new = if session_id.is_empty() || tasks.is_empty() {
+                true
+            } else if let Some(turn) = record.turn {
+                prev_turn != Some(turn)
+            } else if prev_turn.is_some() {
+                true
+            } else {
+                let gap = record.timestamp_ms.saturating_sub(prev_end_ms);
+                if is_terminal_stop(prev_stop) {
+                    true
+                } else if is_continuation_stop(prev_stop) {
+                    gap > TASK_TOOL_GAP_MS
+                } else {
+                    gap > TASK_IDLE_GAP_MS
+                }
+            };
+            if start_new {
+                tasks.push(vec![record]);
+            } else if let Some(last) = tasks.last_mut() {
+                last.push(record);
+            }
+            let end_ms = record
+                .duration_ms
+                .filter(|ms| ms.is_finite() && *ms > 0.0)
+                .map(|ms| record.timestamp_ms.saturating_add(ms as i64))
+                .unwrap_or(record.timestamp_ms);
+            prev_end_ms = prev_end_ms.max(end_ms);
+            prev_turn = record.turn;
+            prev_stop = record.stop.as_str();
+        }
+        for task in tasks {
+            let Some(first) = task.first() else { continue };
+            let first_ts = first.timestamp_ms;
+            let start_ms = task
+                .iter()
+                .filter_map(|r| r.turn_start_ms)
+                .filter(|ts| {
+                    let delta = first_ts.saturating_sub(*ts);
+                    (0..=600_000).contains(&delta)
+                })
+                .min()
+                .unwrap_or(first_ts);
+            let mut end_ms = first_ts;
+            let mut model_ms = 0.0;
+            let mut bucket_scores: HashMap<(String, String, String, String, String, String, String), (u64, u64)> = HashMap::new();
+            for r in &task {
+                let dur = r.duration_ms.filter(|ms| ms.is_finite() && *ms > 0.0).unwrap_or(0.0);
+                model_ms += dur;
+                end_ms = end_ms.max(r.timestamp_ms.saturating_add(dur as i64));
+                let session = if fold_sessions { String::new() } else { r.session.clone() };
+                let (id, name, _) = source_of(&r.caller_key_id, &r.caller_key_name, &r.via);
+                let name_key = if id.is_empty() { name } else { String::new() };
+                let key = (session, r.agent.clone(), id, name_key, r.model.clone(), r.effort.clone(), r.outcome().into());
+                let entry = bucket_scores.entry(key).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(if r.tokens_known { r.tokens } else { 0 });
+                entry.1 += 1;
+            }
+            let Some((dominant_key, _)) = bucket_scores
+                .into_iter()
+                .max_by(|(ka, sa), (kb, sb)| sa.0.cmp(&sb.0).then_with(|| sa.1.cmp(&sb.1)).then_with(|| kb.cmp(ka)))
+            else {
+                continue;
+            };
+            let Some(group) = groups.get_mut(&dominant_key) else { continue };
+            group.task_count += 1;
+            let raw_wall = (end_ms - start_ms) as f64;
+            let wall_ms = if raw_wall >= 100.0 && raw_wall <= MAX_TASK_DURATION_MS {
+                Some(raw_wall.max(model_ms.min(MAX_TASK_DURATION_MS)))
+            } else if model_ms >= 100.0 && model_ms <= MAX_TASK_DURATION_MS {
+                Some(model_ms)
+            } else {
+                None
+            };
+            if let Some(wall) = wall_ms {
+                let clamped_model = model_ms.min(wall);
+                group.task_duration_ms += wall;
+                group.task_duration_samples += 1;
+                group.task_model_ms += clamped_model;
+                group.task_durations.push(wall.round().clamp(1.0, u32::MAX as f64) as u32);
+                group.task_model_durations.push(clamped_model.round().clamp(0.0, u32::MAX as f64) as u32);
             }
         }
     }
@@ -1574,6 +1785,10 @@ pub(crate) struct RawHistoryRecord {
     pub cache_read: Option<u64>,
     pub duration_ms: Option<f64>,
     pub ttft_ms: Option<f64>,
+    pub stop: String,
+    pub turn: Option<i64>,
+    pub turn_start_ms: Option<i64>,
+    pub local_source: bool,
 }
 
 /// 履历单行解析结果：坏行计入提示，分类器调用与无会话身份按账本口径忽略。
@@ -1637,6 +1852,15 @@ pub(crate) fn parse_history_line(line: &[u8]) -> ParsedHistoryLine {
         cache_read: count("cache_read"),
         duration_ms: finite_number(&value, "ms"),
         ttft_ms: finite_number(&value, "ttft_ms"),
+        stop: string(&value, "stop").unwrap_or("").into(),
+        turn: value.get("turn").and_then(Value::as_i64),
+        turn_start_ms: value.get("turn_start_ms").and_then(Value::as_i64),
+        local_source: value
+            .get("agy_local")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || string(&value, "rid")
+                .is_some_and(|rid| rid.starts_with(crate::agy::RID_PREFIX)),
     })
 }
 
@@ -2395,6 +2619,23 @@ mod tests {
     }
 
     #[test]
+    fn model_usage_aggregates_cache_tokens_and_skips_cache_unknown() {
+        let now = Local::now();
+        let mut ledger = UsageLedger::new(now.date_naive());
+        for row in [
+            json!({"route_id":1,"t":now.to_rfc3339(),"session":"s","model":"m","effort":"high","status":200,"in":200,"out":50,"cache_read":800}),
+            json!({"route_id":2,"t":now.to_rfc3339(),"session":"s","model":"m","effort":"high","status":200,"in":100,"out":50,"cache_read":0,"cache_unknown":true}),
+            json!({"route_id":3,"t":now.to_rfc3339(),"session":"s","model":"m","effort":"high","status":200,"in":100,"out":50,"cache_read":900}),
+        ] {
+            ledger.ingest(row.to_string().as_bytes());
+        }
+        let usage = ledger.snapshot("", "ready", None).model_usage;
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].cache_read_tokens, 1700);
+        assert_eq!(usage[0].cache_denominator_tokens, 2000);
+    }
+
+    #[test]
     fn recent_requests_keep_forty_minutes_of_spans_for_trend_backfill() {
         let now = Local::now();
         let mut ledger = UsageLedger::new(now.date_naive());
@@ -2705,6 +2946,68 @@ mod tests {
         // 模型用量总计不丢失，且被裁会话折叠到了 session == ""
         let total_tokens_after: u64 = snapshot.model_usage.iter().map(|m| m.tokens).sum();
         assert_eq!(total_tokens_after, total_tokens_before);
-        assert!(snapshot.model_usage.iter().any(|m| m.session.is_empty() && m.requests == 6));
+        assert!(snapshot.model_usage.iter().any(|m| m.session.is_empty() && m.requests == 6 && m.task_count == 6));
+    }
+
+    #[test]
+    fn model_usage_aggregates_single_task_count_and_wall_duration() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let mut ledger = UsageLedger::new(day);
+        let tz = Local::now().format("%:z").to_string();
+        // 1) Antigravity 显式 turn=1：两步共享 turn_start_ms=t0，总墙钟 12s，模型耗时 7s。
+        let t0 = DateTime::parse_from_rfc3339(&format!("2026-12-08T10:00:00{tz}")).unwrap().timestamp_millis();
+        for line in [
+            serde_json::json!({
+                "rid": "agy:s-agy:1", "t": format!("2026-12-08T10:00:02{tz}"), "session": "s-agy",
+                "agent": "Antigravity Desktop", "provider": "antigravity", "model": "gemini-4-neon",
+                "effort": "high", "status": 200, "in": 1000, "out": 200, "cache_read": 0,
+                "ms": 3000, "ttft_ms": 0, "agy_local": true, "turn": 1, "turn_start_ms": t0
+            }),
+            serde_json::json!({
+                "rid": "agy:s-agy:2", "t": format!("2026-12-08T10:00:08{tz}"), "session": "s-agy",
+                "agent": "Antigravity Desktop", "provider": "antigravity", "model": "gemini-4-neon",
+                "effort": "high", "status": 200, "in": 1500, "out": 300, "cache_read": 0,
+                "ms": 4000, "ttft_ms": 0, "agy_local": true, "turn": 1, "turn_start_ms": t0
+            }),
+            // 2) Magpie 网关：tool_calls -> stop 合成 1 个任务（墙钟 15s），下一条独立成第 2 个任务（墙钟 5s）。
+            serde_json::json!({
+                "route_id": 1, "t": format!("2026-12-08T10:01:00{tz}"), "session": "s-gw",
+                "agent": "Claude Code", "provider": "anthropic", "model": "claude-fable-5-2",
+                "effort": "high", "status": 200, "in": 500, "out": 100, "cache_read": 0,
+                "ms": 4000, "ttft_ms": 500, "stop": "tool_calls"
+            }),
+            serde_json::json!({
+                "route_id": 2, "t": format!("2026-12-08T10:01:10{tz}"), "session": "s-gw",
+                "agent": "Claude Code", "provider": "anthropic", "model": "claude-fable-5-2",
+                "effort": "high", "status": 200, "in": 600, "out": 150, "cache_read": 0,
+                "ms": 5000, "ttft_ms": 500, "stop": "stop"
+            }),
+            serde_json::json!({
+                "route_id": 3, "t": format!("2026-12-08T10:01:20{tz}"), "session": "s-gw",
+                "agent": "Claude Code", "provider": "anthropic", "model": "claude-fable-5-2",
+                "effort": "high", "status": 200, "in": 700, "out": 200, "cache_read": 0,
+                "ms": 5000, "ttft_ms": 500, "stop": "stop"
+            }),
+        ] {
+            ledger.ingest(line.to_string().as_bytes());
+        }
+        let snap = ledger.snapshot("h", "ready", None);
+        let agy = snap.model_usage.iter().find(|m| m.model == "gemini-4-neon").unwrap();
+        assert_eq!(agy.task_count, 1);
+        assert_eq!(agy.task_duration_samples, 1);
+        assert!((agy.task_duration_ms - 12_000.0).abs() < 1.0, "应从 turn_start_ms 到末步完成计算 12s，得到 {}", agy.task_duration_ms);
+        assert!((agy.task_model_ms - 7_000.0).abs() < 1.0);
+        assert_eq!(agy.task_durations, vec![12_000]);
+        assert_eq!(agy.task_model_durations, vec![7_000]);
+        assert_eq!(agy.speed_tps_x10, vec![667, 750], "两条请求的 0.1 TPS 样本应为 66.7 和 75.0");
+
+        let gw = snap.model_usage.iter().find(|m| m.model == "claude-fable-5-2").unwrap();
+        assert_eq!(gw.task_count, 2);
+        assert_eq!(gw.task_duration_samples, 2);
+        assert!((gw.task_duration_ms - 20_000.0).abs() < 1.0, "两轮任务 15s + 5s = 20s，得到 {}", gw.task_duration_ms);
+        assert!((gw.task_model_ms - 14_000.0).abs() < 1.0);
+        assert_eq!(gw.task_durations, vec![15_000, 5_000]);
+        assert_eq!(gw.task_model_durations, vec![9_000, 5_000]);
+        assert_eq!(gw.speed_tps_x10, vec![286, 333, 444]);
     }
 }

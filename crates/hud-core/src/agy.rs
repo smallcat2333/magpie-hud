@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -70,6 +70,21 @@ pub struct ModelRate {
     pub cache_read: f64,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// 展示用的每百万 Token 美元单价；`tiered` 表示超过 200k 上下文存在分档单价。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPrice {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tiered: bool,
+}
+
 impl ModelRate {
     fn valid(self) -> bool {
         self.input.is_finite()
@@ -88,15 +103,135 @@ impl ModelRate {
     }
 }
 
-/// AGY 官方定价表，支持叠加 Magpie `settings.json` 的 `modelPrices` 与 HUD 自定义价格文件。
+/// AGY 与 Magpie 本地定价表：优先级为自定义价格 / Magpie `settings.json` > Magpie 本地目录缓存 `models.json` > 内置官方表。
 #[derive(Clone, Debug, Default)]
 pub struct AgyPricing {
     overrides: HashMap<String, ModelRate>,
+    catalog: HashMap<String, CatalogRate>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CatalogRate {
+    base: ModelRate,
+    long_ctx: Option<ModelRate>,
+    long_ctx_threshold: u64,
+    rank: u8,
+}
+
+impl CatalogRate {
+    fn rate_for(self, prompt_tokens: u64) -> ModelRate {
+        if prompt_tokens > self.long_ctx_threshold {
+            self.long_ctx.unwrap_or(self.base)
+        } else {
+            self.base
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct MagpieCatalogProvider {
+    #[serde(default)]
+    models: HashMap<String, MagpieCatalogModel>,
+}
+
+#[derive(Deserialize)]
+struct MagpieCatalogModel {
+    #[serde(default)]
+    canonical_model_id: Option<String>,
+    #[serde(default)]
+    cost: Option<MagpieCatalogCost>,
+}
+
+#[derive(Deserialize)]
+struct MagpieCatalogCost {
+    input: Option<f64>,
+    output: Option<f64>,
+    cache_read: Option<f64>,
+    context_over_200k: Option<MagpieCatalogTierCost>,
+    #[serde(default)]
+    tiers: Vec<MagpieCatalogTier>,
+}
+
+#[derive(Deserialize)]
+struct MagpieCatalogTierCost {
+    input: Option<f64>,
+    output: Option<f64>,
+    cache_read: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct MagpieCatalogTier {
+    input: Option<f64>,
+    output: Option<f64>,
+    cache_read: Option<f64>,
+    tier: Option<MagpieCatalogTierSpec>,
+}
+
+#[derive(Deserialize)]
+struct MagpieCatalogTierSpec {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    size: Option<u64>,
+}
+
+fn catalog_provider_rank(provider: &str, canonical: Option<&str>) -> u8 {
+    if let Some(canon) = canonical {
+        if let Some((canon_provider, _)) = canon.split_once('/') {
+            if canon_provider == provider {
+                return 4;
+            }
+        }
+    }
+    if matches!(
+        provider,
+        "anthropic"
+            | "openai"
+            | "google"
+            | "deepseek"
+            | "xai"
+            | "mistral"
+            | "alibaba"
+            | "qwen"
+            | "moonshotai"
+            | "zhipuai"
+            | "minimax"
+            | "cohere"
+            | "perplexity"
+            | "groq"
+            | "fireworks-ai"
+            | "togetherai"
+    ) {
+        return 3;
+    }
+    if matches!(
+        provider,
+        "openrouter"
+            | "google-vertex"
+            | "google-vertex-anthropic"
+            | "amazon-bedrock"
+            | "azure"
+            | "azure-cognitive-services"
+            | "opencode"
+    ) {
+        return 2;
+    }
+    1
 }
 
 impl AgyPricing {
     pub fn load(magpie_settings: Option<&Path>, custom_prices: Option<&Path>) -> Self {
+        Self::load_with_catalog(magpie_settings, custom_prices, None)
+    }
+
+    pub fn load_with_catalog(
+        magpie_settings: Option<&Path>,
+        custom_prices: Option<&Path>,
+        magpie_models_cache: Option<&Path>,
+    ) -> Self {
         let mut pricing = Self::default();
+        if let Some(path) = magpie_models_cache {
+            pricing.load_magpie_models_cache(path);
+        }
         if let Some(path) = magpie_settings {
             pricing.load_magpie_settings(path);
         }
@@ -104,6 +239,90 @@ impl AgyPricing {
             pricing.load_custom_file(path);
         }
         pricing
+    }
+
+    fn load_magpie_models_cache(&mut self, path: &Path) {
+        let Ok(file) = File::open(path) else { return };
+        let reader = BufReader::new(file);
+        let Ok(providers) = serde_json::from_reader::<_, HashMap<String, MagpieCatalogProvider>>(reader) else {
+            return;
+        };
+        for (provider_raw, provider_obj) in providers {
+            let provider = provider_raw.trim().to_lowercase();
+            if provider.is_empty() {
+                continue;
+            }
+            for (model_raw, model_obj) in provider_obj.models {
+                let model_key = model_raw.trim().to_lowercase();
+                if model_key.is_empty() || model_key.starts_with('~') {
+                    continue;
+                }
+                let Some(cost) = model_obj.cost else { continue };
+                let (Some(input), Some(output)) = (cost.input, cost.output) else { continue };
+                let base = ModelRate {
+                    input,
+                    output,
+                    cache_read: cost.cache_read.unwrap_or(0.0),
+                };
+                if !base.valid() {
+                    continue;
+                }
+                let (long_ctx, long_ctx_threshold) = parse_catalog_long_ctx(&cost, base);
+                let canonical = model_obj
+                    .canonical_model_id
+                    .as_deref()
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty());
+                let rank = catalog_provider_rank(&provider, canonical.as_deref());
+                let entry = CatalogRate {
+                    base,
+                    long_ctx,
+                    long_ctx_threshold,
+                    rank,
+                };
+                if !model_key.contains('/') {
+                    self.insert_catalog_rate(format!("{provider}/{model_key}"), entry);
+                }
+                self.insert_catalog_rate(model_key.clone(), entry);
+                if let Some((_, suffix)) = model_key.split_once('/') {
+                    if !suffix.is_empty() {
+                        self.insert_catalog_rate(suffix.to_string(), entry);
+                    }
+                }
+                if let Some(canon) = canonical {
+                    let canon_rank = if canon
+                        .split_once('/')
+                        .is_some_and(|(canon_provider, _)| canon_provider == provider)
+                    {
+                        4
+                    } else {
+                        rank.min(2)
+                    };
+                    let canon_entry = CatalogRate {
+                        rank: canon_rank,
+                        ..entry
+                    };
+                    self.insert_catalog_rate(canon.clone(), canon_entry);
+                    if let Some((_, suffix)) = canon.split_once('/') {
+                        if !suffix.is_empty() {
+                            self.insert_catalog_rate(suffix.to_string(), canon_entry);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert_catalog_rate(&mut self, key: String, entry: CatalogRate) {
+        if key.is_empty() || key.starts_with("model_placeholder") {
+            return;
+        }
+        match self.catalog.get(&key) {
+            Some(existing) if existing.rank >= entry.rank => {}
+            _ => {
+                self.catalog.insert(key, entry);
+            }
+        }
     }
 
     fn load_magpie_settings(&mut self, path: &Path) {
@@ -175,7 +394,52 @@ impl AgyPricing {
                 return Some(*rate);
             }
         }
-        builtin_rate(&base_lower, prompt_tokens)
+        for key in [
+            raw.as_str(),
+            base_lower.as_str(),
+        ] {
+            if let Some(entry) = self.catalog.get(key) {
+                return Some(entry.rate_for(prompt_tokens));
+            }
+            if let Some((_, suffix)) = key.split_once('/') {
+                if let Some(entry) = self.catalog.get(suffix) {
+                    return Some(entry.rate_for(prompt_tokens));
+                }
+            }
+        }
+        builtin_rate(&base_lower, prompt_tokens).or_else(|| {
+            base_lower
+                .split_once('/')
+                .and_then(|(_, suffix)| builtin_rate(suffix, prompt_tokens))
+        })
+    }
+
+    pub fn display_price(&self, model: &str) -> Option<ModelPrice> {
+        let base = self.rate_for(model, 0)?;
+        let tiered = self.rate_for(model, 1_000_000).is_some_and(|long| long != base);
+        Some(ModelPrice {
+            input: base.input,
+            output: base.output,
+            cache_read: base.cache_read,
+            tiered,
+        })
+    }
+
+    pub fn prices_for_models<'a>(
+        &self,
+        models: impl IntoIterator<Item = &'a str>,
+    ) -> BTreeMap<String, ModelPrice> {
+        let mut prices = BTreeMap::new();
+        for model in models {
+            let key = model.trim();
+            if key.is_empty() || prices.contains_key(key) {
+                continue;
+            }
+            if let Some(price) = self.display_price(key) {
+                prices.insert(key.to_string(), price);
+            }
+        }
+        prices
     }
 
     pub fn price(&self, model: &str, input: u64, output: u64, cache_read: u64) -> Option<f64> {
@@ -187,6 +451,42 @@ impl AgyPricing {
 }
 
 /// 拆分 AGY 模型名尾部的思考强度（如 `gemini-4-neon-high` -> `("gemini-4-neon", "high")`）。
+fn parse_catalog_long_ctx(cost: &MagpieCatalogCost, base: ModelRate) -> (Option<ModelRate>, u64) {
+    let mut best: Option<(u64, ModelRate)> = None;
+    for tier in &cost.tiers {
+        let Some(spec) = tier.tier.as_ref() else { continue };
+        if spec.kind.as_deref() != Some("context") {
+            continue;
+        }
+        let Some(size) = spec.size.filter(|&s| s > 0) else { continue };
+        let rate = ModelRate {
+            input: tier.input.unwrap_or(base.input),
+            output: tier.output.unwrap_or(base.output),
+            cache_read: tier.cache_read.unwrap_or(base.cache_read),
+        };
+        if !rate.valid() {
+            continue;
+        }
+        if best.is_none_or(|(best_size, _)| size < best_size) {
+            best = Some((size, rate));
+        }
+    }
+    if let Some((size, rate)) = best {
+        return (Some(rate), size);
+    }
+    if let Some(over) = cost.context_over_200k.as_ref() {
+        let rate = ModelRate {
+            input: over.input.unwrap_or(base.input),
+            output: over.output.unwrap_or(base.output),
+            cache_read: over.cache_read.unwrap_or(base.cache_read),
+        };
+        if rate.valid() {
+            return (Some(rate), 200_000);
+        }
+    }
+    (None, 200_000)
+}
+
 pub fn split_model_effort(raw: &str) -> (String, String) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -543,6 +843,8 @@ struct TranscriptCursor {
     offset: u64,
     pending: Vec<u8>,
     last_model: Option<(String, String)>,
+    current_turn: i64,
+    current_turn_start_ms: Option<i64>,
 }
 
 /// 增量读取 Desktop / CLI 的 `transcript.jsonl` 和 `conversation_summaries.db`，
@@ -815,6 +1117,8 @@ impl AgyCollector {
             if stamp.len < cursor.offset {
                 cursor.offset = 0;
                 cursor.pending.clear();
+                cursor.current_turn = 0;
+                cursor.current_turn_start_ms = None;
             }
             let Ok(mut file) = File::open(&path) else { continue };
             if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
@@ -847,7 +1151,16 @@ impl AgyCollector {
             let (root_session, subagent) = resolve_root(&cid, parents);
 
             for (idx, step) in steps.iter().enumerate() {
+                if step.kind == "USER_INPUT" {
+                    cursor.current_turn += 1;
+                    cursor.current_turn_start_ms = step.created_at_ms;
+                    continue;
+                }
                 let Some(planner) = &step.planner else { continue };
+                if cursor.current_turn == 0 {
+                    cursor.current_turn = 1;
+                    cursor.current_turn_start_ms = Some(planner.created_at_ms);
+                }
                 let (base_model, effort) = split_model_effort(&planner.model);
                 if !base_model.is_empty() {
                     cursor.last_model = Some((base_model.clone(), effort.clone()));
@@ -880,8 +1193,12 @@ impl AgyCollector {
                     "effort": effort,
                     "rid": rid,
                     "agy_local": true,
+                    "turn": cursor.current_turn,
                 });
                 let obj = record.as_object_mut().unwrap();
+                if let Some(turn_start) = cursor.current_turn_start_ms {
+                    obj.insert("turn_start_ms".into(), json!(turn_start));
+                }
                 if let Some(sub) = &subagent {
                     obj.insert("subagent".into(), json!(sub));
                 }
@@ -1177,6 +1494,91 @@ mod tests {
             .price("gemini-4-neon-high", 1_000_000, 1_000_000, 1_000_000)
             .unwrap();
         assert!((cost - 31.0).abs() < 1e-9);
+        assert_eq!(
+            pricing.display_price("gemini-4-neon"),
+            Some(ModelPrice { input: 10.0, output: 20.0, cache_read: 1.0, tiered: false })
+        );
+        assert_eq!(
+            pricing.display_price("gemini-3.1-pro"),
+            Some(ModelPrice { input: 2.0, output: 12.0, cache_read: 0.2, tiered: true })
+        );
+        assert_eq!(pricing.display_price("unknown-custom-model"), None);
+        let map = pricing.prices_for_models(["gemini-4-neon", "gemini-4-neon", "unknown-custom-model"]);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["gemini-4-neon"].input, 10.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn magpie_models_cache_prefers_first_party_and_supports_tiers() {
+        let dir = std::env::temp_dir().join(format!("hud-agy-catalog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let catalog = dir.join("models.json");
+        let settings = dir.join("settings.json");
+        fs::write(
+            &catalog,
+            r#"{
+              "aihubmix": {
+                "models": {
+                  "claude-fable-5-2": {
+                    "canonical_model_id": "anthropic/claude-fable-5-2",
+                    "cost": { "input": 8.8, "output": 44.0, "cache_read": 0.22 }
+                  },
+                  "~claude-fable-latest": {
+                    "canonical_model_id": "anthropic/claude-fable-5-2",
+                    "cost": { "input": 99.0, "output": 99.0, "cache_read": 9.0 }
+                  }
+                }
+              },
+              "anthropic": {
+                "models": {
+                  "claude-fable-5-2": {
+                    "canonical_model_id": "anthropic/claude-fable-5-2",
+                    "cost": { "input": 8.0, "output": 40.0, "cache_read": 0.2 }
+                  }
+                }
+              },
+              "openai": {
+                "models": {
+                  "gpt-6.2-sol": {
+                    "canonical_model_id": "openai/gpt-6.2-sol",
+                    "cost": {
+                      "input": 2.0, "output": 10.0, "cache_read": 0.1,
+                      "tiers": [{ "input": 4.0, "output": 15.0, "cache_read": 0.2, "tier": { "type": "context", "size": 272000 } }]
+                    }
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            &settings,
+            r#"{"modelPrices":{"openai/gpt-6.2-sol":{"input":2.5,"output":12.5,"cache_read":0.15}}}"#,
+        )
+        .unwrap();
+
+        let catalog_only = AgyPricing::load_with_catalog(None, None, Some(&catalog));
+        assert_eq!(
+            catalog_only.display_price("claude-fable-5-2"),
+            Some(ModelPrice { input: 8.0, output: 40.0, cache_read: 0.2, tiered: false })
+        );
+        assert_eq!(catalog_only.display_price("~claude-fable-latest"), None);
+        assert_eq!(
+            catalog_only.display_price("gpt-6.2-sol"),
+            Some(ModelPrice { input: 2.0, output: 10.0, cache_read: 0.1, tiered: true })
+        );
+        assert_eq!(
+            catalog_only.rate_for("gpt-6.2-sol", 300_000),
+            Some(ModelRate { input: 4.0, output: 15.0, cache_read: 0.2 })
+        );
+
+        let with_override = AgyPricing::load_with_catalog(Some(&settings), None, Some(&catalog));
+        assert_eq!(
+            with_override.display_price("gpt-6.2-sol"),
+            Some(ModelPrice { input: 2.5, output: 12.5, cache_read: 0.15, tiered: false })
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1292,8 +1694,11 @@ mod tests {
         assert_eq!(step1["model"], "gemini-4-neon");
         assert_eq!(step1["effort"], "high");
         assert_eq!(step1["ms"], 10000.0);
+        assert_eq!(step1["turn"], 1);
+        assert!(step1.get("turn_start_ms").and_then(Value::as_i64).is_some());
         let step3 = rows.iter().find(|r| r["rid"] == "agy:sess-d1:3").unwrap();
         assert!(step3.get("ms").is_none());
+        assert_eq!(step3["turn"], 1);
         let child = rows.iter().find(|r| r["rid"] == "agy:child-c1:1").unwrap();
         assert_eq!(child["agent"], AGENT_CLI);
         assert_eq!(child["session"], "root-c1");

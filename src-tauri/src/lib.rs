@@ -210,7 +210,7 @@ fn wake_visibility(app: &AppHandle) {
 /// 窗口创建尚未完成时，后续双击等待同一轮创建，避免并发注册相同标签。
 struct DetailsWindowLock(tauri::async_runtime::Mutex<()>);
 
-/// 已有同一路径实例时唤醒其窗口；第二个实例由 main.rs 调用后退出。
+/// 已有运行实例时唤醒其窗口；第二个实例由 main.rs 调用后退出。
 pub use single::raise_existing_instance;
 
 /// 运行独立桌面应用；不修改 Magpie，不开启 HTTP 接口。
@@ -223,6 +223,7 @@ pub fn run() {
         .setup(|app| {
             setup_window(app.handle())?;
             setup_tray(app.handle())?;
+            single::start_wake_listener(app.handle().clone(), show_main_window);
             desktop_data::start_source(app.handle().clone());
             start_visibility_monitor(app.handle().clone());
             Ok(())
@@ -325,6 +326,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             "exit" => {
                 let _ = remember_details(&app);
                 let _ = remember_window(app);
+                single::stop_wake_listener();
                 app.state::<Arc<VisibilityCoordinator>>().stop();
                 desktop_data::stop_source(&app);
                 app.exit(0);
@@ -570,6 +572,7 @@ fn hide_window(app: AppHandle) -> Result<(), String> {
 fn close_window(app: AppHandle) {
     let _ = remember_details(&app);
     let _ = remember_window(&app);
+    single::stop_wake_listener();
     app.state::<Arc<VisibilityCoordinator>>().stop();
     desktop_data::stop_source(&app);
     app.exit(0);

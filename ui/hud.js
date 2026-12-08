@@ -1587,11 +1587,20 @@
     byId('watch-label').title = snapshot.error || window.HudData.connectionError() || watchText(snapshot);
     text('router-host', snapshot.magpieHost);
     renderSources(sessions);
+    renderQuotas(session ? [session] : filterAgent(snapshot.sessions), forceQuotaOrder);
+    // 模型统计来自完整当日账本（切历史日期时由 hud-stats-view 替换为所选日明细），不取截断后的会话卡片。
+    const modelRows = (snapshot.modelUsage || []).filter(row =>
+      (!session || row.session === session.id) && (selectedAgent === '*' || sourceKey(row) === selectedAgent));
     window.dispatchEvent(new CustomEvent('hud-live-stats', { detail: {
       daily: session ? session.daily : statsForSource(snapshot),
       date: snapshot.date, latestDate: snapshot.latestDate || snapshot.date, earliestDate: snapshot.earliestDate, host: snapshot.magpieHost,
       scope: session ? session.label : statsScope(), costError: snapshot.costError,
       agentScope: selectedAgent, agentScopeLabel: statsScope(),
+      modelUsage: modelRows,
+      modelPrices: snapshot.modelPrices || {},
+      session: session ? session.id : null,
+      sourceKey: selectedAgent === '*' ? null : selectedAgent,
+      revision: snapshot.ledgerRevision || 0,
       projectMonth: view => {
         if (selectedAgent === '*') return view;
         const values = new Map();
@@ -1603,19 +1612,16 @@
         }));
         return { ...view, days: view.days.map(day => ({ date: day.date, tokens: 0, requests: 0, ...values.get(day.date) })) };
       },
-      projectHistory: view => ({ ...view, daily: statsForSource(view), scope: statsScope() }),
+      projectHistory: view => ({
+        ...view,
+        daily: statsForSource(view),
+        modelUsage: filterAgent(view.modelUsage || []),
+        scope: statsScope(),
+        session: null,
+        sourceKey: selectedAgent === '*' ? null : selectedAgent,
+        revision: 0,
+      }),
     } }));
-    renderQuotas(session ? [session] : filterAgent(snapshot.sessions), forceQuotaOrder);
-    // 模型统计来自完整当日账本，而不是屏幕上截断后的会话卡片。
-    const modelRows = (snapshot.modelUsage || []).filter(row =>
-      (!session || row.session === session.id) && (selectedAgent === '*' || sourceKey(row) === selectedAgent));
-    // 费用查询只认当前账本日期；日期或版本变化后必须重新匹配，不能沿用上一天的合计。
-    window.hudModelUsage?.update(modelRows, session ? session.label : statsScope(), {
-      date: snapshot.date || '',
-      session: session ? session.id : null,
-      sourceKey: selectedAgent === '*' ? null : selectedAgent,
-      revision: snapshot.ledgerRevision || 0,
-    });
     byId('empty-route').querySelector('strong').textContent = selectedAgent === '*' ? '尚无今日会话' : `${statsScope()} 暂无会话`;
     if (!agentOptions.hidden) positionAgentOptions();
     if (hud.dataset.layout === 'tall') {
@@ -2476,12 +2482,21 @@
   });
 
   window.addEventListener('hud-stats-view', event => {
-    const { daily, scope, date, costError, historical } = event.detail;
+    const { daily, scope, date, costError, historical, modelUsage, modelPrices, session, sourceKey: viewSourceKey, revision } = event.detail;
     renderStats(daily, scope, costError, historical);
     window.dispatchEvent(new CustomEvent('hud-hourly-update', { detail: {
       hourly: daily.hourly, date, scope, error: costError,
       sourceKey: selectedAgent === '*' ? null : selectedAgent,
     } }));
+    // 底部模型分布跟随顶部日期与 Agent/会话范围同步切换；历史日期按所选日期查询逐模型费用。
+    window.hudModelUsage?.update(modelUsage || [], scope, {
+      date: date || '',
+      session: historical ? null : (session || null),
+      sourceKey: viewSourceKey ?? (selectedAgent === '*' ? null : selectedAgent),
+      revision: historical ? 0 : (revision || 0),
+      historical: Boolean(historical),
+      modelPrices: modelPrices || {},
+    });
   });
 
   bindShellChrome();

@@ -5,9 +5,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // 执行实际面板脚本，只替换 DOM、时钟和 IPC；不复制生产状态机。
-function panel() {
+function panel(options = {}) {
   class Element {
-    constructor() { this.children = []; this.hidden = false; this.dataset = {}; this.style = {}; this.handlers = {}; this.clientWidth = 220; this.clientHeight = 120; }
+    constructor() { this.children = []; this.hidden = false; this.dataset = {}; this.style = {}; this.handlers = {}; this.clientWidth = 220; this.clientHeight = 120; this.offsetWidth = 312; this.offsetHeight = 200; this.isConnected = true; this.attrs = {}; this.classList = { add() {}, remove() {} }; }
     append(...children) {
       for (const child of children) child.parent = this;
       this.children.push(...children);
@@ -15,27 +15,44 @@ function panel() {
     replaceChildren(...children) { this.children = children; }
     get firstElementChild() { return this.children[0]; }
     get lastElementChild() { return this.children[this.children.length - 1]; }
-    setAttribute() {}
-    removeAttribute() {}
+    setAttribute(name, value) { this.attrs[name] = value; }
+    removeAttribute(name) { delete this.attrs[name]; }
     addEventListener(name, handler) { this.handlers[name] = handler; }
     querySelectorAll(selector) { return selector === '.model-usage-cell' ? this.children.filter(child => child.dataset.model) : []; }
     querySelector() { return null; }
     remove() { this.parent.children = this.parent.children.filter(child => child !== this); }
-    getBoundingClientRect() { return { top: 0, bottom: 1000, width: 220, height: 120 }; }
+    getBoundingClientRect() { return { top: 0, bottom: 1000, left: 0, right: 220, width: 220, height: 120 }; }
   }
   const elements = new Map();
   const element = id => {
     if (!elements.has(id)) elements.set(id, new Element());
     return elements.get(id);
   };
+  element('model-usage-tooltip').hidden = true;
   const cost = new Element(); cost.dataset.modelMode = 'cost';
   const tokens = new Element(); tokens.dataset.modelMode = 'tokens';
-  element('model-usage').querySelectorAll = () => [cost, tokens];
-  const calls = [], intervals = [];
+  const speed = new Element(); speed.dataset.modelMode = 'speed';
+  const taskTime = new Element(); taskTime.dataset.modelMode = 'taskTime';
+  element('model-usage').querySelectorAll = () => [tokens, cost, speed, taskTime];
+  const calls = [], intervals = [], timers = new Map();
+  let nextTimerId = 1;
   let clock = 100_000;
   class Clock extends Date { static now() { return clock; } }
+  const storage = options.storage || new Map();
   const window = {
     addEventListener() {},
+    localStorage: {
+      getItem: key => storage.has(key) ? storage.get(key) : null,
+      setItem: (key, val) => storage.set(key, String(val)),
+      removeItem: key => storage.delete(key),
+    },
+    hudModelIcon(name) {
+      const lower = String(name || '').toLowerCase();
+      if (lower.includes('gemini')) return 'gemini-color';
+      if (lower.includes('claude')) return 'claude-color';
+      if (lower.includes('gpt')) return 'openai';
+      return null;
+    },
     HudData: {
       preview: false,
       invoke(command, args) {
@@ -45,10 +62,12 @@ function panel() {
       listen() { return Promise.resolve(() => {}); },
     },
   };
-  const context = vm.createContext({ window, Date: Clock, console, innerHeight: 1000, getComputedStyle: () => ({ rowGap: '0', paddingBottom: '0' }),
-    document: { getElementById: element, querySelector: element, createElement: () => new Element(), addEventListener() {} },
+  const context = vm.createContext({ window, Date: Clock, console, innerWidth: 1000, innerHeight: 1000, getComputedStyle: () => ({ rowGap: '0', paddingBottom: '0' }),
+    document: { hidden: false, getElementById: element, querySelector: element, createElement: () => new Element(), createElementNS: () => new Element(), addEventListener() {} },
     ResizeObserver: class { observe() {} }, requestAnimationFrame: () => 1, cancelAnimationFrame() {},
-    setTimeout: () => 1, clearTimeout() {}, setInterval: (fn, ms) => { intervals.push({ fn, ms }); return 1; },
+    setTimeout: (fn, ms) => { const id = nextTimerId++; timers.set(id, { fn, due: clock + (ms || 0) }); return id; },
+    clearTimeout: id => { timers.delete(id); },
+    setInterval: (fn, ms) => { intervals.push({ fn, ms }); return 1; },
   });
   const helper = path.join(__dirname, '../ui/model-costs.js');
   if (fs.existsSync(helper)) vm.runInContext(fs.readFileSync(helper, 'utf8'), context);
@@ -56,7 +75,17 @@ function panel() {
   const update = (revision, session = null, extra = {}, rows = []) => window.hudModelUsage.update(rows, '测试范围', {
     date: '2026-11-06', revision, session, sourceKey: null, ...extra,
   });
-  return { calls, update, elements, clickCost: () => cost.handlers.click(), clickTokens: () => tokens.handlers.click(),
+  const modeButtons = { tokens, cost, speed, taskTime };
+  return { calls, update, elements, modeButtons, storage,
+    clickCost: () => cost.handlers.click(), clickTokens: () => tokens.handlers.click(),
+    clickSpeed: () => speed.handlers.click(), clickTaskTime: () => taskTime.handlers.click(),
+    rightClickMode: name => modeButtons[name].handlers.contextmenu({ preventDefault() {} }),
+    advanceTimers(ms) {
+      clock += ms;
+      for (const [id, entry] of [...timers.entries()]) {
+        if (entry.due <= clock) { timers.delete(id); entry.fn(); }
+      }
+    },
     tick(ms) { clock += ms; for (const { fn } of intervals) fn(); } };
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -141,6 +170,198 @@ const modelColors = app => Object.fromEntries(app.elements.get('model-usage-plot
   assert.doesNotMatch(summary(history), /5\.00/, '不同日期的结果仍然拒绝');
   history.calls[1].resolve(result(0, 6, '2026-11-05')); await flush();
   assert.match(summary(history), /6\.00/);
+  history.clickTokens(); await flush();
+  history.update(0, null, { date: '2026-11-04', historical: true, sourceKey: null }, []); await flush();
+  assert.match(summary(history), /2026-11-04/, '切换到无记录的历史日期也必须刷新日期文案');
+  history.update(0, null, { date: '2026-11-03', historical: true, sourceKey: null }, []); await flush();
+  assert.match(summary(history), /2026-11-03/, '连续切换两个空日期时日期文案同步更新');
 
-  console.log('Model cost loading: concurrency, revisions, cooldown, scope switches, retry and date isolation passed.');
+  // 悬浮图卡在 Token 模式下同时展示所选模型的 Token、费用、TPS、缓存命中率与每百万定价，并附带当日最低到最高对比进度条。
+  const collectText = el => [el.textContent || '', ...(el.children || []).map(collectText)].filter(Boolean).join(' ');
+  const findAll = (el, pred, out = []) => {
+    if (pred(el)) out.push(el);
+    for (const child of el.children || []) findAll(child, pred, out);
+    return out;
+  };
+  const hover = panel();
+  hover.update(1, null, {
+    modelPrices: {
+      'gemini-4-neon': { input: 3, output: 15, cacheRead: 0.15 },
+      'claude-fable-5-2': { input: 8, output: 40, cacheRead: 0.2 },
+    },
+  }, [{
+    model: 'gemini-4-neon', effort: 'high', requests: 2, tokens: 62_700_000,
+    outputTokens: 12_000, generationMs: 100_000, speedSamples: 2,
+    cacheReadTokens: 945_000, cacheDenominatorTokens: 1_000_000,
+  }, {
+    model: 'claude-fable-5-2', effort: 'high', requests: 1, tokens: 12_000_000,
+    outputTokens: 6_000, generationMs: 100_000, speedSamples: 1,
+    cacheReadTokens: 500_000, cacheDenominatorTokens: 1_000_000,
+  }, {
+    model: 'gateway-only-model', effort: 'high', requests: 1, tokens: 5_000_000,
+    outputTokens: 0, generationMs: 0, speedSamples: 0,
+  }, {
+    model: 'unconfigured-model', effort: 'medium', requests: 1, tokens: 10_000_000,
+    outputTokens: 0, generationMs: 0, speedSamples: 0,
+  }]);
+  await flush();
+  hover.calls[0].resolve({
+    date: '2026-11-06', ledgerRevision: 1,
+    rows: [
+      { model: 'gemini-4-neon', effort: 'high', cost: 12.34, priced: 2, unpriced: 0, unmatched: 0 },
+      { model: 'claude-fable-5-2', effort: 'high', cost: 24.68, priced: 1, unpriced: 0, unmatched: 0 },
+      { model: 'gateway-only-model', effort: 'high', cost: 4.56, priced: 1, unpriced: 0, unmatched: 0 },
+    ],
+    warnings: [],
+  });
+  await flush();
+  const cells = hover.elements.get('model-usage-plot').children;
+  const neonCell = cells.find(cell => cell.dataset.model === 'gemini-4-neon');
+  neonCell.handlers.pointerenter();
+  const neonTooltip = hover.elements.get('model-usage-tooltip');
+  const neonTip = collectText(neonTooltip);
+  assert.match(neonTip, /62\.7M/, '悬浮卡应展示 Token');
+  assert.match(neonTip, /\$12\.34/, 'Token 模式下悬浮卡也应展示已加载的费用');
+  assert.match(neonTip, /120\.0/, '悬浮卡应展示 TPS');
+  assert.match(neonTip, /94\.5%/, '悬浮卡应展示缓存命中率');
+  assert.match(neonTip, /输入\s+\$3.*输出\s+\$15.*缓存\s+\$0\.15/, '悬浮卡应展示每百万 Token 定价');
+  const neonBars = findAll(neonTooltip, el => el.className?.includes('model-usage-bar-fill'));
+  assert.equal(neonBars.length, 7, '4 个指标 + 3 项定价（输入/输出/缓存）应各有 1 条内嵌对比进度条');
+  assert.equal(neonBars[0].style.width, '100.0%', 'Token 最高的模型应占满 0-最高 进度条（100.0%）');
+  assert.equal(neonBars[1].style.width, '50.0%', '费用 $12.34 相对当日最高 $24.68 应为 50.0%');
+  assert.equal(neonBars[2].style.width, '40.0%', 'TPS 120.0 按 0-300 刻度应为 40.0%');
+  assert.equal(neonBars[3].style.width, '94.5%', '缓存 94.5% 按 0-100% 刻度应为 94.5%');
+  assert.equal(neonBars[4].style.width, '30.0%', '输入单价 $3 按 0-$10 刻度应为 30.0%');
+  assert.equal(neonBars[5].style.width, '30.0%', '输出单价 $15 按 0-$50 刻度应为 30.0%');
+  assert.equal(neonBars[6].style.width, '15.0%', '缓存单价 $0.15 按 0-$1 刻度应为 15.0%');
+  const neonMetrics = findAll(neonTooltip, el => el.className === 'model-usage-metric');
+  assert.deepEqual(neonMetrics.map(el => el.dataset.tone), ['tokens', 'cost', 'speed', 'cache'], '4 个指标格应绑定与顶部统计一致的色系标识');
+  assert.match(neonMetrics[0].title, /今日最高：62\.7M/, 'Token 悬停提示应展示 0 到当日最高');
+  assert.match(neonMetrics[2].title, /刻度：0\.0 – 300\.0/, 'TPS 悬停提示应展示 0 到 300 刻度');
+  assert.match(neonMetrics[3].title, /刻度：0\.0% – 100\.0%/, '缓存悬停提示应展示 0% 到 100% 刻度');
+  const neonPricingItems = findAll(neonTooltip, el => el.className === 'model-usage-pricing-item');
+  assert.deepEqual(neonPricingItems.map(el => el.dataset.tone), ['pricing', 'pricing', 'pricing'], '3 项定价格应绑定统一定价色系标识');
+  assert.match(neonPricingItems[0].title, /刻度：\$0 – \$10/, '输入单价悬停提示应展示 0-$10 刻度');
+
+  const gwCell = cells.find(cell => cell.dataset.model === 'gateway-only-model');
+  gwCell.handlers.pointerenter();
+  const gwTip = collectText(hover.elements.get('model-usage-tooltip'));
+  assert.match(gwTip, /\$4\.56/, '网关计费模型应展示费用');
+  assert.match(gwTip, /定价\/1M\s+网关计费/, '有网关费用但本地无单价的模型应提示网关计费');
+
+  const unconfiguredCell = cells.find(cell => cell.dataset.model === 'unconfigured-model');
+  unconfiguredCell.handlers.pointerenter();
+  const unconfiguredTip = collectText(hover.elements.get('model-usage-tooltip'));
+  assert.match(unconfiguredTip, /定价\/1M\s+未配置/, '无定价配置的模型应显示未配置');
+
+  // Token 模式下应展示模型小图标；TPS 和单任务耗时页签应以水平柱状图渲染，按高度自动定 Top N 并把剩余合并为均值「其他」。
+  const neonIcons = findAll(neonCell, el => el.className === 'model-usage-icon');
+  assert.equal(neonIcons.length, 1, 'Token 面积块应展示模型小图标');
+  assert.equal(neonIcons[0].src, 'icons/gemini-color.svg');
+
+  const barsApp = panel();
+  // clientHeight = 100px => (100 + 5) / (27 + 5) = 3 行 => Top 2 + 「其他」
+  // 只有 taskCount >= 5 的模型才进入 TPS / 耗时统计；样本采用箱线图 Q1–Q3 均值剔除两端异常点。
+  barsApp.elements.get('model-usage-plot').clientHeight = 100;
+  barsApp.update(1, null, {}, [
+    // neon: TPS 样本含极低(10)和极高(900)异常点，Q1-Q3 保留 [180, 200, 220] => 200.0 TPS；耗时含极值(1s, 600s)，Q1-Q3 保留 [50s, 60s, 70s] => 60.0s
+    { model: 'gemini-4-neon', effort: 'high', requests: 5, tokens: 200_000, outputTokens: 20_000, generationMs: 100_000, speedSamples: 5,
+      speedTpsX10: [100, 1800, 2000, 2200, 9000], taskCount: 5, taskDurationMs: 781_000, taskDurationSamples: 5, taskModelMs: 200_000,
+      taskDurations: [1_000, 50_000, 60_000, 70_000, 600_000], taskModelDurations: [500, 20_000, 25_000, 30_000, 124_500] },
+    // claude: Q1-Q3 TPS = 150.0；Q1-Q3 耗时 = 40.0s
+    { model: 'claude-fable-5-2', effort: 'high', requests: 5, tokens: 100_000, outputTokens: 15_000, generationMs: 100_000, speedSamples: 5,
+      speedTpsX10: [200, 1400, 1500, 1600, 5000], taskCount: 5, taskDurationMs: 200_000, taskDurationSamples: 5, taskModelMs: 100_000,
+      taskDurations: [5_000, 35_000, 40_000, 45_000, 300_000], taskModelDurations: [2_000, 15_000, 20_000, 25_000, 90_000] },
+    // gpt: Q1-Q3 TPS = 60.0；Q1-Q3 耗时 = 30.0s
+    { model: 'gpt-6.2-sol', effort: 'high', requests: 5, tokens: 50_000, outputTokens: 6_000, generationMs: 100_000, speedSamples: 5,
+      speedTpsX10: [100, 550, 600, 650, 4000], taskCount: 5, taskDurationMs: 150_000, taskDurationSamples: 5, taskModelMs: 75_000,
+      taskDurations: [2_000, 25_000, 30_000, 35_000, 200_000], taskModelDurations: [1_000, 12_000, 15_000, 18_000, 80_000] },
+    // custom-small: Q1-Q3 TPS = 40.0；Q1-Q3 耗时 = 10.0s
+    { model: 'custom-small', effort: 'medium', requests: 5, tokens: 20_000, outputTokens: 4_000, generationMs: 100_000, speedSamples: 5,
+      speedTpsX10: [50, 350, 400, 450, 3000], taskCount: 5, taskDurationMs: 50_000, taskDurationSamples: 5, taskModelMs: 25_000,
+      taskDurations: [1_000, 8_000, 10_000, 12_000, 180_000], taskModelDurations: [500, 4_000, 5_000, 6_000, 70_000] },
+    // below-threshold: 仅 4 个任务（即使极快 500 TPS / 2s），不得进入 TPS 或耗时排行，也不得并入「其他」
+    { model: 'below-threshold', effort: 'high', requests: 4, tokens: 40_000, outputTokens: 20_000, generationMs: 40_000, speedSamples: 4,
+      speedTpsX10: [5000, 5000, 5000, 5000], taskCount: 4, taskDurationMs: 8_000, taskDurationSamples: 4, taskModelMs: 4_000,
+      taskDurations: [2_000, 2_000, 2_000, 2_000], taskModelDurations: [1_000, 1_000, 1_000, 1_000] },
+  ]);
+  await flush();
+  barsApp.clickSpeed();
+  await flush();
+  const speedPlot = barsApp.elements.get('model-usage-plot');
+  assert.equal(speedPlot.dataset.chart, 'bars', 'TPS 模式应使用水平柱状图');
+  assert.equal(speedPlot.children.length, 3, '100px 高度应自动截取 Top 2 + 其他 = 3 行，且不足 5 个任务的模型不入榜');
+  assert.deepEqual(speedPlot.children.map(r => r.dataset.model), ['gemini-4-neon', 'claude-fable-5-2', '其他']);
+  const speedFirstIcons = findAll(speedPlot.children[0], el => el.className === 'model-usage-icon');
+  assert.equal(speedFirstIcons[0].src, 'icons/gemini-color.svg', 'TPS 柱条最前面应展示模型小图标');
+  assert.match(collectText(speedPlot.children[0]), /200\.0/, 'neon 的 Q1-Q3 均值应去掉 10 和 900 异常点，得到 200.0 TPS');
+  // 剩余两项合并样本 [50,100,350,400,450,550,600,650,3000,4000] => Q1=362.5, Q3=637.5 => 保留 [400,450,550,600] => 50.0 TPS
+  assert.match(collectText(speedPlot.children[2]), /50\.0/, '「其他」应展示其余满 5 任务模型的 Q1-Q3 均值 TPS');
+
+  barsApp.clickTaskTime();
+  await flush();
+  assert.equal(speedPlot.dataset.chart, 'bars', '单任务耗时模式应使用水平柱状图');
+  assert.equal(speedPlot.children.length, 3, '单任务耗时同样按高度自动定 Top N + 其他，且不足 5 个任务的模型不入榜');
+  // 耗时越短越优（升序）：custom-small 10.0s、gpt-6.2-sol 30.0s；其余 claude + neon 合并后 Q1-Q3 保留 [40s,45s,50s,60s] => 48.8s
+  assert.deepEqual(speedPlot.children.map(r => r.dataset.model), ['custom-small', 'gpt-6.2-sol', '其他']);
+  assert.match(collectText(speedPlot.children[0]), /10\.0s/, 'custom-small 应剔除 1s/180s 异常点得到 Q1-Q3 均值 10.0s');
+  assert.match(collectText(speedPlot.children[2]), /48\.8s/, '「其他」应展示其余较慢模型的单任务 Q1-Q3 耗时');
+  speedPlot.children[0].handlers.pointerenter();
+  const taskTip = collectText(barsApp.elements.get('model-usage-tooltip'));
+  assert.match(taskTip, /单任务均值\s+5 个任务/, '悬浮卡应展示单任务均值区块与任务数');
+  assert.match(taskTip, /耗时\s+10\.0s/, '悬浮卡应展示单任务 Q1-Q3 耗时');
+  assert.match(taskTip, /Token\s+4\.0k/, '悬浮卡应展示单任务均 Token');
+
+  // 所有模型任务数均不足 5 个时，TPS 与耗时页签应明确提示门槛。
+  const emptyThreshold = panel();
+  emptyThreshold.update(1, null, {}, [
+    { model: 'gemini-4-neon', effort: 'high', requests: 3, tokens: 10_000, outputTokens: 3000, generationMs: 30_000, speedSamples: 3,
+      speedTpsX10: [900, 1000, 1100], taskCount: 3, taskDurationMs: 30_000, taskDurationSamples: 3, taskDurations: [8_000, 10_000, 12_000] },
+  ]);
+  await flush();
+  emptyThreshold.clickSpeed();
+  await flush();
+  assert.equal(emptyThreshold.elements.get('model-usage-plot').dataset.chart, 'empty');
+  assert.match(collectText(emptyThreshold.elements.get('model-usage-plot')), /满 5 个任务后进入 TPS 统计/);
+  emptyThreshold.clickTaskTime();
+  await flush();
+  assert.equal(emptyThreshold.elements.get('model-usage-plot').dataset.chart, 'empty');
+  assert.match(collectText(emptyThreshold.elements.get('model-usage-plot')), /满 5 个任务后进入耗时统计/);
+
+  // 无人干预 1 分钟轮播 + 右键 Pin 持久化 + 切页签/再次右键取消。
+  const sharedStorage = new Map();
+  const carousel = panel({ storage: sharedStorage });
+  carousel.update(1, null, {}, [{ model: 'gemini-4-neon', effort: 'high', requests: 1, tokens: 1000, outputTokens: 100, generationMs: 1000, speedSamples: 1, taskCount: 1, taskDurationMs: 5000, taskDurationSamples: 1 }]);
+  await flush();
+  assert.equal(carousel.modeButtons.tokens.attrs['aria-pressed'], 'true');
+  carousel.advanceTimers(60_000);
+  assert.equal(carousel.modeButtons.cost.attrs['aria-pressed'], 'true', '无人干预 1 分钟应自动切到下一个页签（费用）');
+  carousel.advanceTimers(60_000);
+  assert.equal(carousel.modeButtons.speed.attrs['aria-pressed'], 'true', '再过 1 分钟切到 TPS');
+  // 右键 Pin 住 taskTime：立即切到 taskTime、加重标注、写入持久化、停止轮播。
+  carousel.rightClickMode('taskTime');
+  assert.equal(carousel.modeButtons.taskTime.attrs['aria-pressed'], 'true');
+  assert.equal(carousel.modeButtons.taskTime.dataset.pinned, 'true');
+  assert.equal(sharedStorage.get('magpie-hud.model-usage.pinnedMode'), 'taskTime');
+  carousel.advanceTimers(180_000);
+  assert.equal(carousel.modeButtons.taskTime.attrs['aria-pressed'], 'true', 'Pin 住后 3 分钟仍保持在固定页签');
+  // 重新打开实例可恢复持久化 Pin。
+  const restored = panel({ storage: sharedStorage });
+  assert.equal(restored.modeButtons.taskTime.attrs['aria-pressed'], 'true', '重启后恢复长期固定的页签');
+  assert.equal(restored.modeButtons.taskTime.dataset.pinned, 'true');
+  // 切换别的页签取消 Pin，并恢复 1 分钟轮播。
+  restored.clickTokens();
+  assert.equal(restored.modeButtons.taskTime.dataset.pinned, 'false', '切换别的页签应取消固定');
+  assert.equal(sharedStorage.has('magpie-hud.model-usage.pinnedMode'), false);
+  restored.advanceTimers(60_000);
+  assert.equal(restored.modeButtons.cost.attrs['aria-pressed'], 'true', '取消固定后恢复 1 分钟轮播');
+  // 再次右键同一页签也可取消固定。
+  restored.rightClickMode('speed');
+  assert.equal(restored.modeButtons.speed.dataset.pinned, 'true');
+  restored.rightClickMode('speed');
+  assert.equal(restored.modeButtons.speed.dataset.pinned, 'false', '再次右键应取消固定');
+  restored.advanceTimers(60_000);
+  assert.equal(restored.modeButtons.taskTime.attrs['aria-pressed'], 'true', '再次右键取消固定后恢复轮播');
+
+  console.log('Model cost loading: concurrency, revisions, cooldown, scope switches, retry, tooltip metrics and date isolation passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

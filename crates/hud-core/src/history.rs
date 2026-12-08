@@ -1,8 +1,12 @@
 //! 会话请求履历的按需只读查询：有界扫描 usage.jsonl 尾部并合并实时 trace 摘要。
 //! 不读取请求/响应正文、密钥或规则表达式，也不触发费用与额度工作。
 
+use crate::agy::AgyPricing;
 use crate::live::{HistoryScope, LiveHistoryRoute, TurnRecord};
-use crate::usage::{parse_history_line, ParsedHistoryLine, RawHistoryRecord};
+use crate::usage::{
+    is_continuation_stop, is_terminal_stop, parse_history_line, ParsedHistoryLine, RawHistoryRecord,
+    MAX_TASK_DURATION_MS, TASK_IDLE_GAP_MS, TASK_TOOL_GAP_MS,
+};
 use chrono::{Duration, NaiveDate};
 #[cfg(test)]
 use chrono::Local;
@@ -80,6 +84,22 @@ pub struct RouteHistoryRow {
     /// 生成时长（毫秒，总耗时 − 首字耗时）；组行 TPS 由组内求和得出。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_ms: Option<f64>,
+    /// 单次请求总耗时（毫秒，日志 ms 字段）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<f64>,
+    /// 单次请求估算费用（USD）；按本地定价目录计算，未收录时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    #[serde(skip)]
+    pub stop: String,
+    #[serde(skip)]
+    pub turn_start_ms: Option<i64>,
+    #[serde(skip)]
+    pub local_source: bool,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 /// 一次用户输入（轮）的履历组：连续且轮次序号相同的请求合并为一行。
@@ -111,6 +131,18 @@ pub struct RouteHistoryGroup {
     pub tokens: Option<u64>,
     /// 组内输出合计 ÷ 生成时长合计（tok/s）；没有可计请求时为 None。
     pub tokens_per_second: Option<f64>,
+    /// 单轮任务墙钟耗时（毫秒）：末步完成时刻 − 轮次开始时刻。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<f64>,
+    /// 组内纯模型请求耗时之和（毫秒）；墙钟耗时 − 模型耗时即为工具/等待耗时。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_duration_ms: Option<f64>,
+    /// 组内已知估算费用合计（USD）；全部未定价时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    /// 组内成功匹配单价的请求数。
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub cost_priced: usize,
     /// 组状态按最重者：running > waiting > failed > cancelled > awaiting_usage > unknown > success。
     pub outcome: String,
     /// 组内请求，按开始时间正序。
@@ -178,10 +210,19 @@ fn generation_of(record: &RawHistoryRecord) -> Option<f64> {
         .filter(|ms| *ms > 0.0)
 }
 
-fn completed_row(record: RawHistoryRecord) -> RouteHistoryRow {
+fn completed_row(record: RawHistoryRecord, pricing: Option<&AgyPricing>) -> RouteHistoryRow {
     let tokens = tokens_of(&record);
     let tokens_per_second = tps_of(&record);
     let generation_ms = generation_of(&record);
+    let cost = pricing.and_then(|p| {
+        let inp = record.input?;
+        let out = record.output?;
+        let cache = record.cache_read.unwrap_or(0);
+        let served = record.served.as_deref().filter(|s| !s.is_empty());
+        served
+            .and_then(|name| p.price(name, inp, out, cache))
+            .or_else(|| p.price(&record.model, inp, out, cache))
+    });
     RouteHistoryRow {
         id: record.identity.clone(),
         session: record.session.clone(),
@@ -208,9 +249,14 @@ fn completed_row(record: RawHistoryRecord) -> RouteHistoryRow {
         rule_sure: None,
         rule_after: None,
         rule_fallback: None,
-        turn: None,
+        turn: record.turn,
         turn_held: false,
         generation_ms,
+        duration_ms: record.duration_ms,
+        cost,
+        stop: record.stop,
+        turn_start_ms: record.turn_start_ms,
+        local_source: record.local_source,
     }
 }
 
@@ -555,6 +601,11 @@ fn merge_live(rows: Vec<RouteHistoryRow>, live: &[LiveHistoryRoute]) -> Vec<Rout
             turn: None,
             turn_held: false,
             generation_ms: None,
+            duration_ms: None,
+            cost: None,
+            stop: String::new(),
+            turn_start_ms: None,
+            local_source: false,
         })
         .collect();
     rows.append(&mut enriched);
@@ -611,31 +662,72 @@ fn outcome_rank(outcome: &str) -> u8 {
 fn group_rows(rows: Vec<RouteHistoryRow>) -> Vec<RouteHistoryGroup> {
     let mut ordered = rows;
     ordered.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+    // 本地直采（Antigravity）写入的 turn 序号同一轮内所有步均为同一值，标记非首步为 turn_held 以便自然合并。
+    let mut seen_local_turn: HashSet<(String, String, i64)> = HashSet::new();
+    for row in &mut ordered {
+        if row.local_source {
+            if let Some(turn) = row.turn {
+                let key = (row.session.clone(), row.subagent.clone().unwrap_or_default(), turn);
+                if !seen_local_turn.insert(key) {
+                    row.turn_held = true;
+                }
+            }
+        }
+    }
     let mut groups: Vec<RouteHistoryGroup> = Vec::new();
     // (会话线, 轮次) → 该轮次最近的组下标；续行按它挂回本轮。
     let mut latest: HashMap<(String, i64), usize> = HashMap::new();
+    // (会话线, 子Agent) → 最近一个无显式 turn 组的 (组下标, 末步结束时间, 末步 stop, 是否 local_source)。
+    let mut latest_unturned: HashMap<(String, String), (usize, i64, String, bool)> = HashMap::new();
     for row in ordered {
         let held = row.turn_held;
+        let sub_key = row.subagent.clone().unwrap_or_default();
+        let row_end = row
+            .duration_ms
+            .filter(|ms| ms.is_finite() && *ms > 0.0)
+            .map(|ms| row.timestamp.saturating_add(ms as i64))
+            .unwrap_or(row.timestamp);
+        let row_stop = row.stop.clone();
+        let row_local = row.local_source;
         let join = match row.turn {
-            // 开口请求或无法判定轮次的请求：新的一组。
-            None => None,
+            // 无显式轮次：仅当同会话线前一条明确为工具续行/Responses API 连续步/本地直采短间隔时合并，不误并有轮次的组。
+            None => latest_unturned
+                .get(&(row.session.clone(), sub_key.clone()))
+                .and_then(|(idx, prev_end, prev_stop, prev_local)| {
+                    let gap = row.timestamp.saturating_sub(*prev_end);
+                    let chain = if is_terminal_stop(prev_stop) {
+                        false
+                    } else if is_continuation_stop(prev_stop) {
+                        gap <= TASK_TOOL_GAP_MS
+                    } else if prev_stop.eq_ignore_ascii_case("completed") || (*prev_local && row_local) {
+                        gap <= TASK_IDLE_GAP_MS
+                    } else {
+                        false
+                    };
+                    chain.then_some(*idx)
+                }),
             Some(_) if !held => None,
             Some(turn) => latest.get(&(row.session.clone(), turn)).copied(),
         };
-        match join {
+        let target_index = match join {
             Some(index) => {
                 let group = &mut groups[index];
                 group.count += 1;
                 group.requests.push(row);
+                index
             }
             None => {
                 let index = groups.len();
-                if let Some(turn) = row.turn {
-                    latest.insert((row.session.clone(), turn), index);
+                let turn = row.turn;
+                let session = row.session.clone();
+                if let Some(turn) = turn {
+                    latest.insert((session.clone(), turn), index);
+                    // 出现有显式 turn 的行时，中断该会话线的无 turn 续链。
+                    latest_unturned.remove(&(session, sub_key.clone()));
                 }
                 groups.push(RouteHistoryGroup {
                     id: row.id.clone(),
-                    turn: row.turn,
+                    turn,
                     count: 1,
                     timestamp: row.timestamp,
                     rule_intent: None,
@@ -647,10 +739,24 @@ fn group_rows(rows: Vec<RouteHistoryRow>) -> Vec<RouteHistoryGroup> {
                     efforts: Vec::new(),
                     tokens: None,
                     tokens_per_second: None,
+                    duration_ms: None,
+                    model_duration_ms: None,
+                    cost: None,
+                    cost_priced: 0,
                     outcome: String::new(),
                     requests: vec![row],
                 });
+                index
             }
+        };
+        if groups[target_index].turn.is_none() {
+            let session = groups[target_index].requests.last().map(|r| r.session.clone()).unwrap_or_default();
+            let prev_end = latest_unturned
+                .get(&(session.clone(), sub_key.clone()))
+                .filter(|(idx, _, _, _)| *idx == target_index)
+                .map(|(_, end, _, _)| *end)
+                .unwrap_or(row_end);
+            latest_unturned.insert((session, sub_key), (target_index, prev_end.max(row_end), row_stop, row_local));
         }
     }
     for group in &mut groups {
@@ -701,6 +807,22 @@ fn summarize_group(group: &mut RouteHistoryGroup) {
     let mut output: u64 = 0;
     let mut generation: f64 = 0.0;
     let mut generation_known = false;
+    let mut model_ms: f64 = 0.0;
+    let mut model_ms_known = false;
+    let mut cost_sum: f64 = 0.0;
+    let mut cost_priced: usize = 0;
+    let first_ts = group.requests.first().map(|r| r.timestamp).unwrap_or(group.timestamp);
+    let start_ms = group
+        .requests
+        .iter()
+        .filter_map(|r| r.turn_start_ms)
+        .filter(|ts| {
+            let delta = first_ts.saturating_sub(*ts);
+            (0..=600_000).contains(&delta)
+        })
+        .min()
+        .unwrap_or(first_ts);
+    let mut end_ms = first_ts;
     for row in &group.requests {
         let model = row.served.as_deref().filter(|s| !s.is_empty()).unwrap_or(&row.model);
         if !model.is_empty() && !group.models.iter().any(|known| known == model) {
@@ -721,12 +843,34 @@ fn summarize_group(group: &mut RouteHistoryGroup) {
             generation += ms;
             generation_known = true;
         }
+        if let Some(ms) = row.duration_ms.filter(|ms| ms.is_finite() && *ms > 0.0) {
+            model_ms += ms;
+            model_ms_known = true;
+            end_ms = end_ms.max(row.timestamp.saturating_add(ms as i64));
+        } else {
+            end_ms = end_ms.max(row.timestamp);
+        }
+        if let Some(cost) = row.cost.filter(|c| c.is_finite() && *c >= 0.0) {
+            cost_sum += cost;
+            cost_priced += 1;
+        }
     }
     group.outcome = outcome;
     group.tokens = tokens_known.then_some(tokens);
     group.tokens_per_second = generation_known
         .then_some(output as f64 * 1000.0 / generation)
         .filter(|speed| speed.is_finite());
+    let raw_wall = (end_ms - start_ms) as f64;
+    group.duration_ms = if raw_wall >= 100.0 && raw_wall <= MAX_TASK_DURATION_MS {
+        Some(raw_wall.max(if model_ms_known { model_ms.min(MAX_TASK_DURATION_MS) } else { 0.0 }))
+    } else if model_ms_known && model_ms >= 100.0 && model_ms <= MAX_TASK_DURATION_MS {
+        Some(model_ms)
+    } else {
+        None
+    };
+    group.model_duration_ms = model_ms_known.then_some(model_ms);
+    group.cost = (cost_priced > 0).then_some(cost_sum);
+    group.cost_priced = cost_priced;
 }
 
 /// 按需履历查询入口；路径由配置解析，调用方只传会话身份与条数。
@@ -744,6 +888,19 @@ pub fn query(
 pub fn query_with_extra(
     path: &Path,
     extra_path: Option<&Path>,
+    session: &str,
+    subagent: Option<&str>,
+    limit: usize,
+    scope: HistoryScope,
+    today: NaiveDate,
+) -> Result<RouteHistoryData, String> {
+    query_with_extra_and_pricing(path, extra_path, None, session, subagent, limit, scope, today)
+}
+
+pub fn query_with_extra_and_pricing(
+    path: &Path,
+    extra_path: Option<&Path>,
+    pricing: Option<&AgyPricing>,
     session: &str,
     subagent: Option<&str>,
     limit: usize,
@@ -789,7 +946,7 @@ pub fn query_with_extra(
         .chain(extra_scan.iter().flat_map(|s| s.records.iter()))
     {
         if seen_ids.insert(rec.identity.clone()) {
-            completed.push(completed_row(rec.clone()));
+            completed.push(completed_row(rec.clone(), pricing));
         }
     }
     completed.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
@@ -1014,7 +1171,12 @@ mod tests {
         let today = Local::now().date_naive();
         let scan = scan_completed(&path, &scope_family, None, today - Duration::days(6), today, MAX_SCAN_BYTES).unwrap();
         assert_eq!(scan.records.len(), 7);
-        let rows: Vec<RouteHistoryRow> = scan.records.clone().into_iter().map(completed_row).collect();
+        let rows: Vec<RouteHistoryRow> = scan
+            .records
+            .clone()
+            .into_iter()
+            .map(|rec| completed_row(rec, None))
+            .collect();
         fn by_route(rows: &[RouteHistoryRow], id: i64) -> &RouteHistoryRow {
             rows.iter().find(|row| row.route_id == Some(id)).unwrap()
         }
@@ -1202,7 +1364,11 @@ mod tests {
                 cache_read: None,
                 duration_ms: Some(2000.0),
                 ttft_ms: Some(500.0),
-            })
+                stop: String::new(),
+                turn: None,
+                turn_start_ms: None,
+                local_source: false,
+            }, None)
         };
         let ledger = row_for("id-7", 7, "m1", now - 1000);
         let conflicting = row_for("id-12", 12, "m2", now - 1000);
@@ -1275,7 +1441,11 @@ mod tests {
             cache_read: None,
             duration_ms: Some(2000.0),
             ttft_ms: Some(1000.0),
-        });
+            stop: String::new(),
+            turn: None,
+            turn_start_ms: None,
+            local_source: false,
+        }, None);
         row.outcome = outcome.into();
         row.tokens = tokens;
         row
@@ -1420,5 +1590,64 @@ mod tests {
         let limited: Vec<_> = groups.into_iter().take(1).collect();
         assert_eq!(limited[0].count, 1);
         assert_eq!(limited[0].turn, None, "截断落在组边界，不把合并组拆开带入");
+    }
+
+    #[test]
+    fn history_groups_compute_task_duration_cost_and_local_turns() {
+        let pricing = AgyPricing::load(None, None);
+        let make = |id: &str, ts: i64, ms: f64, stop: &str, turn: Option<i64>, turn_start_ms: Option<i64>, local: bool| {
+            completed_row(RawHistoryRecord {
+                identity: id.into(),
+                route_id: None,
+                session: "s1".into(),
+                subagent: String::new(),
+                timestamp_ms: ts,
+                day: Local::now().date_naive(),
+                model: "gemini-4-neon".into(),
+                served: None,
+                provider: String::new(),
+                account: "a@x.com".into(),
+                effort: "high".into(),
+                status: Some(200),
+                tries: 1,
+                handed_on: false,
+                input: Some(1_000_000),
+                output: Some(100_000),
+                cache_read: Some(0),
+                duration_ms: Some(ms),
+                ttft_ms: Some(500.0),
+                stop: stop.into(),
+                turn,
+                turn_start_ms,
+                local_source: local,
+            }, Some(&pricing))
+        };
+        // Antigravity 同轮两步应自动合并并按 turn_start_ms 算墙钟耗时与费用。
+        let agy_rows = vec![
+            make("a1", 102_000, 3_000.0, "", Some(1), Some(100_000), true),
+            make("a2", 108_000, 4_000.0, "", Some(1), Some(100_000), true),
+        ];
+        let agy_groups = group_rows(agy_rows);
+        assert_eq!(agy_groups.len(), 1);
+        assert_eq!(agy_groups[0].count, 2);
+        assert!((agy_groups[0].duration_ms.unwrap() - 12_000.0).abs() < 1.0);
+        assert!((agy_groups[0].model_duration_ms.unwrap() - 7_000.0).abs() < 1.0);
+        assert_eq!(agy_groups[0].cost_priced, 2);
+        // builtin gemini-4-neon: $3/1M in + $15/1M out => 每步 $4.5，两步 $9.0
+        assert!((agy_groups[0].cost.unwrap() - 9.0).abs() < 1e-6);
+
+        // Magpie 无 TurnRecord 时按 tool_calls -> stop 折叠为一轮，之后的新请求单独成轮。
+        let gw_rows = vec![
+            make("g1", 200_000, 3_000.0, "tool_calls", None, None, false),
+            make("g2", 208_000, 5_000.0, "stop", None, None, false),
+            make("g3", 220_000, 4_000.0, "stop", None, None, false),
+        ];
+        let gw_groups = group_rows(gw_rows);
+        assert_eq!(gw_groups.len(), 2);
+        assert_eq!(gw_groups[0].count, 1);
+        assert!((gw_groups[0].duration_ms.unwrap() - 4_000.0).abs() < 1.0);
+        assert_eq!(gw_groups[1].count, 2);
+        assert!((gw_groups[1].duration_ms.unwrap() - 13_000.0).abs() < 1.0);
+        assert!((gw_groups[1].model_duration_ms.unwrap() - 8_000.0).abs() < 1.0);
     }
 }

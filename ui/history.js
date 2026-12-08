@@ -54,8 +54,8 @@
   const caption = node('caption', 'history-caption', '每行一次用户输入；×N 为组内请求数，展开查看每次请求。Token 为最终日志条目口径。');
   const thead = document.createElement('thead');
   const columns = document.createElement('tr');
-  ['', '开始时间', '意图', '判定', '模型', '强度', 'Token', 'TPS', '状态'].forEach((text, index) => {
-    const cell = node('th', index === 6 || index === 7 ? 'history-number' : '', text);
+  ['', '开始时间', '意图', '判定', '模型', '强度', '耗时', 'Token', '费用', 'TPS', '状态'].forEach((text, index) => {
+    const cell = node('th', index >= 6 && index <= 9 ? 'history-number' : '', text);
     cell.scope = 'col';
     if (!text) cell.setAttribute('aria-label', '展开');
     columns.append(cell);
@@ -277,6 +277,20 @@
   const number = value => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '—';
   // 单元格用带单位的紧凑数值，精确值在悬停说明中保留。
   const compact = value => !Number.isFinite(value) ? '—' : value >= 1e6 ? `${(value / 1e6).toFixed(1)}M` : value >= 1e3 ? `${(value / 1e3).toFixed(1)}k` : String(value);
+  const formatDuration = ms => {
+    if (!Number.isFinite(ms) || ms < 0) return '—';
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+    const totalSec = Math.round(ms / 1000);
+    if (totalSec < 3600) {
+      const min = Math.floor(totalSec / 60);
+      const sec = totalSec % 60;
+      return `${min}m${String(sec).padStart(2, '0')}s`;
+    }
+    const totalMin = Math.round(totalSec / 60);
+    return `${Math.floor(totalMin / 60)}h${String(totalMin % 60).padStart(2, '0')}m`;
+  };
+  const dollars = value => Number.isFinite(value) ? `$${value.toFixed(value > 0 && value < 0.01 ? 4 : 2)}` : '—';
   const labels = { success: '完成', failed: '失败', cancelled: '取消', unknown: '未知', running: '进行中', waiting: '等待中', awaiting_usage: '待用量' };
   const intentSourceNote = { previous: '分类失败，沿用上一轮意图', after: '本轮未分类，沿用上一轮意图' };
   // 无分组数据的旧响应（预览 fixture）按单请求组展示，保持面板可用。
@@ -285,6 +299,7 @@
       ruleIntent: row.ruleIntent, ruleSure: row.ruleSure, intentSource: row.ruleIntent ? 'measured' : 'none',
       ruleTarget: row.ruleTarget, routeGroups: row.routeGroups, models: [row.served || row.model].filter(Boolean),
       efforts: [row.effort].filter(Boolean), tokens: row.tokens, tokensPerSecond: row.tokensPerSecond,
+      durationMs: row.durationMs, modelDurationMs: row.durationMs, cost: row.cost, costPriced: Number.isFinite(row.cost) ? 1 : 0,
       outcome: row.outcome, requests: [row] }));
   function render(data) {
     table.hidden = false;
@@ -350,8 +365,21 @@
       const efforts = group.efforts || [];
       effortOf(cellOf(tr, '', 'history-effort'), efforts[0]);
       if (efforts.length > 1) tr.querySelector('.history-effort .effort').title = `组内强度 ${efforts.join('、')}`;
+      const durationHint = Number.isFinite(group.durationMs)
+        ? [
+            `单任务总耗时 ${formatDuration(group.durationMs)}`,
+            Number.isFinite(group.modelDurationMs)
+              ? `纯模型耗时 ${formatDuration(group.modelDurationMs)} · 工具/等待 ${formatDuration(Math.max(0, group.durationMs - group.modelDurationMs))}`
+              : '',
+          ].filter(Boolean).join('\n')
+        : '耗时未记录';
+      cellOf(tr, formatDuration(group.durationMs), 'history-number history-duration', durationHint);
       const counted = requests.filter(row => Number.isFinite(row.tokens)).length;
       cellOf(tr, compact(group.tokens), 'history-number', `组内 Token 合计 ${number(group.tokens)}\n${counted}/${requests.length} 次请求有用量记录`);
+      const costHint = Number.isFinite(group.cost)
+        ? `单任务估算费用 ${dollars(group.cost)}\n已匹配单价 ${group.costPriced || 0}/${requests.length} 次请求`
+        : '本地定价表未收录或用量不完整';
+      cellOf(tr, dollars(group.cost), 'history-number history-cost', costHint);
       cellOf(tr, Number.isFinite(group.tokensPerSecond) ? group.tokensPerSecond.toFixed(1) : '—', 'history-number', '组内输出 Token 合计 ÷ 生成时长合计，单位 tok/s');
       const outcome = labels[group.outcome] || '未知';
       const outcomeCell = cellOf(tr, outcome, 'history-outcome', `${outcome}\n该输入共 ${group.count || requests.length} 次请求`);
@@ -378,7 +406,9 @@
         const model = row.served || row.model || '—';
         cellOf(child, model, 'history-model', [`发送模型 ${row.model || '未记录'}`, `响应报告模型 ${row.served || '未记录'}`, row.account && `账号 ${window.hudRedact.text(row.account)}`, row.provider && `供应商 ${row.provider}`].filter(Boolean).join('\n'));
         effortOf(cellOf(child, '', 'history-effort'), row.effort);
+        cellOf(child, formatDuration(row.durationMs), 'history-number history-duration', Number.isFinite(row.durationMs) ? `单次请求总耗时 ${formatDuration(row.durationMs)}` : '耗时未记录');
         cellOf(child, compact(row.tokens), 'history-number', `最终日志条目 Token ${number(row.tokens)}\n输入 ${number(row.input)} · 输出 ${number(row.output)} · 缓存读取 ${number(row.cacheRead)}`);
+        cellOf(child, dollars(row.cost), 'history-number history-cost', Number.isFinite(row.cost) ? `单次请求估算费用 ${dollars(row.cost)}` : '本地定价表未收录或用量不完整');
         cellOf(child, Number.isFinite(row.tokensPerSecond) ? row.tokensPerSecond.toFixed(1) : '—', 'history-number', '输出 Token ÷（总耗时 − 首字耗时），单位 tok/s');
         const childOutcome = labels[row.outcome] || '未知';
         cellOf(child, `${childOutcome}${row.tries > 1 ? ` · ${row.tries}次` : ''}`, 'history-outcome', [childOutcome, row.status != null && `HTTP ${row.status}`, row.tries > 1 && `共 ${row.tries} 次尝试`, `原始会话 ${row.session}`, row.subagent && `子 Agent ${row.subagent}`].filter(Boolean).join('\n'));

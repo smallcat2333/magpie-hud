@@ -226,10 +226,13 @@ impl Core {
                 config.cache_dir.join("agy-usage.jsonl")
             }
         });
-        let agy_pricing = agy::AgyPricing::load(
+        let agy_pricing = agy::AgyPricing::load_with_catalog(
             Some(&config.usage_path.with_file_name("settings.json")),
             (!config.cache_dir.as_os_str().is_empty())
                 .then(|| config.cache_dir.join("agy-prices.json"))
+                .as_deref(),
+            (!config.cache_dir.as_os_str().is_empty())
+                .then(crate::paths::magpie_models_cache_path)
                 .as_deref(),
         );
         let update = reader.update_with_extra(
@@ -280,6 +283,9 @@ impl Core {
         self.telemetry.apply(&mut snapshot);
         self.channels.apply(&mut snapshot);
         snapshot.trim_sessions(usage::SNAPSHOT_RECENT_SESSION_CAP);
+        snapshot.model_prices = self
+            .agy_pricing
+            .prices_for_models(snapshot.model_usage.iter().map(|m| m.model.as_str()));
         snapshot.revision = self.snapshot.revision;
         if snapshot != *self.snapshot {
             snapshot.revision = self.snapshot.revision + 1;
@@ -590,18 +596,20 @@ impl Service {
             .limit
             .unwrap_or(history::DEFAULT_LIMIT)
             .clamp(1, history::MAX_LIMIT);
-        let (path, agy_path, scope, today) = {
+        let (path, agy_path, pricing, scope, today) = {
             let core = self.lock();
             (
                 core.usage_path.clone(),
                 core.agy_usage_path.clone(),
+                core.agy_pricing.clone(),
                 core.live.history_scope(&args.session, subagent.as_deref()),
                 Local::now().date_naive(),
             )
         };
-        history::query_with_extra(
+        history::query_with_extra_and_pricing(
             &path,
             agy_path.as_deref(),
+            Some(&pricing),
             &args.session,
             subagent.as_deref(),
             limit,
@@ -1822,6 +1830,81 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(service.snapshot().daily.requests, 1);
+
+        service.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn date_stats_returns_historical_model_usage_grouped_by_source() {
+        let dir = std::env::temp_dir().join(format!(
+            "magpie-hud-history-model-usage-{}-{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let usage_path = dir.join("usage.jsonl");
+        let today = Local::now().date_naive();
+        let yesterday = today.pred_opt().unwrap();
+        let y_ts = yesterday
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .single()
+            .unwrap()
+            .to_rfc3339();
+        let t_ts = today
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .single()
+            .unwrap()
+            .to_rfc3339();
+        std::fs::write(
+            &usage_path,
+            format!(
+                concat!(
+                    "{{\"t\":\"{y}\",\"rid\":\"h1\",\"session\":\"s1\",\"agent\":\"Claude Code\",\"provider\":\"claude\",\"providerAccount\":\"a@example.com\",\"model\":\"claude-opus-4-6\",\"effort\":\"high\",\"in\":100,\"out\":50,\"cache_read\":200,\"ms\":1000,\"ttft_ms\":100,\"status\":200}}\n",
+                    "{{\"t\":\"{y}\",\"rid\":\"h2\",\"session\":\"s2\",\"agent\":\"Claude Code\",\"provider\":\"claude\",\"providerAccount\":\"a@example.com\",\"model\":\"claude-opus-4-6\",\"effort\":\"high\",\"in\":300,\"out\":150,\"cache_read\":0,\"ms\":2000,\"ttft_ms\":200,\"status\":200}}\n",
+                    "{{\"t\":\"{y}\",\"rid\":\"h3\",\"session\":\"s3\",\"agent\":\"Codex\",\"provider\":\"codex\",\"providerAccount\":\"b@example.com\",\"model\":\"gpt-6.2-sol\",\"effort\":\"medium\",\"in\":500,\"out\":100,\"cache_read\":0,\"ms\":1500,\"ttft_ms\":100,\"status\":200}}\n",
+                    "{{\"t\":\"{t}\",\"rid\":\"t1\",\"session\":\"s4\",\"agent\":\"Codex\",\"provider\":\"codex\",\"providerAccount\":\"b@example.com\",\"model\":\"today-only-model\",\"effort\":\"high\",\"in\":900,\"out\":100,\"cache_read\":0,\"ms\":1000,\"ttft_ms\":100,\"status\":200}}\n"
+                ),
+                y = y_ts,
+                t = t_ts
+            ),
+        )
+        .unwrap();
+
+        let service = Service::start(ServiceConfig {
+            usage_path,
+            magpie_host: "127.0.0.1:1".into(),
+            cache_dir: dir.join("cache"),
+            include_unassociated: false,
+            agy: crate::agy::AgyConfig::disabled(),
+        });
+        let value = service
+            .query("query_date_stats", json!({"date": yesterday.to_string()}))
+            .unwrap();
+        let rows = value["modelUsage"].as_array().expect("modelUsage 数组");
+        assert_eq!(rows.len(), 2, "同来源同模型跨会话应折叠，且不含今日模型");
+        let claude = rows
+            .iter()
+            .find(|r| r["model"] == "claude-opus-4-6")
+            .expect("应包含昨日 claude 模型");
+        assert_eq!(claude["session"], "");
+        assert_eq!(claude["agent"], "Claude Code");
+        assert_eq!(claude["requests"], 2);
+        assert_eq!(claude["tokens"], 800);
+        let codex = rows
+            .iter()
+            .find(|r| r["model"] == "gpt-6.2-sol")
+            .expect("应包含昨日 codex 模型");
+        assert_eq!(codex["requests"], 1);
+        assert_eq!(codex["tokens"], 600);
+        assert!(
+            rows.iter().all(|r| r["model"] != "today-only-model"),
+            "历史日期模型分布不能混入今日模型"
+        );
 
         service.stop();
         let _ = std::fs::remove_dir_all(&dir);

@@ -1123,6 +1123,15 @@ impl LiveState {
                 folded[existing].output_tokens = folded[existing].output_tokens.saturating_add(row.output_tokens);
                 folded[existing].generation_ms += row.generation_ms;
                 folded[existing].speed_samples += row.speed_samples;
+                folded[existing].cache_read_tokens = folded[existing].cache_read_tokens.saturating_add(row.cache_read_tokens);
+                folded[existing].cache_denominator_tokens = folded[existing].cache_denominator_tokens.saturating_add(row.cache_denominator_tokens);
+                folded[existing].task_count += row.task_count;
+                folded[existing].task_duration_ms += row.task_duration_ms;
+                folded[existing].task_duration_samples += row.task_duration_samples;
+                folded[existing].task_model_ms += row.task_model_ms;
+                folded[existing].speed_tps_x10.extend_from_slice(&row.speed_tps_x10);
+                folded[existing].task_durations.extend_from_slice(&row.task_durations);
+                folded[existing].task_model_durations.extend_from_slice(&row.task_model_durations);
             } else {
                 index.insert(key, folded.len());
                 folded.push(crate::usage::ModelUsage { session, ..row });

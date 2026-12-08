@@ -75,10 +75,10 @@
       <div id="quota-list" class="quota-list"><p class="quota-empty">等待当前会话的额度</p></div>
     </section>
     <section id="model-usage" class="model-usage" aria-labelledby="model-usage-heading" hidden>
-      <div class="model-usage-heading"><h2 id="model-usage-heading">统计</h2><div class="model-usage-modes" role="group" aria-label="模型使用统计口径"><button type="button" data-model-mode="tokens" aria-pressed="true">Token</button><button type="button" data-model-mode="cost" aria-pressed="false">费用</button><button type="button" data-model-mode="speed" aria-pressed="false">TPS</button></div></div>
+      <div class="model-usage-heading"><h2 id="model-usage-heading">统计</h2><div class="model-usage-modes" role="group" aria-label="模型使用统计口径"><button type="button" data-model-mode="tokens" aria-pressed="true">Token</button><button type="button" data-model-mode="cost" aria-pressed="false">费用</button><button type="button" data-model-mode="speed" aria-pressed="false">TPS</button><button type="button" data-model-mode="taskTime" aria-pressed="false" title="单任务平均耗时" aria-label="单任务耗时">耗时</button></div></div>
       <div id="model-usage-plot" class="model-usage-plot" role="group" aria-label="今日模型使用比例"></div>
       <p id="model-usage-summary" class="model-usage-summary"></p>
-      <table class="model-usage-table"><caption>今日模型使用明细</caption><thead><tr><th>模型</th><th>Token</th><th>费用</th><th>TPS</th></tr></thead><tbody id="model-usage-table-body"></tbody></table>
+      <table class="model-usage-table"><caption>今日模型使用明细</caption><thead><tr><th>模型</th><th>Token</th><th>费用</th><th>TPS</th><th>单任务耗时</th></tr></thead><tbody id="model-usage-table-body"></tbody></table>
     </section>
     </aside>
     <section class="routing" aria-label="Agent 经 magpie 路由到会话账号">

@@ -1,11 +1,22 @@
-//! 启动单实例检查：第二个实例唤醒已运行窗口并退出。
+//! 启动单实例检查：同一用户会话只允许一个实例，重复启动时唤醒已有实例（含托盘隐藏态）并退出。
 
-/// 已有实例运行时唤醒它并返回 true；否则返回 false 继续正常启动。
-/// Windows 用命名互斥锁判断同一路径实例；macOS/Linux 暂不做单实例，返回 false。
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::sync::OnceLock;
+use tauri::AppHandle;
+
+#[cfg(windows)]
+const MUTEX_NAME: &str = "Local\\MagpieHUD-SingleInstance";
+#[cfg(windows)]
+const WAKE_EVENT_NAME: &str = "Local\\MagpieHUD-SingleInstance-Wake";
+
+/// 已有实例运行时唤醒它并返回 true；否则持有单实例锁并返回 false 继续正常启动。
+/// Windows 用命名互斥锁 + 命名唤醒事件；macOS/Linux 暂不做单实例，返回 false。
 pub fn raise_existing_instance() -> bool {
     #[cfg(windows)]
     {
-        raise_windows_instance()
+        windows_impl::acquire_or_wake(MUTEX_NAME, WAKE_EVENT_NAME)
     }
     #[cfg(not(windows))]
     {
@@ -13,94 +24,226 @@ pub fn raise_existing_instance() -> bool {
     }
 }
 
+/// 在主实例启动完成后监听重复启动唤醒事件，切回主线程显示并聚焦主窗口。
+pub fn start_wake_listener(app: AppHandle, on_wake: fn(&AppHandle)) {
+    #[cfg(windows)]
+    {
+        windows_impl::start_wake_listener(app, on_wake);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, on_wake);
+    }
+}
+
+/// 应用退出前停止唤醒监听线程，避免阻塞退出。
+pub fn stop_wake_listener() {
+    #[cfg(windows)]
+    {
+        windows_impl::stop_wake_listener();
+    }
+}
+
 #[cfg(windows)]
-fn raise_windows_instance() -> bool {
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM};
-    use windows::Win32::System::Threading::CreateMutexW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindowAsync,
-        WM_USER, SW_RESTORE,
+mod windows_impl {
+    use super::*;
+    use std::time::Duration;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
+        WAIT_OBJECT_0,
     };
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject,
+        EVENT_MODIFY_STATE, INFINITE,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
-    // 同一路径的实例独占互斥锁；名字含反斜杠在 Windows 内核里是合法对象名。
-    let current_exe = std::env::current_exe().ok().map(|path| {
-        path.to_string_lossy().replace('\\', "|")
-    }).unwrap_or_else(|| "magpie-hud".into());
-    let name = format!("Local\\MagpieHUD-{}", current_exe);
-    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    let handle = unsafe { CreateMutexW(None, true, windows::core::PCWSTR(wide.as_ptr())) };
-    let already_running = match handle {
-        Ok(_) => unsafe { GetLastError().0 == 183 },
-        Err(_) => false,
-    };
-    if !already_running {
-        // 拿到互斥锁：我们是第一个实例，hold 住让后续实例发现。
-        std::mem::forget(handle);
-        return false;
-    }
-    if let Ok(handle) = handle {
-        unsafe { let _ = CloseHandle(handle); }
+    /// 进程级单实例句柄守卫；测试里 Drop 会释放句柄，正常运行时保存在全局静态变量直到进程退出。
+    pub(super) struct InstanceGuard {
+        mutex: isize,
+        wake_event: isize,
     }
 
-    // 收集同名 exe 的其他进程，在主窗口发 WM_USER+0x4D45 ("ME") 请求置顶。
-    let own_pid = std::process::id();
-    let own_name = std::env::current_exe().ok()
-        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
-        .unwrap_or_default();
-    let mut targets = Vec::new();
-    if let Ok(snapshot) = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        if unsafe { Process32FirstW(snapshot, &mut entry).is_ok() } {
-            loop {
-                let exe = unsafe { windows::core::PWSTR(entry.szExeFile.as_ptr() as *mut u16)
-                    .to_string().unwrap_or_default() };
-                if exe.eq_ignore_ascii_case(&own_name) && entry.th32ProcessID != own_pid {
-                    targets.push(entry.th32ProcessID);
+    impl InstanceGuard {
+        pub(super) fn wake_handle(&self) -> HANDLE {
+            HANDLE(self.wake_event as *mut core::ffi::c_void)
+        }
+    }
+
+    impl Drop for InstanceGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if self.wake_event != 0 {
+                    let _ = CloseHandle(HANDLE(self.wake_event as *mut core::ffi::c_void));
                 }
-                if unsafe { Process32NextW(snapshot, &mut entry).is_err() } { break; }
+                if self.mutex != 0 {
+                    let _ = CloseHandle(HANDLE(self.mutex as *mut core::ffi::c_void));
+                }
             }
         }
-        unsafe { let _ = windows::Win32::Foundation::CloseHandle(snapshot); }
     }
-    if targets.is_empty() { return false; }
 
-    // 枚举顶层窗口，命中属于同名进程的可见窗口即可置前。
-    extern "system" fn find_window(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
-        unsafe {
-            let (targets, found) = &mut *(param.0 as *mut (Vec<u32>, Vec<HWND>));
-            let mut pid = 0u32;
-            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if targets.contains(&pid) && IsWindowVisible(hwnd).as_bool() {
-                found.push(hwnd);
-                return false.into();
+    pub(super) enum AcquireOutcome {
+        Primary(InstanceGuard),
+        Secondary {
+            #[cfg_attr(not(test), allow(dead_code))]
+            signaled: bool,
+        },
+    }
+
+    static INSTANCE: OnceLock<InstanceGuard> = OnceLock::new();
+    static STOP_LISTENER: AtomicBool = AtomicBool::new(false);
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn signal_wake_event(event_name: &str) -> bool {
+        let wide = to_wide(event_name);
+        // 新实例可能在主实例刚拿到互斥锁、尚未建完唤醒事件的几毫秒内到达，短暂重试即可对齐。
+        for attempt in 0..25 {
+            if let Ok(handle) = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) } {
+                unsafe {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    let ok = SetEvent(handle).is_ok();
+                    let _ = CloseHandle(handle);
+                    return ok;
+                }
             }
-            true.into()
+            if attempt < 24 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        false
+    }
+
+    pub(super) fn try_acquire(mutex_name: &str, event_name: &str) -> AcquireOutcome {
+        let mutex_wide = to_wide(mutex_name);
+        let created = unsafe { CreateMutexW(None, false, PCWSTR(mutex_wide.as_ptr())) };
+        let mutex_handle = match created {
+            Ok(handle) => {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_ALREADY_EXISTS {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    let signaled = signal_wake_event(event_name);
+                    return AcquireOutcome::Secondary { signaled };
+                }
+                handle
+            }
+            Err(error) => {
+                // 权限拒绝（例如已存在提权实例）同样说明单实例已占用，必须拦截退出。
+                if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                    let signaled = signal_wake_event(event_name);
+                    return AcquireOutcome::Secondary { signaled };
+                }
+                // 其他极罕见系统错误下保守放行，避免应用彻底无法启动。
+                return AcquireOutcome::Primary(InstanceGuard { mutex: 0, wake_event: 0 });
+            }
+        };
+
+        let event_wide = to_wide(event_name);
+        let wake_event = unsafe { CreateEventW(None, false, false, PCWSTR(event_wide.as_ptr())) }
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+
+        AcquireOutcome::Primary(InstanceGuard {
+            mutex: mutex_handle.0 as isize,
+            wake_event,
+        })
+    }
+
+    pub(super) fn acquire_or_wake(mutex_name: &str, event_name: &str) -> bool {
+        match try_acquire(mutex_name, event_name) {
+            AcquireOutcome::Primary(guard) => {
+                let _ = INSTANCE.set(guard);
+                false
+            }
+            AcquireOutcome::Secondary { .. } => true,
         }
     }
-    let mut params = (targets, Vec::new());
-    let _ = unsafe {
-        EnumWindows(Some(find_window), LPARAM(&mut params as *mut _ as isize))
-    };
-    let (_, mut candidates) = params;
-    if let Some(hwnd) = candidates.pop() {
-        unsafe {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-            }
-            // 置顶失败不阻塞退出；窗口可能在别的会话或已关闭。
-            let _ = SetForegroundWindow(hwnd);
-            let _ = PostMessageW(Some(hwnd), WM_USER + 0x4D45, windows::Win32::Foundation::WPARAM(0), LPARAM(0));
-            let _ = GetForegroundWindow();
+
+    pub(super) fn start_wake_listener(app: AppHandle, on_wake: fn(&AppHandle)) {
+        let Some(guard) = INSTANCE.get() else {
+            return;
+        };
+        let wake_raw = guard.wake_event;
+        if wake_raw == 0 {
+            return;
         }
-        return true;
+        STOP_LISTENER.store(false, Ordering::Release);
+        let _ = std::thread::Builder::new()
+            .name("magpie-single-wake".into())
+            .spawn(move || {
+                let wake_handle = HANDLE(wake_raw as *mut core::ffi::c_void);
+                loop {
+                    let wait = unsafe { WaitForSingleObject(wake_handle, INFINITE) };
+                    if STOP_LISTENER.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if wait != WAIT_OBJECT_0 {
+                        break;
+                    }
+                    let handle = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        on_wake(&handle);
+                    });
+                }
+            });
     }
-    false
+
+    pub(super) fn stop_wake_listener() {
+        STOP_LISTENER.store(true, Ordering::Release);
+        if let Some(guard) = INSTANCE.get() {
+            if guard.wake_event != 0 {
+                unsafe {
+                    let _ = SetEvent(guard.wake_handle());
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::AtomicU64;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+
+        fn unique_names() -> (String, String) {
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            (
+                format!("Local\\MagpieHUD-Test-Mutex-{pid}-{id}"),
+                format!("Local\\MagpieHUD-Test-Wake-{pid}-{id}"),
+            )
+        }
+
+        #[test]
+        fn blocks_duplicate_instance_even_without_window_and_signals_primary() {
+            let (mutex_name, event_name) = unique_names();
+            let guard = match try_acquire(&mutex_name, &event_name) {
+                AcquireOutcome::Primary(guard) => guard,
+                AcquireOutcome::Secondary { .. } => panic!("首个实例应当拿到锁"),
+            };
+
+            // 即使没有任何可见窗口（模拟托盘隐藏或启动瞬间），第二个实例也必须被拦截并触发唤醒事件。
+            match try_acquire(&mutex_name, &event_name) {
+                AcquireOutcome::Secondary { signaled } => assert!(signaled, "应当成功触发主实例唤醒事件"),
+                AcquireOutcome::Primary(_) => panic!("第二个实例不应当绕过单实例锁"),
+            }
+
+            let wait = unsafe { WaitForSingleObject(guard.wake_handle(), 0) };
+            assert_eq!(wait, WAIT_OBJECT_0, "主实例事件应处于已触发状态");
+
+            // 释放主实例守卫（模拟主进程退出）后，新实例应可重新拿到锁。
+            drop(guard);
+            match try_acquire(&mutex_name, &event_name) {
+                AcquireOutcome::Primary(_new_guard) => {}
+                AcquireOutcome::Secondary { .. } => panic!("旧实例退出后应当允许新实例启动"),
+            }
+        }
+    }
 }
