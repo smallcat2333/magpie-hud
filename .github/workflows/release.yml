@@ -1,0 +1,484 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create or update (e.g. v1.0.43; defaults to v<tauri.conf.json version>)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate version sync and tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Verify versions, assets, icons, and LICENSE
+        run: node scripts/check_version_sync.mjs
+
+      - name: Resolve and validate release tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json', 'utf8')).version")
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "$TAG" != "v${VERSION}" ]]; then
+              echo "Tag ${TAG} does not match src-tauri/tauri.conf.json version v${VERSION}" >&2
+              exit 1
+            fi
+          else
+            TAG="${{ inputs.tag }}"
+            if [[ -z "$TAG" ]]; then
+              TAG="v${VERSION}"
+            fi
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Validated release tag=${TAG} version=${VERSION}"
+
+  build-windows:
+    name: Windows x64 (exe + NSIS)
+    needs: validate
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      signed: ${{ steps.sign-prep.outputs.signed }}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-ci
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust for Windows x64
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          rustup default stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test shared core and desktop
+        run: |
+          cargo test -p magpie-hud-core --locked --target x86_64-pc-windows-msvc
+          cargo test --manifest-path src-tauri/Cargo.toml --lib --locked --target x86_64-pc-windows-msvc
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version '2.12.3' --locked
+
+      - name: Prepare Windows code signing
+        id: sign-prep
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD)) {
+            Write-Host "Windows signing secrets not configured; proceeding with unsigned build."
+            "signed=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signtool) {
+            throw "signtool.exe not found in Windows Kits"
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'magpie-hud-win-cert.pfx'
+          $cleanB64 = ($env:WINDOWS_CERTIFICATE -replace '\s+', '')
+          [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($cleanB64))
+          $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_TIMESTAMP_URL)) { 'http://timestamp.digicert.com' } else { $env:WINDOWS_TIMESTAMP_URL.Trim() }
+          $signScript = Join-Path $env:RUNNER_TEMP 'sign-windows.ps1'
+          @'
+          param([Parameter(Mandatory=$true)][string]$TargetPath)
+          $ErrorActionPreference = 'Stop'
+          & $env:WINDOWS_SIGNTOOL_PATH sign /fd SHA256 /tr $env:WINDOWS_SIGN_TIMESTAMP /td SHA256 /f $env:WINDOWS_SIGN_PFX /p $env:WINDOWS_CERTIFICATE_PASSWORD $TargetPath
+          if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for $TargetPath (exit $LASTEXITCODE)" }
+          '@ | Set-Content -LiteralPath $signScript -Encoding utf8
+          $configPath = Join-Path $env:RUNNER_TEMP 'tauri.windows-sign.json'
+          @{
+            bundle = @{
+              windows = @{
+                signCommand = @{
+                  cmd = 'pwsh'
+                  args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $signScript, '%1')
+                }
+              }
+            }
+          } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $configPath -Encoding utf8
+          "WINDOWS_SIGNTOOL_PATH=$($signtool.FullName)" >> $env:GITHUB_ENV
+          "WINDOWS_SIGN_PFX=$pfxPath" >> $env:GITHUB_ENV
+          "WINDOWS_SIGN_TIMESTAMP=$timestampUrl" >> $env:GITHUB_ENV
+          "WINDOWS_SIGN_CONFIG=$configPath" >> $env:GITHUB_ENV
+          "signed=true" >> $env:GITHUB_OUTPUT
+          Write-Host "Windows code signing configured with $($signtool.FullName)"
+
+      - name: Build Windows executable and NSIS installer
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ("${{ steps.sign-prep.outputs.signed }}" -eq "true") {
+            cargo tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis --config "$env:WINDOWS_SIGN_CONFIG" -- --locked
+          } else {
+            cargo tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis -- --locked
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Prepare and verify Windows release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = "${{ needs.validate.outputs.version }}"
+          $exeName = "magpie-hud-$version-windows-x64.exe"
+          $nsisName = "magpie-hud-$version-windows-x64-setup.exe"
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/magpie-hud.exe" "dist/$exeName"
+          $nsis = Get-ChildItem "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "NSIS installer not found under release/bundle/nsis" }
+          Copy-Item $nsis.FullName "dist/$nsisName"
+          Copy-Item "LICENSE" "dist/LICENSE"
+          if ("${{ steps.sign-prep.outputs.signed }}" -eq "true") {
+            foreach ($bin in @("dist/$exeName", "dist/$nsisName")) {
+              & $env:WINDOWS_SIGNTOOL_PATH verify /pa /v $bin
+              if ($LASTEXITCODE -ne 0) { throw "Signature verification failed for $bin" }
+            }
+          }
+
+      - name: Clean up temporary Windows signing files
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($file in @('magpie-hud-win-cert.pfx', 'sign-windows.ps1', 'tauri.windows-sign.json')) {
+            $path = Join-Path $env:RUNNER_TEMP $file
+            if (Test-Path $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+          }
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: |
+            dist/magpie-hud-*.exe
+            dist/LICENSE
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos:
+    name: macOS ARM64 (dmg + app.zip)
+    needs: validate
+    runs-on: macos-15
+    timeout-minutes: 45
+    outputs:
+      signed: ${{ steps.sign-prep.outputs.signed }}
+      notarized: ${{ steps.sign-prep.outputs.notarized }}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-ci
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon runner
+        run: test "$(uname -m)" = arm64
+
+      - name: Install stable Rust for Apple Silicon
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
+          rustup default stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test shared core and desktop on macOS
+        run: |
+          cargo test -p magpie-hud-core --locked --target aarch64-apple-darwin
+          cargo test --manifest-path src-tauri/Cargo.toml --lib --locked --target aarch64-apple-darwin
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version '2.12.3' --locked
+
+      - name: Prepare macOS signing and notarization
+        id: sign-prep
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_CERTIFICATE}" || -z "${APPLE_CERTIFICATE_PASSWORD}" ]]; then
+            echo "macOS signing secrets not configured; proceeding with unsigned build."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          IDENTITY="${APPLE_SIGNING_IDENTITY}"
+          if [[ -z "$IDENTITY" ]]; then
+            TMP_P12="${RUNNER_TEMP}/apple-cert-inspect.p12"
+            trap 'rm -f "$TMP_P12"' EXIT
+            printf '%s' "$APPLE_CERTIFICATE" | tr -d '[:space:]' | base64 --decode > "$TMP_P12"
+            CERT_PEM=$(openssl pkcs12 -legacy -in "$TMP_P12" -passin env:APPLE_CERTIFICATE_PASSWORD -nokeys -clcerts 2>/dev/null \
+              || openssl pkcs12 -in "$TMP_P12" -passin env:APPLE_CERTIFICATE_PASSWORD -nokeys -clcerts 2>/dev/null || true)
+            IDENTITY=$(printf '%s' "$CERT_PEM" | openssl x509 -noout -subject -nameopt RFC2253 2>/dev/null \
+              | sed -n 's/.*CN=\([^,\/]*\).*/\1/p' | head -n 1 || true)
+            if [[ -z "$IDENTITY" ]]; then
+              echo "Unable to detect APPLE_SIGNING_IDENTITY from APPLE_CERTIFICATE; please set APPLE_SIGNING_IDENTITY secret." >&2
+              exit 1
+            fi
+          fi
+          echo "::add-mask::${IDENTITY}"
+          echo "RESOLVED_APPLE_SIGNING_IDENTITY=${IDENTITY}" >> "$GITHUB_ENV"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+          if [[ -n "${APPLE_ID}" && -n "${APPLE_PASSWORD}" && -n "${APPLE_TEAM_ID}" ]]; then
+            echo "notarized=true" >> "$GITHUB_OUTPUT"
+            echo "macOS Developer ID signing and Apple notarization enabled."
+          else
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
+            echo "macOS Developer ID signing enabled (notarization secrets not fully set)."
+          fi
+
+      - name: Build macOS app and disk image
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ env.RESOLVED_APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          cargo tauri build --ci --target aarch64-apple-darwin --bundles app,dmg -- --locked
+
+      - name: Prepare and verify macOS release assets
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import plistlib
+          import shutil
+          import subprocess
+
+          version = os.environ['RELEASE_VERSION']
+          signed = os.environ.get('MACOS_SIGNED') == 'true'
+          notarized = os.environ.get('MACOS_NOTARIZED') == 'true'
+          release = Path(os.environ['CARGO_TARGET_DIR']) / 'aarch64-apple-darwin/release'
+          bundle = release / 'bundle'
+
+          apps = list(bundle.glob('macos/*.app'))
+          images = list(bundle.glob('dmg/*.dmg'))
+          if not apps:
+              raise SystemExit('No .app found in bundle/macos')
+          if not images:
+              raise SystemExit('No .dmg found in bundle/dmg')
+
+          app = apps[0]
+          dmg = images[0]
+
+          executable = plistlib.loads((app / 'Contents/Info.plist').read_bytes())['CFBundleExecutable']
+          exec_path = app / 'Contents/MacOS' / executable
+          subprocess.run(['lipo', str(exec_path), '-verify_arch', 'arm64'], check=True)
+
+          if signed:
+              subprocess.run(['codesign', '--verify', '--deep', '--strict', '--verbose=2', str(app)], check=True)
+          if notarized:
+              subprocess.run(['xcrun', 'stapler', 'validate', str(dmg)], check=True)
+              subprocess.run(['spctl', '--assess', '--type', 'execute', '-vv', str(app)], check=True)
+
+          destination = Path('dist')
+          destination.mkdir(parents=True, exist_ok=True)
+          name = f'magpie-hud-{version}-macos-arm64'
+          shutil.copy2(dmg, destination / f'{name}.dmg')
+          subprocess.run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', str(app), str(destination / f'{name}.app.zip')], check=True)
+          shutil.copy2('LICENSE', destination / 'LICENSE')
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write(f'APP_EXEC={exec_path}\n')
+          PY
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          MACOS_SIGNED: ${{ steps.sign-prep.outputs.signed }}
+          MACOS_NOTARIZED: ${{ steps.sign-prep.outputs.notarized }}
+
+      - name: Smoke test app launch
+        run: |
+          set -e
+          "$APP_EXEC" &
+          APP_PID=$!
+          sleep 4
+          if ! kill -0 "$APP_PID" 2>/dev/null; then
+            echo "App exited prematurely during macOS smoke test"
+            exit 1
+          fi
+          kill "$APP_PID" || true
+          wait "$APP_PID" || true
+          echo "macOS smoke launch succeeded"
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: |
+            dist/*.dmg
+            dist/*.app.zip
+            dist/LICENSE
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux:
+    name: Linux x86_64 HUD server
+    needs: validate
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-ci
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test shared core and server
+        run: |
+          cargo test -p magpie-hud-core --locked
+          cargo test -p magpie-hud-server --locked
+
+      - name: Build server
+        run: cargo build -p magpie-hud-server --release --locked
+
+      - name: Prepare Linux release asset
+        run: |
+          set -euo pipefail
+          version="${{ needs.validate.outputs.version }}"
+          name="magpie-hud-server-${version}-linux-x86_64"
+          mkdir -p "dist/${name}"
+          cp "${CARGO_TARGET_DIR}/release/magpie-hud-server" "dist/${name}/"
+          cp deploy/config.example.json deploy/magpie-hud-server.service deploy/nginx.conf.example "dist/${name}/"
+          cp docs/remote-hud.md "dist/${name}/README.zh-CN.md"
+          cp LICENSE "dist/${name}/LICENSE"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+
+      - name: Upload Linux release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish unified GitHub Release
+    needs: [validate, build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: staging
+
+      - name: Assemble release assets and unified SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp staging/release-windows-x64/magpie-hud-*.exe release-assets/
+          cp staging/release-macos-arm64/*.dmg release-assets/
+          cp staging/release-macos-arm64/*.app.zip release-assets/
+          cp staging/release-linux-x86_64/*.tar.gz release-assets/
+          cp LICENSE release-assets/LICENSE
+          (
+            cd release-assets
+            LC_ALL=C sha256sum $(ls -1 | sort) > SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          VER: ${{ needs.validate.outputs.version }}
+          WIN_SIGNED: ${{ needs.build-windows.outputs.signed }}
+          MAC_SIGNED: ${{ needs.build-macos.outputs.signed }}
+          MAC_NOTARIZED: ${{ needs.build-macos.outputs.notarized }}
+        run: |
+          set -euo pipefail
+          CHANGELOG=$(grep -E "^[0-9]{4}-[0-9]{2}-[0-9]{2} \| ${VER} \|" README.md | head -n 1 || true)
+          if [[ "$WIN_SIGNED" == "true" ]]; then
+            WIN_STATUS="已代码签名（SHA-256 + RFC3161 时间戳）"
+          else
+            WIN_STATUS="未签名构建（首次运行可能触发 Windows SmartScreen 提示）"
+          fi
+          if [[ "$MAC_SIGNED" == "true" && "$MAC_NOTARIZED" == "true" ]]; then
+            MAC_STATUS="已 Developer ID 签名并完成 Apple 公证"
+          elif [[ "$MAC_SIGNED" == "true" ]]; then
+            MAC_STATUS="已 Developer ID 签名（未公证，首次打开可能触发 Gatekeeper 提示）"
+          else
+            MAC_STATUS="未签名/未公证构建（首次打开需在“系统设置 → 隐私与安全性”中放行）"
+          fi
+
+          cat > release-notes.md <<EOF
+          ## Magpie HUD ${TAG}
+
+          ${CHANGELOG:-Release ${TAG}}
+
+          ### 产物说明
+
+          | 平台 | 文件 | 签名与公证状态 |
+          | --- | --- | --- |
+          | Windows x64 | \`magpie-hud-${VER}-windows-x64-setup.exe\`（NSIS 安装包） / \`magpie-hud-${VER}-windows-x64.exe\`（便携 exe） | ${WIN_STATUS} |
+          | macOS Apple Silicon | \`magpie-hud-${VER}-macos-arm64.dmg\` / \`magpie-hud-${VER}-macos-arm64.app.zip\` | ${MAC_STATUS} |
+          | Linux x86_64 Server | \`magpie-hud-server-${VER}-linux-x86_64.tar.gz\` | SHA-256 校验见 \`SHA256SUMS.txt\` |
+
+          所有产物的 SHA-256 校验和与 MIT 许可证随本 Release 一并提供（\`SHA256SUMS.txt\`、\`LICENSE\`）。
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Magpie HUD $TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" --title "Magpie HUD $TAG" --notes-file release-notes.md
+          fi
+          gh release upload "$TAG" release-assets/* --clobber

@@ -24,6 +24,18 @@ pub fn config_path() -> PathBuf {
     base.join("magpie-hud").join("config.json")
 }
 
+/// Magpie 本地同步的模型目录缓存路径（`~/.cache/magpie/models.json`）。
+pub fn magpie_models_cache_path() -> PathBuf {
+    #[cfg(not(windows))]
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("magpie").join("models.json");
+    }
+    directories_base()
+        .join(".cache")
+        .join("magpie")
+        .join("models.json")
+}
+
 /// 本机 IANA 时区名。优先取非空且为合法 IANA 名称的 `TZ` 环境变量
 /// （服务进程可在启动时按配置注入）；否则回退到系统检测，再退到 UTC。
 pub fn local_timezone() -> String {

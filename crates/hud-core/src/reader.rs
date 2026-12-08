@@ -25,6 +25,7 @@ pub struct ReadUpdate {
 pub struct LogReader {
     pub ledger: UsageLedger,
     cursor: LogCursor,
+    extra_cursor: LogCursor,
     cached: Option<(SnapshotKey, Arc<RouteSnapshot>)>,
 }
 
@@ -33,6 +34,7 @@ impl LogReader {
         Self {
             ledger: UsageLedger::new(day),
             cursor: LogCursor::default(),
+            extra_cursor: LogCursor::default(),
             cached: None,
         }
     }
@@ -43,8 +45,24 @@ impl LogReader {
     }
 
     pub fn update(&mut self, path: &Path, host: &str, config_error: Option<String>) -> ReadUpdate {
+        self.update_with_extra(path, None, host, config_error)
+    }
+
+    pub fn update_with_extra(
+        &mut self,
+        path: &Path,
+        extra_path: Option<&Path>,
+        host: &str,
+        config_error: Option<String>,
+    ) -> ReadUpdate {
         let error = self.cursor.update(path, &mut self.ledger).err();
-        self.finish_update(path, host, config_error, error)
+        let extra_present = if let Some(extra) = extra_path {
+            let _ = self.extra_cursor.update(extra, &mut self.ledger);
+            !self.extra_cursor.missing
+        } else {
+            false
+        };
+        self.finish_update(path, host, config_error, error, extra_present)
     }
 
     #[cfg(test)]
@@ -59,7 +77,7 @@ impl LogReader {
             .cursor
             .update_for_day(path, &mut self.ledger, day)
             .err();
-        self.finish_update(path, host, config_error, error)
+        self.finish_update(path, host, config_error, error, false)
     }
 
     fn finish_update(
@@ -68,10 +86,12 @@ impl LogReader {
         host: &str,
         config_error: Option<String>,
         error: Option<String>,
+        extra_present: bool,
     ) -> ReadUpdate {
+        let effective_missing = self.cursor.missing && !extra_present;
         let key = SnapshotKey {
             ledger: self.ledger.snapshot_key(),
-            missing: self.cursor.missing,
+            missing: effective_missing,
             path: path.into(),
             host: host.into(),
             config_error,
@@ -94,7 +114,7 @@ impl LogReader {
         ReadUpdate {
             base: Arc::clone(&self.cached.as_ref().unwrap().1),
             error,
-            missing: self.cursor.missing,
+            missing: effective_missing,
         }
     }
 }

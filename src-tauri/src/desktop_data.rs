@@ -7,16 +7,16 @@ use crate::{
     WindowSave,
 };
 use hud_core::{
-    service::{Service, ServiceConfig},
+    service::{PowerMode, Service, ServiceConfig},
     usage::{RouteSnapshot, UsageLedger},
 };
 use serde_json::{json, Value};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -35,6 +35,12 @@ pub(crate) struct Runtime {
     generation: u64,
     epoch: u64,
     remote_stamp: Option<(String, String, u64)>,
+    pub main_visible: bool,
+    pub any_visible: bool,
+    main_visible_flag: Arc<AtomicBool>,
+    vis_wake: Arc<(Mutex<u64>, Condvar)>,
+    pending_route_emit: bool,
+    pending_connection_status: Option<Value>,
 }
 impl Runtime {
     pub fn new() -> Self {
@@ -59,6 +65,12 @@ impl Runtime {
             generation: 0,
             epoch: 0,
             remote_stamp: None,
+            main_visible: true,
+            any_visible: true,
+            main_visible_flag: Arc::new(AtomicBool::new(true)),
+            vis_wake: Arc::new((Mutex::new(0), Condvar::new())),
+            pending_route_emit: false,
+            pending_connection_status: None,
         }
     }
 }
@@ -84,14 +96,17 @@ fn shared(app: &AppHandle) -> Shared {
 
 pub(crate) fn start_source(app: AppHandle) {
     let state = shared(&app);
-    let (config, generation, stop, previous) = {
+    let (config, generation, stop, previous, main_visible_flag, vis_wake) = {
         let mut runtime = lock(&state);
         runtime.stop.store(true, Ordering::Release);
+        notify_wake(&runtime.vis_wake);
         let previous = runtime.local.take();
         runtime.remote = None;
         runtime.generation += 1;
         runtime.epoch += 1;
         runtime.remote_stamp = None;
+        runtime.pending_route_emit = false;
+        runtime.pending_connection_status = None;
         runtime.stop = Arc::new(AtomicBool::new(false));
         runtime.snapshot = empty_snapshot(&runtime.config, runtime.config_error.clone());
         runtime.timezone = if runtime.config.connection.mode == "remote" {
@@ -101,12 +116,18 @@ pub(crate) fn start_source(app: AppHandle) {
         };
         runtime.server_clock_offset_ms = 0;
         let _ = app.emit("source-change", json!({"mode":runtime.config.connection.mode,"remoteUrl":runtime.config.connection.remote_url,"generation":runtime.generation,"timezone":runtime.timezone}));
-        let _ = app.emit("route-update", &runtime.snapshot);
+        if runtime.main_visible {
+            let _ = app.emit("route-update", &runtime.snapshot);
+        } else {
+            runtime.pending_route_emit = true;
+        }
         (
             runtime.config.clone(),
             runtime.generation,
             runtime.stop.clone(),
             previous,
+            runtime.main_visible_flag.clone(),
+            runtime.vis_wake.clone(),
         )
     };
     if let Some(service) = previous {
@@ -165,14 +186,20 @@ pub(crate) fn start_source(app: AppHandle) {
                 .parent()
                 .unwrap_or(std::path::Path::new("."))
                 .to_path_buf();
+            let agy = hud_core::agy::AgyConfig::resolve(
+                config.agy_enabled,
+                &config.agy_desktop_dir,
+                &config.agy_cli_dir,
+            );
             let service = Service::start(ServiceConfig {
                 usage_path: config::usage_path(&config),
                 magpie_host: config.magpie_host.clone(),
                 cache_dir: cache,
                 include_unassociated: false,
                 history_scan_bytes: Some(config::history_scan_bytes(&config)),
+                agy,
             });
-            {
+            let any_visible = {
                 let mut runtime = lock(&state);
                 if runtime.generation != generation {
                     drop(runtime);
@@ -180,9 +207,20 @@ pub(crate) fn start_source(app: AppHandle) {
                     return;
                 }
                 runtime.local = Some(service.clone());
-            }
+                runtime.any_visible
+            };
+            service.set_power_mode(if any_visible {
+                PowerMode::Active
+            } else {
+                PowerMode::Background
+            });
             let mut previous = None;
             while !stop.load(Ordering::Acquire) {
+                if !main_visible_flag.load(Ordering::Acquire)
+                    && !wait_visible_or_stop(&vis_wake, &stop, &main_visible_flag)
+                {
+                    break;
+                }
                 if let Some(current) = service.snapshot_if_changed(previous) {
                     previous = Some(current.revision);
                     let mut snapshot = (*current).clone();
@@ -195,15 +233,114 @@ pub(crate) fn start_source(app: AppHandle) {
                         snapshot.error = runtime.config_error.clone();
                     }
                     runtime.snapshot = snapshot;
-                    let _ = app.emit("route-update", &runtime.snapshot);
+                    if runtime.main_visible {
+                        runtime.pending_route_emit = false;
+                        let _ = app.emit("route-update", &runtime.snapshot);
+                    } else {
+                        runtime.pending_route_emit = true;
+                    }
                 }
-                if !pause(&stop, 2) {
+                if !wait_timeout_or_stop(&vis_wake, &stop, Duration::from_millis(500)) {
                     break;
                 }
             }
             service.stop();
         }
     });
+}
+fn notify_wake(wake: &(Mutex<u64>, Condvar)) {
+    let mut seq = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+    *seq = seq.wrapping_add(1);
+    wake.1.notify_all();
+}
+fn wait_visible_or_stop(
+    wake: &(Mutex<u64>, Condvar),
+    stop: &AtomicBool,
+    visible: &AtomicBool,
+) -> bool {
+    let mut seq = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !stop.load(Ordering::Acquire) && !visible.load(Ordering::Acquire) {
+        seq = wake.1.wait(seq).unwrap_or_else(|e| e.into_inner());
+    }
+    !stop.load(Ordering::Acquire)
+}
+fn wait_timeout_or_stop(wake: &(Mutex<u64>, Condvar), stop: &AtomicBool, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    let mut seq = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+    let start = *seq;
+    while !stop.load(Ordering::Acquire) {
+        if *seq != start {
+            return true;
+        }
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        let (next, _) = wake
+            .1
+            .wait_timeout(seq, left)
+            .unwrap_or_else(|e| e.into_inner());
+        seq = next;
+    }
+    false
+}
+/// 同步窗口屏幕可见性：
+/// - `main_visible` 决定前端休眠通知与 `route-update` IPC 静默；
+/// - `any_visible`（主窗或详情窗任一可见）决定本地采集服务的功耗档位。
+pub(crate) fn set_window_visibility(app: &AppHandle, main_visible: bool, any_visible: bool) {
+    let state = shared(app);
+    let (main_changed, any_changed, local, vis_wake, flush_conn, flush_snapshot) = {
+        let mut runtime = lock(&state);
+        let main_changed = runtime.main_visible != main_visible;
+        let any_changed = runtime.any_visible != any_visible;
+        if !main_changed && !any_changed {
+            return;
+        }
+        runtime.main_visible = main_visible;
+        runtime.any_visible = any_visible;
+        runtime
+            .main_visible_flag
+            .store(main_visible, Ordering::Release);
+        let flush_conn = if main_visible {
+            runtime.pending_connection_status.take()
+        } else {
+            None
+        };
+        let flush_snapshot = if main_visible && runtime.pending_route_emit {
+            runtime.pending_route_emit = false;
+            Some(runtime.snapshot.clone())
+        } else {
+            None
+        };
+        (
+            main_changed,
+            any_changed,
+            runtime.local.clone(),
+            runtime.vis_wake.clone(),
+            flush_conn,
+            flush_snapshot,
+        )
+    };
+    if main_changed || any_changed {
+        notify_wake(&vis_wake);
+    }
+    if any_changed {
+        if let Some(service) = local {
+            service.set_power_mode(if any_visible {
+                PowerMode::Active
+            } else {
+                PowerMode::Background
+            });
+        }
+    }
+    if main_changed {
+        let _ = app.emit("hud-visibility", json!({"visible": main_visible}));
+    }
+    if let Some(conn) = flush_conn {
+        let _ = app.emit("connection-status", conn);
+    }
+    if let Some(snapshot) = flush_snapshot {
+        let _ = app.emit("route-update", &snapshot);
+    }
 }
 fn pause(stop: &AtomicBool, ticks: usize) -> bool {
     for _ in 0..ticks {
@@ -237,11 +374,16 @@ fn source_error(app: &AppHandle, generation: u64, error: &str) {
             }
         }
     }
-    let _ = app.emit(
-        "connection-status",
-        json!({"connected":false,"error":error}),
-    );
-    let _ = app.emit("route-update", &runtime.snapshot);
+    let conn = json!({"connected":false,"error":error});
+    if runtime.main_visible {
+        runtime.pending_route_emit = false;
+        runtime.pending_connection_status = None;
+        let _ = app.emit("connection-status", conn);
+        let _ = app.emit("route-update", &runtime.snapshot);
+    } else {
+        runtime.pending_route_emit = true;
+        runtime.pending_connection_status = Some(conn);
+    }
 }
 fn note_server_clock(runtime: &mut Runtime, value: &Value) {
     if let Some(stamp) = value["serverNow"]
@@ -296,11 +438,16 @@ fn accept_remote(app: &AppHandle, generation: u64, value: Value) {
     // separately so a restart or disconnect marker cannot suppress fresh data.
     snapshot.revision = runtime.snapshot.revision + 1;
     runtime.snapshot = snapshot;
-    let _ = app.emit(
-        "connection-status",
-        json!({"connected":true,"collectedAt":value["collectedAt"],"timezone":runtime.timezone,"serverNow":value["serverNow"]}),
-    );
-    let _ = app.emit("route-update", &runtime.snapshot);
+    let conn = json!({"connected":true,"collectedAt":value["collectedAt"],"timezone":runtime.timezone,"serverNow":value["serverNow"]});
+    if runtime.main_visible {
+        runtime.pending_route_emit = false;
+        runtime.pending_connection_status = None;
+        let _ = app.emit("connection-status", conn);
+        let _ = app.emit("route-update", &runtime.snapshot);
+    } else {
+        runtime.pending_route_emit = true;
+        runtime.pending_connection_status = Some(conn);
+    }
 }
 
 pub(crate) fn clear_local_detail_cache(app: &AppHandle) {
@@ -478,6 +625,7 @@ pub(crate) fn stop_source(app: &AppHandle) {
     let previous = {
         let mut runtime = lock(&state);
         runtime.stop.store(true, Ordering::Release);
+        notify_wake(&runtime.vis_wake);
         runtime.generation += 1;
         runtime.remote = None;
         runtime.local.take()

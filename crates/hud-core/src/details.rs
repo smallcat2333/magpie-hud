@@ -136,8 +136,34 @@ pub fn query_mode(
     include_unassociated: bool,
     classify_http: bool,
 ) -> Result<DetailData, String> {
+    query_mode_with_extra(
+        path,
+        None,
+        &crate::agy::AgyPricing::default(),
+        host,
+        start,
+        end,
+        filters,
+        include_unassociated,
+        classify_http,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn query_mode_with_extra(
+    path: &Path,
+    extra_path: Option<&Path>,
+    pricing: &crate::agy::AgyPricing,
+    host: &str,
+    start: &str,
+    end: &str,
+    filters: &DetailFilters,
+    include_unassociated: bool,
+    classify_http: bool,
+) -> Result<DetailData, String> {
     let (a, b) = parse_range(start, end)?;
-    let mut rows = usage::scan_detail_rows_with(path, a, b, include_unassociated)?;
+    let paths: Vec<&Path> = std::iter::once(path).chain(extra_path).collect();
+    let mut rows = usage::scan_detail_rows_many(&paths, a, b, include_unassociated)?;
     if rows.len() > 200_000 {
         return Err("所选范围超过 20 万条请求，请缩小日期范围".into());
     }
@@ -156,17 +182,39 @@ pub fn query_mode(
     };
     let period = format!("{a}..{b}");
     if !data.rows.is_empty() {
-        match live::gateway_url(host) {
-            Ok(base) => {
-                let scope = pricing_scope(&data.rows);
-                let client = live::client(Duration::from_secs(5));
-                let (costs, warnings) = request_costs(&data.rows, &period, |offset| {
-                    read_price_page(&client, &format!("{base}/v1/magpie/usage/requests?period={period}&via=through&limit=500&offset={offset}{scope}"), classify_http)
-                });
-                data.costs = costs;
-                data.warnings.extend(warnings);
+        let mut gateway_rows = Vec::new();
+        for row in &data.rows {
+            if row.local_source {
+                if row.cost_matchable {
+                    if let Some(cost) =
+                        pricing.price(&row.model, row.input, row.output, row.cache_read)
+                    {
+                        data.costs.push(CostGroup {
+                            session: row.session.clone(),
+                            row_ids: vec![row.id.clone()],
+                            cost,
+                            priced: 1,
+                            unpriced: 0,
+                        });
+                    }
+                }
+            } else {
+                gateway_rows.push(row.clone());
             }
-            Err(_) => data.warnings.push("网关地址无效，逐请求费用未读取".into()),
+        }
+        if !gateway_rows.is_empty() {
+            match live::gateway_url(host) {
+                Ok(base) => {
+                    let scope = pricing_scope(&gateway_rows);
+                    let client = live::client(Duration::from_secs(5));
+                    let (costs, warnings) = request_costs(&gateway_rows, &period, |offset| {
+                        read_price_page(&client, &format!("{base}/v1/magpie/usage/requests?period={period}&via=through&limit=500&offset={offset}{scope}"), classify_http)
+                    });
+                    data.costs.extend(costs);
+                    data.warnings.extend(warnings);
+                }
+                Err(_) => data.warnings.push("网关地址无效，逐请求费用未读取".into()),
+            }
         }
     }
     match read_cycles(&path.with_file_name("quota-history.json")) {
@@ -480,7 +528,26 @@ pub fn model_costs_mode(
     ledger_revision: u64,
     classify_http: bool,
 ) -> ModelCostData {
-    let (matched, warnings, fetch_failed) = fetch_cost_matches(&rows, host, date, classify_http);
+    model_costs_with_pricing(
+        rows,
+        &crate::agy::AgyPricing::default(),
+        host,
+        date,
+        ledger_revision,
+        classify_http,
+    )
+}
+
+pub fn model_costs_with_pricing(
+    rows: Vec<usage::UsageDetailRow>,
+    pricing: &crate::agy::AgyPricing,
+    host: &str,
+    date: &str,
+    ledger_revision: u64,
+    classify_http: bool,
+) -> ModelCostData {
+    let (matched, warnings, fetch_failed) =
+        fetch_cost_matches_with_pricing(&rows, pricing, host, date, classify_http);
     let mut result = summarize_model_costs(&rows, &matched, date, warnings);
     result.ledger_revision = ledger_revision;
     result.fetch_failed = fetch_failed;
@@ -555,7 +622,24 @@ pub fn hourly_costs_mode(
     date: &str,
     classify_http: bool,
 ) -> HourlyCostData {
-    let (matched, warnings, fetch_failed) = fetch_cost_matches(&rows, host, date, classify_http);
+    hourly_costs_with_pricing(
+        rows,
+        &crate::agy::AgyPricing::default(),
+        host,
+        date,
+        classify_http,
+    )
+}
+
+pub fn hourly_costs_with_pricing(
+    rows: Vec<usage::UsageDetailRow>,
+    pricing: &crate::agy::AgyPricing,
+    host: &str,
+    date: &str,
+    classify_http: bool,
+) -> HourlyCostData {
+    let (matched, warnings, fetch_failed) =
+        fetch_cost_matches_with_pricing(&rows, pricing, host, date, classify_http);
     let hours = summarize_hourly_costs(&rows, &matched);
     HourlyCostData {
         date: date.into(),
@@ -604,8 +688,9 @@ fn summarize_hourly_costs(
     hours
 }
 
-fn fetch_cost_matches(
+fn fetch_cost_matches_with_pricing(
     rows: &[usage::UsageDetailRow],
+    pricing: &crate::agy::AgyPricing,
     host: &str,
     date: &str,
     classify_http: bool,
@@ -613,19 +698,57 @@ fn fetch_cost_matches(
     if rows.is_empty() {
         return (HashMap::new(), Vec::new(), false);
     }
+    let mut found = HashMap::<String, Option<PricedRequest>>::new();
+    let mut gateway_rows = Vec::new();
+    for row in rows {
+        if row.local_source {
+            let cost = row
+                .cost_matchable
+                .then(|| pricing.price(&row.model, row.input, row.output, row.cache_read))
+                .flatten();
+            found.insert(
+                row.id.clone(),
+                Some(PricedRequest {
+                    t: String::new(),
+                    route_id: None,
+                    status: None,
+                    rid: String::new(),
+                    session: row.session.clone(),
+                    subagent: None,
+                    host: String::new(),
+                    provider: row.provider.clone(),
+                    account: row.account.clone(),
+                    kind: String::new(),
+                    source: String::new(),
+                    input: row.input,
+                    output: row.output,
+                    cache_read: row.cache_read,
+                    priced: cost.is_some(),
+                    cost,
+                }),
+            );
+        } else {
+            gateway_rows.push(row.clone());
+        }
+    }
+    if gateway_rows.is_empty() {
+        return (found, Vec::new(), false);
+    }
     let Ok(base) = live::gateway_url(host) else {
-        return (
-            HashMap::new(),
-            vec!["网关地址无效，逐请求费用未读取".into()],
-            true,
-        );
+        return (found, vec!["网关地址无效，逐请求费用未读取".into()], true);
     };
     let period = format!("{date}..{date}");
-    let scope = pricing_scope(rows);
+    let scope = pricing_scope(&gateway_rows);
     let client = live::client(Duration::from_secs(5));
-    match_request_costs(rows, &period, |offset| {
-        read_price_page(&client, &format!("{base}/v1/magpie/usage/requests?period={period}&via=through&limit=500&offset={offset}{scope}"), classify_http)
-    })
+    let (gateway_found, warnings, fetch_failed) = match_request_costs(
+        &gateway_rows,
+        &period,
+        |offset| {
+            read_price_page(&client, &format!("{base}/v1/magpie/usage/requests?period={period}&via=through&limit=500&offset={offset}{scope}"), classify_http)
+        },
+    );
+    found.extend(gateway_found);
+    (found, warnings, fetch_failed)
 }
 
 fn stamp(value: &str) -> Option<i64> {
@@ -758,6 +881,7 @@ mod tests {
                 tokens: 0,
                 generation_ms: None,
                 cost_matchable: true,
+                local_source: false,
             };
         let account_key = serde_json::to_string(&["vendor", "account"]).unwrap();
         let key_for = |p: &str, a: &str| serde_json::to_string(&[p, a]).unwrap();
@@ -1129,6 +1253,7 @@ mod tests {
             tokens: 0,
             generation_ms: None,
             cost_matchable: true,
+            local_source: false,
         };
         let rows = vec![
             row("zero", "high"),
@@ -1192,6 +1317,7 @@ mod tests {
             tokens: 35,
             generation_ms: None,
             cost_matchable: matchable,
+            local_source: false,
         };
         let zero = price(1, Some(0.0), true);
         let unpriced = price(2, None, false);

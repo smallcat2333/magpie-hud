@@ -4,6 +4,7 @@ mod backdrop;
 mod config;
 mod connection;
 mod desktop_data;
+mod occlusion;
 mod placement;
 mod remote;
 mod single;
@@ -18,7 +19,7 @@ use placement::{constrain, monitor_for_window, PhysicalRect};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
@@ -64,15 +65,158 @@ impl WindowSave {
 struct StartupState {
     snapshot: RouteSnapshot,
     pinned: bool,
+    visible: bool,
     timezone: String,
     #[serde(rename = "serverNow")]
     server_now: String,
 }
 
+/// 窗口可见性协调器：缓存原生 HWND，后台线程纯 Win32 检测遮挡，不阻塞 UI 主线程。
+struct VisibilityState {
+    main: occlusion::VisibilityTracker,
+    details: occlusion::VisibilityTracker,
+    #[cfg(windows)]
+    main_hwnd: isize,
+    #[cfg(windows)]
+    details_hwnd: isize,
+    seq: u64,
+    stop: bool,
+}
+
+struct VisibilityCoordinator {
+    state: Mutex<VisibilityState>,
+    wake: Condvar,
+}
+
+impl VisibilityCoordinator {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(VisibilityState {
+                main: occlusion::VisibilityTracker::new(2),
+                details: occlusion::VisibilityTracker::new(2),
+                #[cfg(windows)]
+                main_hwnd: 0,
+                #[cfg(windows)]
+                details_hwnd: 0,
+                seq: 0,
+                stop: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn register_window(&self, label: &str, window: &WebviewWindow) {
+        #[cfg(windows)]
+        {
+            let raw = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if label == "main" {
+                state.main_hwnd = raw;
+            } else if label == "usage-details" {
+                state.details_hwnd = raw;
+            }
+            state.seq = state.seq.wrapping_add(1);
+            self.wake.notify_all();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (label, window);
+            self.notify();
+        }
+    }
+
+    fn unregister_details(&self) {
+        #[cfg(windows)]
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.details_hwnd = 0;
+            state.seq = state.seq.wrapping_add(1);
+            self.wake.notify_all();
+        }
+        #[cfg(not(windows))]
+        self.notify();
+    }
+
+    fn notify(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.seq = state.seq.wrapping_add(1);
+        self.wake.notify_all();
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stop = true;
+        state.seq = state.seq.wrapping_add(1);
+        self.wake.notify_all();
+    }
+
+    fn sample_and_apply(&self, app: &AppHandle) -> bool {
+        #[cfg(windows)]
+        let (main_raw, details_raw) = {
+            let (m, d) = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                (state.main_hwnd, state.details_hwnd)
+            };
+            (occlusion::probe_hwnd(m), occlusion::probe_hwnd(d))
+        };
+        #[cfg(not(windows))]
+        let (main_raw, details_raw) = (
+            app.get_webview_window("main")
+                .map(|w| occlusion::probe_window(&w))
+                .unwrap_or(occlusion::WindowVisibility::Hidden),
+            app.get_webview_window("usage-details")
+                .map(|w| occlusion::probe_window(&w))
+                .unwrap_or(occlusion::WindowVisibility::Hidden),
+        );
+        let (main_visible, any_visible, both_hidden) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let main_vis = state.main.observe(main_raw);
+            let details_vis = state.details.observe(details_raw);
+            let both_hidden = main_raw == occlusion::WindowVisibility::Hidden
+                && details_raw == occlusion::WindowVisibility::Hidden;
+            (main_vis, main_vis || details_vis, both_hidden)
+        };
+        desktop_data::set_window_visibility(app, main_visible, any_visible);
+        both_hidden
+    }
+}
+
+fn start_visibility_monitor(app: AppHandle) {
+    let coordinator = app.state::<Arc<VisibilityCoordinator>>().inner().clone();
+    std::thread::spawn(move || {
+        loop {
+            let both_hidden = coordinator.sample_and_apply(&app);
+            // 全部隐藏到托盘时每 1.5s 保底检查；显示中每 750ms 检查遮挡，显隐/焦点事件立即唤醒。
+            let wait = if both_hidden {
+                Duration::from_millis(1500)
+            } else {
+                Duration::from_millis(750)
+            };
+            let mut state = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.stop {
+                break;
+            }
+            let start_seq = state.seq;
+            let (next, _) = coordinator
+                .wake
+                .wait_timeout_while(state, wait, |s| !s.stop && s.seq == start_seq)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if state.stop {
+                break;
+            }
+        }
+    });
+}
+
+fn wake_visibility(app: &AppHandle) {
+    app.state::<Arc<VisibilityCoordinator>>().notify();
+}
+
 /// 窗口创建尚未完成时，后续双击等待同一轮创建，避免并发注册相同标签。
 struct DetailsWindowLock(tauri::async_runtime::Mutex<()>);
 
-/// 已有同一路径实例时唤醒其窗口；第二个实例由 main.rs 调用后退出。
+/// 已有运行实例时唤醒其窗口；第二个实例由 main.rs 调用后退出。
 pub use single::raise_existing_instance;
 
 /// 运行独立桌面应用；不修改 Magpie，不开启 HTTP 接口。
@@ -81,10 +225,13 @@ pub fn run() {
         .manage(Arc::new(Mutex::new(Runtime::new())))
         .manage(Mutex::new(details::DetailContext::default()))
         .manage(DetailsWindowLock(tauri::async_runtime::Mutex::new(())))
+        .manage(Arc::new(VisibilityCoordinator::new()))
         .setup(|app| {
             setup_window(app.handle())?;
             setup_tray(app.handle())?;
+            single::start_wake_listener(app.handle().clone(), show_main_window);
             desktop_data::start_source(app.handle().clone());
+            start_visibility_monitor(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -135,6 +282,8 @@ fn setup_window(app: &AppHandle) -> tauri::Result<()> {
     window.unminimize()?;
     // 约束可能改变位置；显示后的稳定矩形才是下次启动应恢复的值。
     let _ = remember_window(app);
+    app.state::<Arc<VisibilityCoordinator>>()
+        .register_window("main", &window);
     let handle = app.clone();
     window.on_window_event(move |event| match event {
         tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
@@ -142,6 +291,7 @@ fn setup_window(app: &AppHandle) -> tauri::Result<()> {
                 if window.is_minimized().unwrap_or(false) {
                     let _ = window.hide();
                     let _ = window.unminimize();
+                    wake_visibility(&handle);
                 } else if let Some(placement) = stable_outer_placement(&window) {
                     let state = handle.state::<Arc<Mutex<Runtime>>>();
                     state
@@ -155,6 +305,10 @@ fn setup_window(app: &AppHandle) -> tauri::Result<()> {
         }
         tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Focused(false) => {
             let _ = remember_window(&handle);
+            wake_visibility(&handle);
+        }
+        tauri::WindowEvent::Focused(true) => {
+            wake_visibility(&handle);
         }
         _ => {}
     });
@@ -223,6 +377,8 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             "exit" => {
                 let _ = remember_details(app);
                 let _ = remember_window(app);
+                single::stop_wake_listener();
+                app.state::<Arc<VisibilityCoordinator>>().stop();
                 desktop_data::stop_source(app);
                 app.exit(0);
             }
@@ -246,11 +402,12 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 /// 提供已缓存的快照，避免页面每次切会话都重读日志。
 #[tauri::command]
 fn startup_state(app: AppHandle) -> StartupState {
-    let (snapshot, timezone, server_clock_offset_ms) = {
+    let (snapshot, visible, timezone, server_clock_offset_ms) = {
         let state = app.state::<Arc<Mutex<Runtime>>>();
         let runtime = state.lock().expect("状态锁损坏");
         (
             runtime.snapshot.clone(),
+            runtime.main_visible,
             runtime.timezone.clone(),
             runtime.server_clock_offset_ms,
         )
@@ -265,6 +422,7 @@ fn startup_state(app: AppHandle) -> StartupState {
     StartupState {
         snapshot,
         pinned,
+        visible,
         timezone,
         server_now,
     }
@@ -292,6 +450,7 @@ async fn open_usage_details(app: AppHandle, context: details::DetailContext) -> 
         }
         window.show().map_err(|e| e.to_string())?;
         window.set_focus().map_err(|e| e.to_string())?;
+        wake_visibility(&app);
     } else {
         let window = tauri::WebviewWindowBuilder::new(
             &app,
@@ -330,6 +489,8 @@ async fn open_usage_details(app: AppHandle, context: details::DetailContext) -> 
         backdrop::apply(&window).map_err(|e| e.to_string())?;
         window.show().map_err(|e| e.to_string())?;
         let _ = remember_details(&app);
+        app.state::<Arc<VisibilityCoordinator>>()
+            .register_window("usage-details", &window);
         let handle = app.clone();
         window.on_window_event(move |event| match event {
             tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
@@ -347,8 +508,15 @@ async fn open_usage_details(app: AppHandle, context: details::DetailContext) -> 
             }
             tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Focused(false) => {
                 let _ = remember_details(&handle);
+                wake_visibility(&handle);
             }
-            tauri::WindowEvent::Destroyed => desktop_data::clear_local_detail_cache(&handle),
+            tauri::WindowEvent::Focused(true) => wake_visibility(&handle),
+            tauri::WindowEvent::Destroyed => {
+                desktop_data::clear_local_detail_cache(&handle);
+                handle
+                    .state::<Arc<VisibilityCoordinator>>()
+                    .unregister_details();
+            }
             _ => {}
         });
     }
@@ -557,6 +725,7 @@ fn reset_window_position(app: AppHandle) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     constrain_current(&window).map_err(|error| error.to_string())?;
     remember_window(&app).map_err(|error| error.to_string())?;
+    wake_visibility(&app);
     window.set_focus().map_err(|error| error.to_string())
 }
 
@@ -671,6 +840,8 @@ fn hide_window(app: AppHandle) -> Result<(), String> {
 fn close_window(app: AppHandle) {
     let _ = remember_details(&app);
     let _ = remember_window(&app);
+    single::stop_wake_listener();
+    app.state::<Arc<VisibilityCoordinator>>().stop();
     desktop_data::stop_source(&app);
     app.exit(0);
 }
@@ -684,6 +855,7 @@ fn show_main_window(app: &AppHandle) {
     let _ = constrain_current(&window);
     let _ = window.show();
     let _ = window.set_focus();
+    wake_visibility(app);
 }
 
 /// 隐藏前保存最后的正常矩形，避免托盘恢复时回到哨兵位置。
@@ -692,6 +864,7 @@ fn hide_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }
+    wake_visibility(app);
 }
 
 /// 250ms 合并写盘；正常矩形已由窗口事件缓存，写盘线程不再查询窗口。

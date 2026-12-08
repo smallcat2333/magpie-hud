@@ -86,6 +86,8 @@ pub struct Telemetry {
     pub quota_error: Option<String>,
     pub usage: Option<Usage>,
     pub cost_error: Option<String>,
+    pub local_costs: crate::agy::LocalCostSummary,
+    pub has_gateway_records: bool,
     hourly: crate::hourly::HourlyCosts,
 }
 
@@ -133,26 +135,37 @@ impl Telemetry {
         view.quotas = self.quotas.clone();
         view.quota_error = self.quota_error.clone();
         view.cost_error = self.cost_error.clone();
-        let Some(usage) = &self.usage else { return };
-        // 跨日时不能把昨天缓存的金额盖到今天；费用由下一次独立轮询补齐。
-        let day = chrono::DateTime::parse_from_rfc3339(&usage.since)
-            .ok()
-            .map(|time| time.with_timezone(&chrono::Local).date_naive().to_string());
-        if day.as_deref() != Some(&view.date) {
-            view.cost_error = Some("等待 Magpie 当日费用刷新".into());
-            return;
-        }
-        fill_cost(&mut view.daily, usage.calls, usage.cost, usage.unpriced);
-        self.hourly.apply(view, usage);
-        for session in &mut view.sessions {
-            let mut matches = usage.sessions.iter().filter(|cost| cost.id == session.id);
-            if let Some(cost) = matches.next() {
-                if matches.next().is_none() {
-                    fill_cost(&mut session.daily, cost.calls, cost.cost, cost.unpriced);
+        let mut gateway_applied = false;
+        if let Some(usage) = &self.usage {
+            // 跨日时不能把昨天缓存的金额盖到今天；费用由下一次独立轮询补齐。
+            let day = chrono::DateTime::parse_from_rfc3339(&usage.since)
+                .ok()
+                .map(|time| time.with_timezone(&chrono::Local).date_naive().to_string());
+            if day.as_deref() != Some(&view.date) {
+                view.cost_error = Some("等待 Magpie 当日费用刷新".into());
+            } else {
+                fill_cost(&mut view.daily, usage.calls, usage.cost, usage.unpriced);
+                self.hourly.apply(view, usage);
+                for session in &mut view.sessions {
+                    let mut matches = usage.sessions.iter().filter(|cost| cost.id == session.id);
+                    if let Some(cost) = matches.next() {
+                        if matches.next().is_none() {
+                            fill_cost(&mut session.daily, cost.calls, cost.cost, cost.unpriced);
+                        }
+                    }
                 }
+                apply_agent_usage(&mut view.agent_stats, usage);
+                gateway_applied = true;
             }
         }
-        apply_agent_usage(&mut view.agent_stats, usage);
+        if !self.local_costs.is_empty() {
+            apply_local_snapshot_costs(
+                view,
+                &self.local_costs,
+                gateway_applied,
+                self.has_gateway_records,
+            );
+        }
     }
 }
 
@@ -258,6 +271,200 @@ pub fn apply_history_usage(
     apply_day_usage(daily, day, expected_period, usage)?;
     apply_agent_usage(groups, usage);
     Ok(())
+}
+
+fn merge_local_totals(
+    stats: &mut crate::usage::DailyStats,
+    cost: f64,
+    priced: u64,
+    unpriced: u64,
+    base_present: bool,
+) {
+    if !cost.is_finite() || cost < 0.0 {
+        return;
+    }
+    if base_present {
+        let total_priced = stats.priced_requests.saturating_add(priced);
+        let total_unpriced = stats.unpriced_requests.saturating_add(unpriced);
+        let total_cost = stats.cost.unwrap_or(0.0) + cost;
+        stats.priced_requests = total_priced;
+        stats.unpriced_requests = total_unpriced;
+        stats.cost = (total_priced > 0 || (total_unpriced == 0 && stats.cost.is_some()))
+            .then_some(total_cost);
+        stats.cost_per_call = (total_priced > 0).then_some(total_cost / total_priced as f64);
+    } else {
+        stats.priced_requests = priced;
+        stats.unpriced_requests = unpriced;
+        stats.cost = (priced > 0).then_some(cost);
+        stats.cost_per_call = (priced > 0).then_some(cost / priced as f64);
+    }
+}
+
+fn merge_local_hourly(
+    stats: &mut crate::usage::DailyStats,
+    h_calls: &[u64; 24],
+    h_cost: &[f64; 24],
+    h_priced: &[u64; 24],
+    h_unpriced: &[u64; 24],
+    base_present: bool,
+) {
+    for h in 0..24 {
+        if h_calls[h] == 0 {
+            continue;
+        }
+        let bucket = &mut stats.hourly[h];
+        if h_priced[h] > 0 {
+            let next = if base_present {
+                bucket.cost.unwrap_or(0.0) + h_cost[h]
+            } else {
+                h_cost[h]
+            };
+            bucket.cost = Some(next);
+            bucket.cost_partial |= h_unpriced[h] > 0;
+        } else if h_unpriced[h] > 0 {
+            bucket.cost_partial = true;
+        }
+    }
+}
+
+fn apply_local_snapshot_costs(
+    view: &mut RouteSnapshot,
+    local: &crate::agy::LocalCostSummary,
+    gateway_applied: bool,
+    has_gateway_records: bool,
+) {
+    for session in &mut view.sessions {
+        if let Some(scope) = local.sessions.get(&session.id) {
+            let base_present = session.daily.cost.is_some();
+            merge_local_totals(
+                &mut session.daily,
+                scope.cost,
+                scope.priced,
+                scope.unpriced,
+                base_present,
+            );
+            merge_local_hourly(
+                &mut session.daily,
+                &scope.hourly_calls,
+                &scope.hourly_cost,
+                &scope.hourly_priced,
+                &scope.hourly_unpriced,
+                base_present,
+            );
+        }
+    }
+    apply_local_agent_costs(&mut view.agent_stats, local);
+    if gateway_applied {
+        merge_local_totals(
+            &mut view.daily,
+            local.total_cost,
+            local.total_priced,
+            local.total_unpriced,
+            true,
+        );
+        merge_local_hourly(
+            &mut view.daily,
+            &local.hourly_calls,
+            &local.hourly_cost,
+            &local.hourly_priced,
+            &local.hourly_unpriced,
+            true,
+        );
+    } else if !has_gateway_records {
+        merge_local_totals(
+            &mut view.daily,
+            local.total_cost,
+            local.total_priced,
+            local.total_unpriced,
+            false,
+        );
+        merge_local_hourly(
+            &mut view.daily,
+            &local.hourly_calls,
+            &local.hourly_cost,
+            &local.hourly_priced,
+            &local.hourly_unpriced,
+            false,
+        );
+        view.cost_error = None;
+    }
+}
+
+fn apply_local_agent_costs(groups: &mut [AgentStats], local: &crate::agy::LocalCostSummary) {
+    for group in groups {
+        if !group.caller_key_id.is_empty() || !group.caller_key_name.is_empty() {
+            continue;
+        }
+        if let Some(scope) = local.agents.get(&group.agent) {
+            let base_present = group.daily.cost.is_some();
+            merge_local_totals(
+                &mut group.daily,
+                scope.cost,
+                scope.priced,
+                scope.unpriced,
+                base_present,
+            );
+            merge_local_hourly(
+                &mut group.daily,
+                &scope.hourly_calls,
+                &scope.hourly_cost,
+                &scope.hourly_priced,
+                &scope.hourly_unpriced,
+                base_present,
+            );
+        }
+    }
+}
+
+/// 历史单日统计合并本地（AGY）定价费用。
+pub fn apply_local_history_costs(
+    daily: &mut crate::usage::DailyStats,
+    groups: &mut [AgentStats],
+    local: &crate::agy::LocalCostSummary,
+    gateway_applied: bool,
+    has_gateway_records: bool,
+) -> bool {
+    if local.is_empty() {
+        return false;
+    }
+    apply_local_agent_costs(groups, local);
+    if gateway_applied {
+        merge_local_totals(
+            daily,
+            local.total_cost,
+            local.total_priced,
+            local.total_unpriced,
+            true,
+        );
+        merge_local_hourly(
+            daily,
+            &local.hourly_calls,
+            &local.hourly_cost,
+            &local.hourly_priced,
+            &local.hourly_unpriced,
+            true,
+        );
+        false
+    } else if !has_gateway_records {
+        merge_local_totals(
+            daily,
+            local.total_cost,
+            local.total_priced,
+            local.total_unpriced,
+            false,
+        );
+        merge_local_hourly(
+            daily,
+            &local.hourly_calls,
+            &local.hourly_cost,
+            &local.hourly_priced,
+            &local.hourly_unpriced,
+            false,
+        );
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -375,5 +582,32 @@ mod tests {
         let mut rejected = crate::usage::DailyStats::default();
         assert!(apply_day_usage(&mut rejected, day, &period, &fallback).is_err());
         assert_eq!(rejected.cost, None);
+    }
+
+    #[test]
+    fn telemetry_merges_gateway_usage_with_local_agy_costs() {
+        let now = chrono::Local::now();
+        let mut local = crate::agy::LocalCostSummary::default();
+        local.record("agy-s1", crate::agy::AGENT_DESKTOP, 10, Some(3.0));
+        local.record("agy-s2", crate::agy::AGENT_CLI, 10, None);
+        let telemetry = Telemetry {
+            usage: Some(Usage {
+                since: now.to_rfc3339(),
+                calls: 2,
+                cost: 1.0,
+                unpriced: 0,
+                ..Default::default()
+            }),
+            local_costs: local,
+            has_gateway_records: true,
+            ..Default::default()
+        };
+        let mut view = UsageLedger::new(now.date_naive()).snapshot("h", "ready", None);
+        telemetry.apply(&mut view);
+        assert_eq!(view.daily.cost, Some(4.0));
+        assert_eq!(view.daily.priced_requests, 3);
+        assert_eq!(view.daily.unpriced_requests, 1);
+        assert_eq!(view.daily.hourly[10].cost, Some(3.0));
+        assert!(view.daily.hourly[10].cost_partial);
     }
 }

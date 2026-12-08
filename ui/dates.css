@@ -13,8 +13,8 @@
 .stats-date-status{margin:0 0 5px;font-size:10px;line-height:15px;color:var(--muted);overflow-wrap:anywhere}
 .stats-date-status-row{display:flex;align-items:start;gap:4px;min-width:0}
 .stats-date-status-row #stats-retry{flex:none;padding:0;border:0;background:transparent;color:var(--ink);font-size:10px;line-height:15px;text-decoration:underline}
-.hud[data-stats-loading="true"] .daily dl,.hud[data-stats-loading="true"] #hourly-chart{opacity:.45}
-.hud[data-stats-unavailable="true"] .daily dl,.hud[data-stats-unavailable="true"] #hourly-chart{visibility:hidden}
+.hud[data-stats-loading="true"] .daily dl,.hud[data-stats-loading="true"] #hourly-chart,.hud[data-stats-loading="true"] #model-usage-plot{opacity:.45}
+.hud[data-stats-unavailable="true"] .daily dl,.hud[data-stats-unavailable="true"] #hourly-chart,.hud[data-stats-unavailable="true"] #model-usage-plot{visibility:hidden}
 .hud[data-stats-history="true"] .quota-heading{display:flex}
 .stats-live-label{display:none;font-size:10px;color:var(--muted);line-height:14px}
 .hud[data-stats-history="true"] .stats-live-label{display:block}
