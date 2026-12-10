@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const FIRST_RESPONSE_WAIT_MS: u64 = 15_000;
+const LIVE_RATE_INTERVAL_MS: i64 = 1_000;
 
 #[derive(Default, Deserialize)]
 pub struct TraceUpdate {
@@ -38,6 +39,12 @@ pub struct LiveRoute {
     pub done: bool,
     #[serde(default, rename = "firstText")]
     pub first_text: Option<u64>,
+    /// 网关估算的累计输出 Token；正文尚未到达时为空。
+    #[serde(default, rename = "estTok")]
+    pub est_tok: Option<u64>,
+    /// 网关时钟下最近一段正文的 Unix 毫秒时间戳。
+    #[serde(default, rename = "contentAt")]
+    pub content_at: Option<i64>,
     #[serde(default)]
     pub kind: String,
 
@@ -343,12 +350,53 @@ pub struct DecisionView {
 
 const TURN_HISTORY_CAP: usize = 8192;
 
+#[derive(Clone, Copy)]
+struct OutputSample {
+    content_at: i64,
+    est_tok: u64,
+}
+
+struct LiveOutputRate {
+    first: OutputSample,
+    latest: OutputSample,
+    published_at: i64,
+    published_rate: Option<f64>,
+}
+
+impl LiveOutputRate {
+    fn new(sample: OutputSample) -> Self {
+        Self {
+            first: sample,
+            latest: sample,
+            published_at: sample.content_at,
+            published_rate: None,
+        }
+    }
+
+    fn observe(&mut self, sample: OutputSample) {
+        if sample.est_tok < self.latest.est_tok {
+            *self = Self::new(sample);
+            return;
+        }
+        self.latest = sample;
+        if sample.content_at.saturating_sub(self.published_at) < LIVE_RATE_INTERVAL_MS
+            || sample.est_tok <= self.first.est_tok
+        {
+            return;
+        }
+        let span = sample.content_at.abs_diff(self.first.content_at);
+        let rate = (sample.est_tok - self.first.est_tok) as f64 * 1000.0 / span as f64;
+        self.published_at = sample.content_at;
+        self.published_rate =
+            (rate <= crate::usage::MAX_TRUSTED_TPS).then(|| (rate * 10.0).round() / 10.0);
+    }
+}
 #[derive(Default)]
 pub struct LiveState {
     pub seq: i64,
     pid: u32,
     routes: BTreeMap<i64, LiveRoute>,
-
+    output_rates: HashMap<i64, LiveOutputRate>,
     auxiliary_sessions: HashSet<String>,
 
     turn_history: BTreeMap<i64, TurnRecord>,
@@ -358,6 +406,10 @@ pub struct LiveState {
     pub aliases: HashMap<String, String>,
 
     pub child_labels: HashMap<(String, String), String>,
+    /// Antigravity Desktop / CLI 的本地标题、子标签和运行中会话。
+    pub agy_names: HashMap<String, String>,
+    pub agy_child_labels: HashMap<String, String>,
+    pub agy_running: Vec<crate::agy::AgyRunningSession>,
     pub error: Option<String>,
 }
 
@@ -365,6 +417,7 @@ impl LiveState {
     pub fn update(&mut self, update: TraceUpdate) {
         if self.pid != update.pid || update.seq < self.seq {
             self.routes.clear();
+            self.output_rates.clear();
             self.turn_history.clear();
 
             if self.pid != 0 {
@@ -375,11 +428,13 @@ impl LiveState {
         self.seq = update.seq;
         let ids: HashSet<_> = update.ids.into_iter().collect();
         self.routes.retain(|id, _| ids.contains(id));
+        self.output_rates.retain(|id, _| ids.contains(id));
         for route in update.routes {
             if desktop_auxiliary(&route) && !route.session.is_empty() {
                 self.auxiliary_sessions.insert(route.session.clone());
             }
             self.remember_turn(&route);
+            self.sample_output(&route);
             self.routes.insert(route.id, route);
         }
         while self.turn_history.len() > TURN_HISTORY_CAP {
@@ -387,6 +442,34 @@ impl LiveState {
         }
     }
 
+    fn sample_output(&mut self, route: &LiveRoute) {
+        if route.done {
+            self.output_rates.remove(&route.id);
+            return;
+        }
+        let (Some(content_at), Some(est_tok)) = (route.content_at, route.est_tok) else {
+            return;
+        };
+        if self
+            .output_rates
+            .get(&route.id)
+            .is_some_and(|rate| content_at < rate.latest.content_at)
+        {
+            return;
+        }
+        if est_tok == 0 {
+            self.output_rates.remove(&route.id);
+            return;
+        }
+        let sample = OutputSample {
+            content_at,
+            est_tok,
+        };
+        self.output_rates
+            .entry(route.id)
+            .or_insert_with(|| LiveOutputRate::new(sample))
+            .observe(sample);
+    }
     fn remember_turn(&mut self, route: &LiveRoute) {
         if !route.kind.is_empty() || desktop_auxiliary(route) {
             return;
@@ -605,10 +688,28 @@ impl LiveState {
             } else {
                 previous_metrics.get(session_id).copied()
             };
+            let in_progress = route.filter(|r| !r.done);
+            let live_output_tokens = in_progress.and_then(|r| r.est_tok);
+            let live_tokens_per_second = in_progress
+                .filter(|r| r.content_at.is_some() && live_output_tokens.is_some())
+                .and_then(|r| self.output_rates.get(&r.id))
+                .and_then(|rate| rate.published_rate);
             let second = Note {
                 time: time.clone(),
                 kind: "统计".into(),
-                text: if child.is_some() {
+                text: if live_tokens_per_second.is_some() {
+                    let scope = if child.is_some() {
+                        "该子 Agent 的"
+                    } else {
+                        "该会话的"
+                    };
+                    let tokens = if previous.is_some() {
+                        "Token 为上轮已完成请求"
+                    } else {
+                        "暂无上轮 Token 记录"
+                    };
+                    format!("{scope} TPS 为本轮实时估算（网关按已输出 Token 推算），{tokens}；本轮结束后更新为精确值，当日统计仅含已完成请求")
+                } else if child.is_some() {
                     if previous.is_some() {
                         "卡片数值为该子 Agent 上轮已完成请求；本轮结束后更新，当日统计仅含已完成请求".into()
                     } else {
@@ -640,6 +741,8 @@ impl LiveState {
                 route_id: (active.route > 0).then_some(active.route),
                 tokens: previous.and_then(|(tokens, _)| tokens),
                 tokens_per_second: previous.and_then(|(_, speed)| speed),
+                live_tokens_per_second,
+                live_output_tokens,
                 metrics_are_previous: previous.is_some(),
                 subagent_id: child.map(str::to_owned),
                 subagent_label: child.map(|id| self.child_label(session_id, id)),
@@ -717,6 +820,148 @@ impl LiveState {
                     daily: DailyStats::default(),
                     caller_key_id,
                     caller_key_name,
+                    via: String::new(),
+                });
+            }
+        }
+        for agy in &self.agy_running {
+            let session_id = agy.root_session_id.as_str();
+            if session_id.is_empty() {
+                continue;
+            }
+            let child = agy.subagent_id.as_deref().filter(|id| !id.is_empty());
+            let label = if !agy.title.is_empty() {
+                agy.title.clone()
+            } else {
+                self.name(session_id)
+            };
+            let model = if !agy.model.is_empty() {
+                agy.model.clone()
+            } else {
+                "Antigravity".into()
+            };
+            let effort = if !agy.effort.is_empty() {
+                agy.effort.clone()
+            } else {
+                "运行中".into()
+            };
+            let time = crate::agy::format_running_time(agy.started_ms);
+            let detail = "Antigravity 运行中 · 完成后更新 TPS";
+            // 不把墙钟秒数拼入 note.text，避免 500ms 轮询无意义触发全量快照重绘。
+            let note = Note {
+                time: time.clone(),
+                kind: "进行中".into(),
+                text: format!("{label} · {} ({model}) · {effort} · {detail}", agy.agent),
+            };
+            let previous = if let Some(child_id) = child {
+                child_metrics
+                    .get(&(session_id.to_owned(), child_id.to_owned()))
+                    .copied()
+            } else {
+                previous_metrics.get(session_id).copied()
+            };
+            let second = Note {
+                time: time.clone(),
+                kind: "统计".into(),
+                text: if previous.is_some() {
+                    "卡片数值为上轮已完成步骤；本步完成后事后更新 Token 与 TPS".into()
+                } else {
+                    "Antigravity 正在处理；本步完成后更新 Token 与 TPS".into()
+                },
+            };
+            let card = RouteCard {
+                id: format!("agy-live-{}", agy.conversation_id),
+                session_id: session_id.into(),
+                history_session: None,
+                session_label: label.clone(),
+                account: agy.agent.clone(),
+                model: model.clone(),
+                provider: crate::agy::PROVIDER.into(),
+                effort,
+                state: "running".into(),
+                detail: detail.into(),
+                error: None,
+                time,
+                current: true,
+                route_id: None,
+                tokens: previous.and_then(|(tokens, _)| tokens),
+                tokens_per_second: previous.and_then(|(_, speed)| speed),
+                live_tokens_per_second: None,
+                live_output_tokens: None,
+                metrics_are_previous: previous.is_some(),
+                subagent_id: child.map(str::to_owned),
+                subagent_label: child.map(|id| {
+                    agy.child_label
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| self.child_label(session_id, id))
+                }),
+                route_groups: Vec::new(),
+                served: None,
+                updated_at: Some(agy.updated_at.clone()),
+                note: note.clone(),
+            };
+            if child.is_some() {
+                child_sessions.insert(session_id.to_owned());
+                if let Some(session) = view.sessions.iter_mut().find(|s| s.id == session_id) {
+                    if let Some(existing) = session
+                        .subagents
+                        .iter_mut()
+                        .find(|item| item.subagent_id == card.subagent_id)
+                    {
+                        *existing = card;
+                    } else {
+                        session.subagents.push(card);
+                    }
+                } else {
+                    view.sessions.push(SessionView {
+                        id: session_id.into(),
+                        label,
+                        timestamp_ms: agy.started_ms,
+                        latest_sequence: 0,
+                        agent: agy.agent.clone(),
+                        request: String::new(),
+                        routes: Vec::new(),
+                        subagents: vec![card],
+                        completed_subagents: Vec::new(),
+                        subagent_history: HashMap::new(),
+                        quota_routes: Vec::new(),
+                        notes: [note, second],
+                        daily: DailyStats::default(),
+                        caller_key_id: String::new(),
+                        caller_key_name: String::new(),
+                        via: String::new(),
+                    });
+                }
+                continue;
+            }
+            if let Some(session) = view.sessions.iter_mut().find(|s| s.id == session_id) {
+                if active_sessions.insert(session_id.to_owned()) {
+                    session.routes.clear();
+                    session.agent = agy.agent.clone();
+                    session.request = model;
+                    session.notes = [note, second];
+                }
+                session.routes.insert(0, card);
+            } else {
+                active_sessions.insert(session_id.to_owned());
+                view.sessions.push(SessionView {
+                    id: session_id.into(),
+                    label,
+                    timestamp_ms: agy.started_ms,
+                    latest_sequence: 0,
+                    agent: agy.agent.clone(),
+                    request: model,
+                    routes: vec![card],
+                    subagents: Vec::new(),
+                    completed_subagents: Vec::new(),
+                    subagent_history: HashMap::new(),
+                    quota_routes: Vec::new(),
+                    notes: [note, second],
+                    daily: DailyStats::default(),
+                    caller_key_id: String::new(),
+                    caller_key_name: String::new(),
                     via: String::new(),
                 });
             }
@@ -1070,6 +1315,11 @@ impl LiveState {
         if self.aliases.is_empty() {
             return;
         }
+        for request in &mut view.recent_requests {
+            if let Some(canonical) = self.aliases.get(&request.session) {
+                request.session.clone_from(canonical);
+            }
+        }
         let mut folded: Vec<crate::usage::ModelUsage> = Vec::new();
         let mut index =
             HashMap::<(String, String, String, String, String, String, String), usize>::new();
@@ -1093,6 +1343,25 @@ impl LiveState {
                     .saturating_add(row.output_tokens);
                 folded[existing].generation_ms += row.generation_ms;
                 folded[existing].speed_samples += row.speed_samples;
+                folded[existing].cache_read_tokens = folded[existing]
+                    .cache_read_tokens
+                    .saturating_add(row.cache_read_tokens);
+                folded[existing].cache_denominator_tokens = folded[existing]
+                    .cache_denominator_tokens
+                    .saturating_add(row.cache_denominator_tokens);
+                folded[existing].task_count += row.task_count;
+                folded[existing].task_duration_ms += row.task_duration_ms;
+                folded[existing].task_duration_samples += row.task_duration_samples;
+                folded[existing].task_model_ms += row.task_model_ms;
+                folded[existing]
+                    .speed_tps_x10
+                    .extend_from_slice(&row.speed_tps_x10);
+                folded[existing]
+                    .task_durations
+                    .extend_from_slice(&row.task_durations);
+                folded[existing]
+                    .task_model_durations
+                    .extend_from_slice(&row.task_model_durations);
             } else {
                 index.insert(key, folded.len());
                 folded.push(crate::usage::ModelUsage { session, ..row });
@@ -1102,18 +1371,23 @@ impl LiveState {
     }
 
     fn name(&self, id: &str) -> String {
-        self.names.get(id).cloned().unwrap_or_else(|| {
-            if id.is_empty() {
-                "未标记会话".into()
-            } else {
-                "未命名会话".into()
-            }
-        })
+        self.names
+            .get(id)
+            .or_else(|| self.agy_names.get(id))
+            .cloned()
+            .unwrap_or_else(|| {
+                if id.is_empty() {
+                    "未标记会话".into()
+                } else {
+                    "未命名会话".into()
+                }
+            })
     }
 
     fn child_label(&self, session: &str, child: &str) -> String {
         self.child_labels
             .get(&(session.to_owned(), child.to_owned()))
+            .or_else(|| self.agy_child_labels.get(child))
             .cloned()
             .filter(|label| !label.is_empty())
             .unwrap_or_else(|| fallback_child_label(child))
@@ -2147,11 +2421,15 @@ struct CliTitleCursor {
     len: u64,
     offset: u64,
     title: Option<String>,
+    incomplete_scan: bool,
 }
 
 #[derive(Default)]
 pub struct CliTitles {
     files: HashMap<PathBuf, CliTitleCursor>,
+    /// 按项目目录缓存 mtime -> (session_id -> jsonl 路径)，避免每次做 projects × sessions 笛卡尔积 stat。
+    dir_index: HashMap<PathBuf, (Option<std::time::SystemTime>, HashMap<String, PathBuf>)>,
+    pending_catchup: bool,
 }
 
 impl CliTitles {
@@ -2162,13 +2440,55 @@ impl CliTitles {
         self.scan_root(&home.join("projects"), wanted)
     }
 
+    pub fn catching_up(&self) -> bool {
+        self.pending_catchup
+    }
+
     pub fn scan_root(&mut self, root: &Path, wanted: &HashSet<String>) -> HashMap<String, String> {
+        // 单轮最多扫描 16MB，避免启动瞬间同时读完数百 MB Claude 会话日志打满 CPU/磁盘。
+        const SCAN_BUDGET: u64 = 16 * 1024 * 1024;
+        let mut budget = SCAN_BUDGET;
+        let mut pending = false;
         let mut found = HashSet::new();
         let mut result = HashMap::new();
-        for project in directories(root) {
+        let project_dirs = directories(root);
+        let project_set: HashSet<PathBuf> = project_dirs.iter().cloned().collect();
+        self.dir_index.retain(|dir, _| project_set.contains(dir));
+        for project in &project_dirs {
+            let dir_mtime = fs::metadata(project).ok().and_then(|m| m.modified().ok());
+            let needs_reindex = self
+                .dir_index
+                .get(project)
+                .is_none_or(|(cached_mtime, _)| *cached_mtime != dir_mtime || dir_mtime.is_none());
+            if needs_reindex {
+                let mut entries_map = HashMap::new();
+                if let Ok(entries) = fs::read_dir(project) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let Some(name_str) = name.to_str() else {
+                            continue;
+                        };
+                        let Some(id) = name_str.strip_suffix(".jsonl") else {
+                            continue;
+                        };
+                        if safe_session_id(id) {
+                            entries_map.insert(id.to_owned(), entry.path());
+                        }
+                    }
+                }
+                self.dir_index
+                    .insert(project.clone(), (dir_mtime, entries_map));
+            }
+        }
+        for project in &project_dirs {
+            let Some((_, entries_map)) = self.dir_index.get(project) else {
+                continue;
+            };
             for id in wanted.iter().filter(|id| safe_session_id(id)) {
-                let path = project.join(format!("{id}.jsonl"));
-                let Ok(meta) = fs::metadata(&path) else {
+                let Some(path) = entries_map.get(id.as_str()) else {
+                    continue;
+                };
+                let Ok(meta) = fs::metadata(path) else {
                     continue;
                 };
                 if !meta.is_file() {
@@ -2176,13 +2496,34 @@ impl CliTitles {
                 }
                 found.insert(path.clone());
                 let cursor = self.files.entry(path.clone()).or_default();
-                if cursor.modified != meta.modified().ok() || cursor.len != meta.len() {
-                    if meta.len() <= cursor.len {
+                let modified = meta.modified().ok();
+                let file_len = meta.len();
+                let needs_read =
+                    cursor.incomplete_scan || cursor.modified != modified || cursor.len != file_len;
+                if needs_read {
+                    if file_len < cursor.offset
+                        || (!cursor.incomplete_scan
+                            && cursor.modified != modified
+                            && file_len <= cursor.len)
+                    {
                         *cursor = CliTitleCursor::default();
                     }
-                    if read_cli_titles(&path, id, cursor).is_ok() {
-                        cursor.modified = meta.modified().ok();
-                        cursor.len = meta.len();
+                    if budget > 0 {
+                        if let Ok((read_bytes, finished)) =
+                            read_cli_titles(path, id, cursor, budget)
+                        {
+                            budget = budget.saturating_sub(read_bytes);
+                            cursor.incomplete_scan = !finished;
+                            if finished {
+                                cursor.modified = modified;
+                                cursor.len = file_len;
+                            } else {
+                                pending = true;
+                            }
+                        }
+                    } else {
+                        cursor.incomplete_scan = true;
+                        pending = true;
                     }
                 }
                 if let Some(title) = &cursor.title {
@@ -2191,6 +2532,7 @@ impl CliTitles {
             }
         }
         self.files.retain(|path, _| found.contains(path));
+        self.pending_catchup = pending;
         result
             .into_iter()
             .filter(|(_, (_, title))| !title.is_empty())
@@ -2199,15 +2541,42 @@ impl CliTitles {
     }
 }
 
-fn read_cli_titles(path: &Path, id: &str, cursor: &mut CliTitleCursor) -> std::io::Result<()> {
+fn contains_custom_title(haystack: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"\"custom-title\"";
+    if haystack.len() < NEEDLE.len() {
+        return false;
+    }
+    let mut i = 0;
+    let limit = haystack.len() - NEEDLE.len();
+    while i <= limit {
+        let Some(offset) = haystack[i..=limit].iter().position(|&b| b == b'"') else {
+            return false;
+        };
+        let pos = i + offset;
+        if haystack[pos..].starts_with(NEEDLE) {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+fn read_cli_titles(
+    path: &Path,
+    id: &str,
+    cursor: &mut CliTitleCursor,
+    max_bytes: u64,
+) -> std::io::Result<(u64, bool)> {
     use std::io::{BufRead, Seek, SeekFrom};
     const MAX_TITLE_LINE: usize = 16 * 1024;
     let mut file = fs::File::open(path)?;
     file.seek(SeekFrom::Start(cursor.offset))?;
-    let mut reader = std::io::BufReader::new(file);
+    let mut reader = std::io::BufReader::with_capacity(256 * 1024, file);
     let mut line = Vec::new();
     let mut oversized = false;
     let mut position = cursor.offset;
+    let mut read_total = 0u64;
+    let mut finished = true;
     loop {
         let bytes = reader.fill_buf()?;
         if bytes.is_empty() {
@@ -2224,13 +2593,10 @@ fn read_cli_titles(path: &Path, id: &str, cursor: &mut CliTitleCursor) -> std::i
             }
         }
         position += count as u64;
+        read_total += count as u64;
         reader.consume(count);
         if end.is_some() {
-            if !oversized
-                && line
-                    .windows(b"\"custom-title\"".len())
-                    .any(|part| part == b"\"custom-title\"")
-            {
+            if !oversized && contains_custom_title(&line) {
                 if let Ok(row) = serde_json::from_slice::<CliTitleRow>(&line) {
                     if row.kind == "custom-title" && row.session_id == id {
                         let title: String = row
@@ -2248,9 +2614,13 @@ fn read_cli_titles(path: &Path, id: &str, cursor: &mut CliTitleCursor) -> std::i
             cursor.offset = position;
             line.clear();
             oversized = false;
+            if read_total >= max_bytes {
+                finished = false;
+                break;
+            }
         }
     }
-    Ok(())
+    Ok((read_total, finished))
 }
 
 #[derive(Default)]
@@ -2722,6 +3092,256 @@ mod tests {
         assert!(finished.sessions.is_empty());
     }
 
+    fn output_sample_route(content_at: i64, est_tok: u64) -> LiveRoute {
+        LiveRoute {
+            id: 10,
+            session: "alpha".into(),
+            content_at: Some(content_at),
+            est_tok: Some(est_tok),
+            ..Default::default()
+        }
+    }
+
+    fn update_output_sample(live: &mut LiveState, content_at: i64, est_tok: u64) {
+        live.update(TraceUpdate {
+            pid: 1,
+            seq: live.seq + 1,
+            ids: vec![10],
+            routes: vec![output_sample_route(content_at, est_tok)],
+        });
+    }
+
+    #[test]
+    fn live_tps_uses_first_positive_sample_and_throttles_publication() {
+        let now = Local::now();
+        let ledger = UsageLedger::new(now.date_naive());
+        let mut live = LiveState::default();
+        live.activity.active.push(Active {
+            id: 1,
+            route: 10,
+            session: "alpha".into(),
+            started: now.to_rfc3339(),
+            phase: "upstream".into(),
+            ..Default::default()
+        });
+        for (content_at, est_tok, expected) in [
+            (900, 0, None),
+            (1000, 100, None),
+            (1400, 110, None),
+            (1999, 130, None),
+            (2080, 137, Some(34.3)),
+            (3079, 220, Some(34.3)),
+            (3080, 227, Some(61.1)),
+        ] {
+            update_output_sample(&mut live, content_at, est_tok);
+            let mut view = ledger.snapshot("h", "ready", None);
+            live.apply(&mut view);
+            let card = &view.sessions[0].routes[0];
+            assert_eq!(card.live_tokens_per_second, expected, "{content_at}");
+            assert_eq!(card.live_output_tokens, Some(est_tok));
+            assert_eq!(view.daily.requests, 0);
+        }
+    }
+
+    #[test]
+    fn live_tps_ignores_backwards_time_and_resets_after_token_decrease() {
+        let mut live = LiveState::default();
+        for (content_at, est_tok, expected) in [
+            (1000, 100, None),
+            (2000, 100, None),
+            (2100, 210, Some(100.0)),
+            (2099, 300, Some(100.0)),
+            (3100, 250, Some(71.4)),
+            (3500, 20, None),
+            (4499, 55, None),
+            (4500, 60, Some(40.0)),
+        ] {
+            update_output_sample(&mut live, content_at, est_tok);
+            assert_eq!(
+                live.output_rates[&10].published_rate, expected,
+                "{content_at}"
+            );
+        }
+        update_output_sample(&mut live, 5000, 0);
+        assert!(live.output_rates.is_empty());
+        update_output_sample(&mut live, 6500, 200);
+        assert_eq!(live.output_rates[&10].published_rate, None);
+    }
+
+    #[test]
+    fn live_tps_clears_on_completion_eviction_pid_change_and_seq_rollback() {
+        let done = LiveRoute {
+            done: true,
+            ..output_sample_route(3000, 300)
+        };
+        for (cause, update) in [
+            (
+                "done",
+                TraceUpdate {
+                    pid: 1,
+                    seq: 3,
+                    ids: vec![10],
+                    routes: vec![done],
+                },
+            ),
+            (
+                "eviction",
+                TraceUpdate {
+                    pid: 1,
+                    seq: 3,
+                    ..Default::default()
+                },
+            ),
+            (
+                "pid",
+                TraceUpdate {
+                    pid: 2,
+                    seq: 3,
+                    ids: vec![10],
+                    ..Default::default()
+                },
+            ),
+            (
+                "seq",
+                TraceUpdate {
+                    pid: 1,
+                    seq: 1,
+                    ids: vec![10],
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut live = LiveState::default();
+            update_output_sample(&mut live, 1000, 100);
+            update_output_sample(&mut live, 2000, 200);
+            assert_eq!(live.output_rates[&10].published_rate, Some(100.0));
+            live.update(update);
+            assert!(live.output_rates.is_empty(), "{cause}");
+        }
+    }
+
+    #[test]
+    fn live_tps_handles_missing_gateway_fields() {
+        let now = Local::now();
+        let ledger = UsageLedger::new(now.date_naive());
+        let mut live = LiveState::default();
+        live.activity.active.push(Active {
+            id: 1,
+            route: 10,
+            session: "alpha".into(),
+            started: now.to_rfc3339(),
+            phase: "upstream".into(),
+            ..Default::default()
+        });
+        update_output_sample(&mut live, 1000, 100);
+        update_output_sample(&mut live, 2000, 200);
+        assert_eq!(live.output_rates[&10].published_rate, Some(100.0));
+        for (json, expected_tokens) in [
+            (r#"{"id":10,"session":"alpha"}"#, None),
+            (
+                r#"{"id":10,"session":"alpha","estTok":null,"contentAt":null}"#,
+                None,
+            ),
+            (r#"{"id":10,"session":"alpha","contentAt":3000}"#, None),
+            (r#"{"id":10,"session":"alpha","estTok":300}"#, Some(300)),
+        ] {
+            live.update(TraceUpdate {
+                pid: 1,
+                seq: live.seq + 1,
+                ids: vec![10],
+                routes: vec![serde_json::from_str(json).unwrap()],
+            });
+            let mut view = ledger.snapshot("h", "ready", None);
+            live.apply(&mut view);
+            let session = &view.sessions[0];
+            let card = &session.routes[0];
+            assert_eq!(card.state, "running");
+            assert_eq!(card.live_tokens_per_second, None);
+            assert_eq!(card.live_output_tokens, expected_tokens);
+            assert_eq!(
+                session.notes[1].text,
+                "该会话暂无上轮记录，本次 Token / TPS 等待完成；当日统计仅含已完成请求"
+            );
+        }
+    }
+
+    #[test]
+    fn live_tps_discards_rates_above_the_trusted_limit() {
+        let mut live = LiveState::default();
+        for (content_at, est_tok, expected) in [
+            (1000, 10, None),
+            (2000, 2010, Some(2000.0)),
+            (3000, 4011, None),
+            (4000, 5510, Some(1833.3)),
+        ] {
+            update_output_sample(&mut live, content_at, est_tok);
+            assert_eq!(
+                live.output_rates[&10].published_rate, expected,
+                "{content_at}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_tps_card_fields_serialize_and_preserve_previous_metrics() {
+        let now = Local::now();
+        let mut ledger = UsageLedger::new(now.date_naive());
+        let row = serde_json::json!({"route_id":1,"t":now.to_rfc3339(),"session":"alpha",
+            "providerAccount":"test@example.com","provider":"codex","model":"test","status":200,
+            "in":100,"out":100,"cache_read":800,"ms":3000,"ttft_ms":1000});
+        ledger.ingest(row.to_string().as_bytes());
+        let mut live = LiveState::default();
+        live.activity.active.push(Active {
+            id: 1,
+            route: 10,
+            session: "alpha".into(),
+            started: now.to_rfc3339(),
+            phase: "upstream".into(),
+            ..Default::default()
+        });
+        live.update(
+            serde_json::from_str(
+                r#"{"pid":1,"seq":1,"ids":[10],
+            "routes":[{"id":10,"session":"alpha","estTok":120,"contentAt":1000}]}"#,
+            )
+            .unwrap(),
+        );
+        update_output_sample(&mut live, 2000, 140);
+        let baseline = ledger.snapshot("h", "ready", None);
+        let mut view = baseline.clone();
+        live.apply(&mut view);
+        let session = &view.sessions[0];
+        let card = &session.routes[0];
+        assert_eq!(card.tokens, Some(1000));
+        assert_eq!(card.tokens_per_second, Some(50.0));
+        assert!(card.metrics_are_previous);
+        assert_eq!(view.daily, baseline.daily);
+        assert!(session.notes[1].text.contains("TPS 为本轮实时估算"));
+        assert!(session.notes[1].text.contains("Token 为上轮已完成请求"));
+        let json = serde_json::to_value(card).unwrap();
+        assert_eq!(json["liveTokensPerSecond"], 20.0);
+        assert_eq!(json["liveOutputTokens"], 140);
+
+        live.update(TraceUpdate {
+            pid: 1,
+            seq: 3,
+            ids: vec![10],
+            routes: vec![LiveRoute {
+                done: true,
+                ..output_sample_route(3000, 150)
+            }],
+        });
+        let mut settling = baseline.clone();
+        live.apply(&mut settling);
+        for card in [
+            &baseline.sessions[0].routes[0],
+            &settling.sessions[0].routes[0],
+        ] {
+            let json = serde_json::to_value(card).unwrap();
+            assert!(json.get("liveTokensPerSecond").is_none());
+            assert!(json.get("liveOutputTokens").is_none());
+        }
+    }
     #[test]
     fn live_request_keeps_known_caller_until_usage_arrives() {
         let now = Local::now();

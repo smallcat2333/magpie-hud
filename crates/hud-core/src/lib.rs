@@ -1,3 +1,4 @@
+pub mod agy;
 pub mod detail_view;
 pub mod details;
 pub mod health;

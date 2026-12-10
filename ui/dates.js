@@ -77,11 +77,21 @@
     region.setAttribute('aria-label', `${date}统计，${live.scope}`);
     document.querySelector('.hourly').setAttribute('aria-busy', String(loading));
     document.querySelector('.hourly').setAttribute('aria-label', `${date}每小时 Token 与金额`);
+    byId('model-usage')?.setAttribute('aria-busy', String(loading));
     byId('hourly-plot').inert = historical && !shown;
     if (historical && !shown) byId('hourly-tooltip').hidden = true;
+    const modelPlot = byId('model-usage-plot');
+    if (modelPlot) modelPlot.inert = historical && !shown;
+    if (historical && !shown) {
+      const modelTooltip = byId('model-usage-tooltip');
+      if (modelTooltip) modelTooltip.hidden = true;
+    }
     let view;
     if (!historical) {
-      view = { date: live.date, daily: live.daily, scope: live.scope, costError: live.costError, historical: false };
+      view = {
+        date: live.date, daily: live.daily, scope: live.scope, costError: live.costError, historical: false,
+        modelUsage: live.modelUsage, modelPrices: live.modelPrices, session: live.session, sourceKey: live.sourceKey, revision: live.revision,
+      };
     } else if (shown) {
       view = { ...shown, scope: '当日全部会话', historical: true };
       if (live.projectHistory) view = { ...live.projectHistory(shown), historical: true };

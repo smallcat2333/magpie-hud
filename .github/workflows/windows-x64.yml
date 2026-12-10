@@ -3,11 +3,10 @@ name: Build Windows x64
 on:
   push:
     branches: [main]
-    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -74,27 +73,3 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
-
-      - name: Publish to GitHub Release on tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $tag = "${{ github.ref_name }}"
-          $ver = "$env:APP_VERSION"
-          $escaped = [regex]::Escape($ver)
-          $changelog = (Get-Content README.md | Where-Object { $_ -match "^\d{4}-\d{2}-\d{2}\s*\|\s*$escaped\s*\|" } | Select-Object -First 1)
-          $notes = @(
-            "## Magpie HUD $tag"
-            ""
-            $(if ($changelog) { $changelog } else { "Release $tag" })
-            ""
-            "> **未签名构建提示**：当前 Windows 产物未进行代码签名，首次运行可能触发 SmartScreen 提示；macOS 产物未签名/未公证，可能触发 Gatekeeper 拦截。"
-          ) -join "`n"
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --title "Magpie HUD $tag" --notes $notes
-            if ($LASTEXITCODE -ne 0) { gh release view $tag *> $null }
-          }
-          gh release upload $tag "dist/magpie-hud-$ver-windows-x64.exe" "dist/magpie-hud-$ver-windows-x64-setup.exe" "dist/LICENSE" "dist/SHA256SUMS-windows-x64.txt" --clobber

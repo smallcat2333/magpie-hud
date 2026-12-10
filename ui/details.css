@@ -11,3 +11,4 @@
 @media(forced-colors:active){.chart .data-mark{fill:CanvasText}.chart .data-line{stroke:CanvasText}.chart .grid{stroke:GrayText}.chart text{fill:CanvasText}}
 html[data-hud-shell="browser"] body{background:#17191e}
 html[data-hud-shell="browser"] #detail-minimize,html[data-hud-shell="browser"] #detail-maximize,html[data-hud-shell="browser"] #detail-close,html[data-hud-shell="browser"] .window-resize{display:none!important}
+html[data-hud-suspended="true"] *,html[data-hud-suspended="true"] *::before,html[data-hud-suspended="true"] *::after{animation-play-state:paused!important;transition-duration:0s!important}

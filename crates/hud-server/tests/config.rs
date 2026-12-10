@@ -10,6 +10,9 @@ fn valid() -> ServerConfig {
         public_url: None,
         timezone: None,
         caller_key_aliases: Default::default(),
+        agy_enabled: false,
+        agy_desktop_dir: None,
+        agy_cli_dir: None,
     }
 }
 #[test]

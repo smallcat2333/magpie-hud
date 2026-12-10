@@ -27,6 +27,7 @@
 .hud .daily .metric dt{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .hud .daily .metric dd,.hud .daily .metric:nth-child(2) dd{font-size:14px;line-height:22px;margin:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;letter-spacing:-.3px;font-weight:600}
 .hud .daily .metric small{display:none}
+.card-metrics[data-live="true"] .card-tps{font-weight:600}
 .hud .daily #daily-cache{color:var(--stat-cache)}.hud .daily #daily-calls{color:var(--stat-calls)}.hud .daily #daily-average{color:var(--stat-average)}
 .hud .daily .metric::before{content:none}
 .hud .daily .metric:not(:nth-child(3n + 1))::before{content:"";position:absolute;left:0;top:50%;width:0;height:10px;transform:translateY(-50%);border-left:1px solid var(--edge)}
@@ -115,11 +116,26 @@
 .hud[data-layout="wide"] .source-node{width:100%;min-height:0;justify-self:start;overflow-x:hidden;overflow-y:auto;scrollbar-width:none}
 .hud[data-layout="wide"] .source-heading{justify-content:flex-start;gap:8px;text-align:left;padding-left:12px}
 .source-icon{width:44px;height:44px;font-size:30px}.source-icon img{width:42px;height:42px}
-.active-sessions{position:absolute;top:8px;left:20px;z-index:2;color:var(--running);font-variant-numeric:tabular-nums;cursor:help}
+/* 并发读数与趋势独占左侧中转栏的上部，路由卡片布局不受影响。 */
+.active-monitor{position:absolute;top:8px;left:20px;width:128px;z-index:2;font-variant-numeric:tabular-nums}
+.active-sessions{display:flex;align-items:baseline;gap:8px;color:var(--running);cursor:help;white-space:nowrap}
 #active-session-count{display:block;height:40px;overflow:hidden;font-size:32px;line-height:40px;font-weight:500;position:relative}
 #active-session-count .metric-reel{display:block;line-height:40px}#active-session-count .metric-digit{height:40px}
-.hud[data-layout="tall"] .active-sessions{display:none}
-@media(max-height:540px){.active-sessions{display:none}}
+#active-tps{display:block;position:relative;margin-top:-2px;font-size:12px;line-height:16px;font-weight:600;white-space:nowrap;color:var(--muted);color:color-mix(in oklab,var(--muted),var(--tps-pole,var(--muted)) var(--tps-strength,0%));transition:color 360ms ease}
+#active-tps[data-trend="up"]{--tps-pole:#ec5e65}
+#active-tps[data-trend="down"]{--tps-pole:#4c95f3}
+#active-tps[hidden]{display:none}
+#active-trend{--trend-red:#ec5e65;--trend-blue:#4c95f3;margin:0}
+.active-trend-plot{position:relative;height:94px;touch-action:pan-y;border-radius:3px}
+.active-trend-plot canvas{display:block;width:100%;height:100%}
+.active-trend-value{position:absolute;pointer-events:none;font-size:10px;line-height:13px;transform:translateX(-50%)}
+.active-trend-peak{color:var(--trend-red)}.active-trend-floor{color:var(--trend-blue)}
+.active-trend-mean{left:2px;transform:translateY(-50%);color:var(--muted)}
+#active-trend output{display:block;padding:2px 4px;border-left:1px solid var(--edge);line-height:13px;font-size:10px;white-space:nowrap}
+#active-trend output span{display:block;color:var(--muted)}
+.hud[data-layout="tall"] .active-monitor{display:none}
+@media(max-height:540px){.active-monitor{display:none}}
+@media(min-height:541px){.hud[data-layout="wide"] .transit[data-has-trend="true"]{padding-top:173px}}
 .hud[data-layout="wide"] .routes{padding-left:20px}
 .source-copy{display:flex;flex:1;flex-direction:column;gap:3px;min-width:0}
 .source-copy strong{max-width:100%;font-size:11px}
@@ -170,9 +186,7 @@
 .metric-digit-new{display:inline-block;line-height:inherit}
 .metric-readable{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .motion-exit{contain:layout style;pointer-events:none!important}
-
-@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}.quota-fill,.quota-time-marker{transition:none}.branch.running,.branch.waiting,.route-active.flowing,.request-spinner{animation:none!important}.branch.running,.branch.waiting,.route-active.flowing{stroke-dasharray:4 4}}
-
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}#active-tps,.quota-fill,.quota-time-marker{transition:none}.branch.running,.branch.waiting,.route-active.flowing,.request-spinner{animation:none!important}.branch.running,.branch.waiting,.route-active.flowing{stroke-dasharray:4 4}}
 .agent-select{display:flex;align-items:center;gap:6px;flex:0 1 182px;min-width:94px;max-width:182px;height:28px;padding:0 7px;border:1px solid #555761;border-radius:5px;background:var(--raised);font-size:11px;text-align:left}
 .agent-caption{color:var(--muted);flex-shrink:0}.agent-value{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.agent-arrow{margin-left:auto;color:var(--muted)}
 .agent-icon{display:grid;place-items:center;width:16px;height:16px;flex:0 0 16px;font-size:17px}.agent-icon img{display:block;width:16px;height:16px;object-fit:contain}
@@ -226,4 +240,6 @@ html[data-hud-shell="browser"] .hud[data-layout="tall"] .window-bar{grid-templat
 .connection-hint,.connection-status,.connection-instance{margin:0;color:var(--muted);font-size:12px;line-height:1.5;white-space:pre-line}
 .connection-status:not(:empty){color:var(--warning)}
 .connection-panel button{user-select:none}
-html[data-hud-hidden="true"] .branch.running,html[data-hud-hidden="true"] .branch.waiting,html[data-hud-hidden="true"] .route-active.flowing,html[data-hud-hidden="true"] .request-spinner,html[data-hud-hidden="true"] .decision-step .decision-origin,html[data-hud-hidden="true"] .decision-packet{animation-play-state:paused!important}
+html[data-hud-shell="desktop"] .hud{backdrop-filter:none}
+html[data-hud-suspended="true"] *,html[data-hud-suspended="true"] *::before,html[data-hud-suspended="true"] *::after{animation-play-state:paused!important;transition-duration:0s!important}
+html[data-hud-suspended="true"] .hud{backdrop-filter:none}

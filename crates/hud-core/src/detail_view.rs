@@ -1604,6 +1604,7 @@ mod tests {
             tokens: 0,
             generation_ms: None,
             cost_matchable: true,
+            local_source: false,
         }
     }
 

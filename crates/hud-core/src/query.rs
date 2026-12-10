@@ -1,7 +1,7 @@
 use crate::{http, live, telemetry, usage};
 use chrono::{Datelike, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -13,6 +13,9 @@ pub struct DateStatsView {
     pub latest_date: String,
     pub daily: usage::DailyStats,
     pub agent_stats: Vec<usage::AgentStats>,
+    pub model_usage: Vec<usage::ModelUsage>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_prices: BTreeMap<String, crate::agy::ModelPrice>,
     pub cost_error: Option<String>,
 }
 
@@ -116,6 +119,8 @@ impl HistoryCache {
 pub struct FetchedDay {
     pub daily: usage::DailyStats,
     pub agent_stats: Vec<usage::AgentStats>,
+    pub model_usage: Vec<usage::ModelUsage>,
+    pub model_prices: BTreeMap<String, crate::agy::ModelPrice>,
     pub scanned_earliest: Option<NaiveDate>,
     pub cost_error: Option<String>,
 }
@@ -127,6 +132,8 @@ pub fn view_from_snapshot(snapshot: &usage::RouteSnapshot, today: NaiveDate) -> 
         latest_date: today.to_string(),
         daily: snapshot.daily.clone(),
         agent_stats: snapshot.agent_stats.clone(),
+        model_usage: snapshot.model_usage.clone(),
+        model_prices: snapshot.model_prices.clone(),
         cost_error: snapshot.cost_error.clone(),
     }
 }
@@ -148,6 +155,8 @@ pub fn assemble_day(
         latest_date: today.to_string(),
         daily: fetched.daily,
         agent_stats: fetched.agent_stats,
+        model_usage: fetched.model_usage,
+        model_prices: fetched.model_prices,
         cost_error: fetched.cost_error,
     }
 }
@@ -171,30 +180,79 @@ pub fn fetch_day(
     include_unassociated: bool,
     classify_http: bool,
 ) -> Result<FetchedDay, String> {
-    let (mut daily, mut agent_stats, scanned_earliest) =
-        usage::scan_day_stats_with(path, day, include_unassociated)?;
+    fetch_day_with_extra(
+        path,
+        None,
+        &crate::agy::AgyPricing::default(),
+        host,
+        day,
+        include_unassociated,
+        classify_http,
+    )
+}
+
+pub fn fetch_day_with_extra(
+    path: &Path,
+    extra_path: Option<&Path>,
+    pricing: &crate::agy::AgyPricing,
+    host: &str,
+    day: NaiveDate,
+    include_unassociated: bool,
+    classify_http: bool,
+) -> Result<FetchedDay, String> {
+    let paths: Vec<&Path> = std::iter::once(path).chain(extra_path).collect();
+    let usage::DayStatsScan {
+        mut daily,
+        mut agent_stats,
+        model_usage,
+        earliest: scanned_earliest,
+        local_costs,
+        has_gateway,
+    } = usage::scan_day_stats_many(&paths, day, include_unassociated, pricing)?;
     let period = format!("{day}..{day}");
-    let cost_error = match live::gateway_url(host) {
-        Ok(base) => {
-            let agent = http::client(Duration::from_secs(5));
-            let url = format!("{base}/v1/magpie/usage?period={period}");
-            match http::read_json::<telemetry::Usage>(&agent, &url, classify_http) {
-                Ok(usage) => telemetry::apply_history_usage(
-                    &mut daily,
-                    &mut agent_stats,
-                    day,
-                    &period,
-                    &usage,
-                )
-                .err(),
-                Err(error) => Some(error),
+    let mut gateway_applied = false;
+    let mut cost_error = if has_gateway || local_costs.is_empty() {
+        match live::gateway_url(host) {
+            Ok(base) => {
+                let agent = http::client(Duration::from_secs(5));
+                let url = format!("{base}/v1/magpie/usage?period={period}");
+                match http::read_json::<telemetry::Usage>(&agent, &url, classify_http) {
+                    Ok(usage) => match telemetry::apply_history_usage(
+                        &mut daily,
+                        &mut agent_stats,
+                        day,
+                        &period,
+                        &usage,
+                    ) {
+                        Ok(()) => {
+                            gateway_applied = true;
+                            None
+                        }
+                        Err(err) => Some(err),
+                    },
+                    Err(error) => Some(error),
+                }
             }
+            Err(error) => Some(error),
         }
-        Err(error) => Some(error),
+    } else {
+        None
     };
+    if telemetry::apply_local_history_costs(
+        &mut daily,
+        &mut agent_stats,
+        &local_costs,
+        gateway_applied,
+        has_gateway,
+    ) {
+        cost_error = None;
+    }
+    let model_prices = pricing.prices_for_models(model_usage.iter().map(|m| m.model.as_str()));
     Ok(FetchedDay {
         daily,
         agent_stats,
+        model_usage,
+        model_prices,
         scanned_earliest,
         cost_error,
     })
@@ -206,9 +264,20 @@ pub fn month_usage(
     today: NaiveDate,
     include_unassociated: bool,
 ) -> Result<MonthUsageView, String> {
+    month_usage_with_extra(path, None, month, today, include_unassociated)
+}
+
+pub fn month_usage_with_extra(
+    path: &Path,
+    extra_path: Option<&Path>,
+    month: &str,
+    today: NaiveDate,
+    include_unassociated: bool,
+) -> Result<MonthUsageView, String> {
     let (month, start, end) = parse_month(month.trim(), today)?;
+    let paths: Vec<&Path> = std::iter::once(path).chain(extra_path).collect();
     let (days, agent_days, scanned_earliest) =
-        usage::scan_month_scoped_usage_with(path, start, end, include_unassociated)?;
+        usage::scan_month_scoped_usage_many(&paths, start, end, include_unassociated)?;
     let today = Local::now().date_naive();
     let earliest = scanned_earliest
         .map(|date| date.min(today))

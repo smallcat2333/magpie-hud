@@ -20,6 +20,9 @@ pub struct WindowPlacement {
     pub height: f64,
 }
 
+fn default_true() -> bool {
+    true
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppConfig {
@@ -38,6 +41,15 @@ pub struct AppConfig {
     pub history_scan_mb: u64,
 
     pub connection: crate::remote::ConnectionConfig,
+    /// 是否直采本机 Antigravity（Desktop / CLI）本地日志与运行态；默认开启。
+    #[serde(default = "default_true")]
+    pub agy_enabled: bool,
+    /// 可选自定义 Antigravity Desktop 数据目录；为空时默认 `~/.gemini/antigravity`。
+    #[serde(default)]
+    pub agy_desktop_dir: String,
+    /// 可选自定义 Antigravity CLI 数据目录；为空时默认 `~/.gemini/antigravity-cli`。
+    #[serde(default)]
+    pub agy_cli_dir: String,
 }
 
 impl Default for AppConfig {
@@ -51,6 +63,9 @@ impl Default for AppConfig {
             always_on_top: true,
             history_scan_mb: DEFAULT_HISTORY_SCAN_MB,
             connection: crate::remote::ConnectionConfig::default(),
+            agy_enabled: true,
+            agy_desktop_dir: String::new(),
+            agy_cli_dir: String::new(),
         }
     }
 }

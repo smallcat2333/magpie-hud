@@ -3,7 +3,7 @@
 (() => {
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   const easing = 'cubic-bezier(.22,1,.36,1)';
-  const enabled = () => !reduced.matches && !document.hidden;
+  const enabled = () => !reduced.matches && !document.hidden && !window.HudData?.suspended;
   const exits = new Set();
 
   function animate(node, frames, duration = 320) {
@@ -27,17 +27,18 @@
 
   function layout(before, nodes, key) {
     if (!enabled()) return false;
-    let changed = false;
+    let moved = false;
     const current = new Set();
+    const currentRects = [];
     for (const node of nodes) {
       const id = key(node);
       current.add(id);
       const previous = before.get(id);
       const rect = node.getBoundingClientRect();
+      currentRects.push(rect);
       node.getAnimations().forEach(animation => animation.cancel());
       if (!previous) {
         animate(node, [{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], 220);
-        changed = true;
       } else {
         if (previous.state && previous.state !== node.dataset.status) {
           animate(node, [{ borderColor: previous.border }, { borderColor: getComputedStyle(node).borderColor }], 240);
@@ -51,16 +52,21 @@
 
           const continuation = node.animate(motion.frames, motion.timing);
           continuation.currentTime = motion.time;
-          changed = true;
+          moved = true;
         } else if (Math.abs(dx) > .5 || Math.abs(dy) > .5) {
           animate(node, [{ opacity: previous.opacity, transform: `translate(${dx}px,${dy}px)` },
             { opacity: 1, transform: 'none' }], 280);
-          changed = true;
+          moved = true;
         }
       }
     }
+    const overlapsCurrent = rect => currentRects.some(other =>
+      rect.left < other.right - 2 && rect.right > other.left + 2
+      && rect.top < other.bottom - 2 && rect.bottom > other.top + 2);
     for (const [id, previous] of before) {
       if (current.has(id) || !previous.clone || previous.rect.width === 0) continue;
+      // 退场位已被新卡片或位移卡片占满时，不再叠放无连线的幽灵卡片，避免闪烁重叠。
+      if (exits.size >= 4 || overlapsCurrent(previous.rect)) continue;
       const { clone, rect } = previous;
       clone.querySelectorAll('[id]').forEach(node => node.removeAttribute('id'));
       clone.removeAttribute('id');
@@ -86,12 +92,11 @@
       animation.onfinish = remove;
       animation.oncancel = remove;
       setTimeout(remove, 240);
-      changed = true;
     }
-    return changed;
+    return moved;
   }
 
-  function roll(node, value) {
+  function roll(node, value, direction = 'down') {
     const previous = node.dataset.motionValue ?? node.textContent;
     node.dataset.motionValue = value;
     if (previous === value) return;
@@ -123,12 +128,13 @@
       reel.append(cell);
     });
     node.replaceChildren(reel, label);
+    const travel = direction === 'up' ? -100 : 100;
     reel.querySelectorAll('.metric-digit').forEach(cell => {
       const old = cell.querySelector('.metric-digit-old');
       const next = cell.querySelector('.metric-digit-new');
-      const outgoing = animate(old, [{ transform: 'translateY(0)' }, { transform: 'translateY(100%)' }], 360);
+      const outgoing = animate(old, [{ transform: 'translateY(0)' }, { transform: `translateY(${travel}%)` }], 360);
       outgoing.effect.updateTiming({ fill: 'forwards' });
-      animate(next, [{ transform: 'translateY(-100%)' }, { transform: 'translateY(0)' }], 360);
+      animate(next, [{ transform: `translateY(${-travel}%)` }, { transform: 'translateY(0)' }], 360);
     });
     const finish = () => { if (reel.isConnected) node.replaceChildren(document.createTextNode(value)); };
     setTimeout(finish, 400);
@@ -146,5 +152,6 @@
   }
   reduced.addEventListener('change', () => { if (reduced.matches) settle(); });
   document.addEventListener('visibilitychange', () => { if (document.hidden) settle(); });
+  window.addEventListener('hud-visibility-change', event => { if (event.detail?.suspended) settle(); });
   window.hudMotion = { enabled, animate, capture, layout, roll };
 })();

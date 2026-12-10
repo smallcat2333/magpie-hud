@@ -25,19 +25,19 @@ V.0.0.32 当前运行窗口（2026-10-28，真实数据，账号信息已脱敏�
 
 ## Windows x64 下载
 
-[GitHub Actions · Build Windows x64](https://github.com/smallcat2333/magpie-hud/actions/workflows/windows-x64.yml) 在推送到 `main`、推送 `v*` 标签或手动运行时执行 Rust 测试并构建 Windows x64 独立 exe 与 NSIS 安装包。
+长期版本化产物在 [GitHub Releases](https://github.com/smallcat2333/magpie-hud/releases) 发布（由 [Release 工作流](https://github.com/smallcat2333/magpie-hud/actions/workflows/release.yml) 在推送 `v*` 标签时统一校验并上传）：包含独立 exe（`magpie-hud-<版本>-windows-x64.exe`）、NSIS 安装包（`magpie-hud-<版本>-windows-x64-setup.exe`）、`LICENSE` 与统一 `SHA256SUMS.txt`；日常 `main` 构建可在 [Build Windows x64](https://github.com/smallcat2333/magpie-hud/actions/workflows/windows-x64.yml) 的 **Artifacts** 中下载（保留 30 天，通常需要登录 GitHub）。
 
-推送 `v*` 标签会自动创建 **GitHub Release** 并长期附带 exe、NSIS 安装包、macOS `.dmg`/`.app.zip`、`LICENSE` 与 `SHA256SUMS.txt`；日常 `main` 构建则可在 Actions **Artifacts** 中下载（保留 30 天，通常需要登录 GitHub）。当前 Windows 产物为**未签名构建**，首次运行可能触发 SmartScreen 提示；独立 exe 需 Windows 10/11 WebView2 Runtime（NSIS 安装包会自动引导）。本地模式需要本机 Magpie，远端模式连接 HUD Server。
+发布工作流支持通过 `WINDOWS_CERTIFICATE` / `WINDOWS_CERTIFICATE_PASSWORD`（可选 `WINDOWS_TIMESTAMP_URL`）对独立 exe 与 NSIS 安装包进行 SHA-256 + RFC3161 代码签名；若某次发布未配置签名证书，Release 说明会明确标明**未签名构建**（首次运行可能触发 SmartScreen 提示）。独立 exe 需 Windows 10/11 WebView2 Runtime（NSIS 安装包会自动引导）。本地模式需要本机 Magpie，远端模式连接 HUD Server。
 
 ## macOS Apple Silicon 下载
 
-[GitHub Actions · Build macOS Apple Silicon](https://github.com/smallcat2333/magpie-hud/actions/workflows/macos-aarch64.yml) 在推送到 `main`、`v*` 标签或手动运行时，在 ARM64 Mac (`macos-14`) 上执行 Rust 测试并构建原生 `aarch64-apple-darwin` 应用（部署目标 macOS 11，前端已移除旧 WebKit 缺失的 `.at()`、`findLastIndex`、`:has()` 语法）。
+长期版本化产物在 [GitHub Releases](https://github.com/smallcat2333/magpie-hud/releases) 提供 `magpie-hud-<版本>-macos-arm64.dmg`、`.app.zip`、`LICENSE` 与统一 `SHA256SUMS.txt`；日常 `main` 构建由 [Build macOS Apple Silicon](https://github.com/smallcat2333/magpie-hud/actions/workflows/macos-aarch64.yml) 在 ARM64 Mac (`macos-15`) 上执行 Rust 测试、架构校验与启动冒烟，并构建原生 `aarch64-apple-darwin` 应用（部署目标 macOS 11，前端已移除旧 WebKit 缺失的 `.at()`、`findLastIndex`、`:has()` 语法），Artifacts 保留 30 天。
 
-推送 `v*` 标签时产物会自动附加到 **GitHub Release**；日常构建在 Actions **Artifacts** 中提供 `magpie-hud-版本号-macos-arm64`（包含 `.dmg`、`.app.zip`、`LICENSE` 和 `SHA256SUMS.txt`，保留 30 天）。打开 DMG 后将应用拖入 Applications。当前构建为**未签名/未公证构建**（无 Developer ID 签名与 Apple 公证），macOS Gatekeeper 可能阻止首次打开；确认来源后可在“系统设置 → 隐私与安全性”中允许打开。本地模式需要本机运行 Magpie；远端模式在设置中填写主 HUD 地址和查看密钥。
+打开 DMG 后将应用拖入 Applications。发布工作流支持通过 `APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`（可选 `APPLE_SIGNING_IDENTITY`）与 `APPLE_ID`、`APPLE_PASSWORD`、`APPLE_TEAM_ID` 完成 Developer ID 签名与 Apple 公证；若某次发布未配置签名/公证凭据，Release 说明会明确标明**未签名/未公证构建**，首次打开需在“系统设置 → 隐私与安全性”中允许打开。本地模式需要本机运行 Magpie；远端模式在设置中填写主 HUD 地址和查看密钥。
 
 macOS 配置位于 `~/Library/Application Support/magpie-hud/config.json`，自定义标题位于同目录的 `session-titles/`；默认用量日志为 `~/.config/magpie/usage.jsonl`。Desktop 标题从 `~/Library/Application Support/Claude`、`Claude-3p` 读取；Codex 使用 `CODEX_HOME` 或 `~/.codex`；子 Agent 元数据使用 `~/.claude/projects`。缺少数据目录时保留未知状态。
 
-透明窗口采用 macOS 原生 HUD 磨砂材质。当前已验证环境为 GitHub Actions `macos-14` ARM64（含编译、Rust 单测、架构校验与启动冒烟）；macOS 11/12/14 实机上的菜单栏、置顶、多屏和磨砂视觉仍待实机验收。此构建不面向 Mac App Store。
+透明窗口采用 macOS 原生 HUD 磨砂材质。当前已验证环境为 GitHub Actions `macos-15` ARM64（含编译、Rust 单测、架构校验与启动冒烟）；macOS 11/12/15 实机上的菜单栏、置顶、多屏和磨砂视觉仍待实机验收。此构建不面向 Mac App Store。
 
 ## 运行
 
@@ -143,11 +143,20 @@ python scripts/verify_routing_window.py
 
 ## 变更记录
 
-当前程序版本是 `1.0.35`，标题显示为 `Magpie HUD V.1.0.35`。上方截图来自 v0.0.32，保留为实际运行示例。
+当前程序版本是 `1.0.43`，标题显示为 `Magpie HUD V.1.0.43`。上方截图来自 v0.0.32，保留为实际运行示例。
 
-2026-12-05 | 1.0.35 | 极致减法与性能治理（功能、逻辑与视效零回归）：新增工作区 `[profile.release]` 分层压缩配置（`opt-level="z"`、`lto="fat"`、`codegen-units=1`、`strip=true`、`panic="abort"`，核心库 `magpie-hud-core` 保持 `opt-level=3`），移除桌面无用 `staticlib`/`cdylib` 输出，并将远端客户端 `remote.rs` 统一迁移到 `ureq + rustls` 剔除重复 `reqwest`/`hyper`/`tower` 依赖树，Windows Release `magpie-hud.exe` 由 16,070.5 KB 缩减至 5,643.0 KB（减小 64.9%）；后台采集与发布链路改用 `Condvar` 事件驱动唤醒与脏检查短路，消除 100ms–250ms 空转轮询与无变化全量快照深拷贝，日志/履历/Codex 索引改用零拷贝借用反序列化、切片直读与 DST 安全本地日期偏移缓存，`hourly.rs` 消除每 5 秒两次全量 JSON 序列化比对，`telemetry.rs` 会话费用匹配由 O(S×U) 降为 O(S+U)；前端提升 `.request-spinner` 为独立合成层、隐藏态暂停全部持续动画与定时轮询并延后 DOM 渲染、消除连线绘制读写交错布局抖动；使用词法解析清空全部源码/测试/脚本注释（`docs/` 与许可文件完整保留）。
+2026-12-05 | 1.0.35-perf（本地合并） | 极致减法与性能治理（功能、逻辑与视效零回归）：新增工作区 `[profile.release]` 分层压缩配置（`opt-level="z"`、`lto="fat"`、`codegen-units=1`、`strip=true`、`panic="abort"`，核心库 `magpie-hud-core` 保持 `opt-level=3`），移除桌面无用 `staticlib`/`cdylib` 输出，并将远端客户端 `remote.rs` 统一迁移到 `ureq + rustls` 剔除重复 `reqwest`/`hyper`/`tower` 依赖树，Windows Release `magpie-hud.exe` 由 16,070.5 KB 缩减至 5,643.0 KB（减小 64.9%）；后台采集与发布链路改用 `Condvar` 事件驱动唤醒与脏检查短路，消除 100ms–250ms 空转轮询与无变化全量快照深拷贝，日志/履历/Codex 索引改用零拷贝借用反序列化、切片直读与 DST 安全本地日期偏移缓存，`hourly.rs` 消除每 5 秒两次全量 JSON 序列化比对，`telemetry.rs` 会话费用匹配由 O(S×U) 降为 O(S+U)；前端提升 `.request-spinner` 为独立合成层、隐藏态暂停全部持续动画与定时轮询并延后 DOM 渲染、消除连线绘制读写交错布局抖动；使用词法解析清空全部源码/测试/脚本注释（`docs/` 与许可文件完整保留）。
 
-2026-12-05 | 1.0.34 | 集中清理 GitHub Open Issues（#7/#8/#9/#10/#11/#14/#15/#18/#19/#21/#22）：新增按日增量字节索引与履历实际覆盖日期/可配置 `historyScanMb` 预算及日志归档文档；统一 `handed_on` 排除调用次数与 `cache_write` 不重复叠加口径；`AppConfig` 全字段支持默认值与 `schemaVersion`，新增托盘“打开配置目录/重置配置为默认”、锁外原子落盘、`set_pinned` 原子回滚与跨平台单实例保护；移除前端 `.at()`/`findLastIndex`/`:has()` 兼容旧版 WebKit；修复路由卡/Agent 选择器/指标区 ARIA 语义与键盘操作，并完善 `prefers-reduced-motion` 持续动画降级；添加根目录 MIT `LICENSE`，修正 README 四处行为漂移并加入版本/图标校验脚本、PR CI 门禁与 Release 发布工作流，清零 `rustfmt`/`clippy` 告警并补充前端回归测试。
+2026-12-08 | 1.0.43 | 合并 `main`（按日增量字节索引、口径统一、配置容错、旧 WebKit 兼容、无障碍语义与 PR CI 门禁）与 `release/1.0.42`（Antigravity Desktop/CLI 直采统计、本地模型目录定价、模型统计单任务平均耗时/箱线图盒内均值/轮播、会话履历耗时与费用估算、Windows 命名事件唤醒与遮挡挂起优化）；升级 macOS runner 至 `macos-15` 并统一三平台 GitHub Release 发布与可选签名/公证流程。
+2026-11-27 | 1.0.42 | 额度侧栏和悬浮详情为 Antigravity 本地 CLI 显示彩色品牌图标。
+2026-11-20 | 1.0.41 | 修复重启时会话筛选导致的页面渲染中断。趋势图保持最近 30 个完整分钟，空闲时也继续滚动。启动时用完成日志回填（支持跨午夜），实时完整采样接续更新。同一会话中重叠的主请求和子请求只计一次并发。
+2026-11-20 | 1.0.40 | 趋势图增加从磁盘上的完成记录回填 TPS 与并发的能力。
+2026-11-20 | 1.0.39 | 并发数旁的实时 TPS 改为每 15 秒刷新一次时间加权均值；近 30 分钟趋势图改为按分钟统计（30 个点），均值移至虚线左端并去掉磨砂窗口下的实心黑底。
+2026-11-20 | 1.0.38 | 左侧中转区显示最近 30 分钟的 TPS 折线与平均并发会话数柱，每 30 秒记录一组。折线标出红色高点、蓝色低点和均值，查看采样时会话卡位置保持稳定。
+2026-11-20 | 1.0.37 | 并发 TPS 每 30 秒显示一次该周期的时间加权均值。数值上涨向上滚动并渐红，下降向下滚动并渐蓝，颜色幅度按相对上期的涨跌幅计算。
+2026-11-20 | 1.0.36 | 并发数下方显示当前范围内主请求与子 Agent 的实时合计 TPS。运行中的卡片显示本轮估算速度，实时值均四舍五入为整数。无估算数据时沿用卡片原先的读数，并发数下方隐藏 TPS。同时同步了 1.0.34 空数据提示修复的测试预期。
+2026-11-18 | 1.0.35 | 模型统计按模型名自动分配稳定颜色，同系列使用相近色。Token、费用、TPS 和历史日期之间保持同一模型的颜色。
+2026-11-13 | 1.0.34 | 当天没有任何有效记录时，不再把日志中的无效行显示为“读取异常 · 保留有效数据”。已有有效记录时仍保留该提示；`main` 同步完成按日增量字节索引、统计口径统一、配置容错与跨平台单实例、旧 WebKit 兼容与无障碍、MIT 许可及 CI/Release 底座。
 
 2026-11-08 | 1.0.33 | 优化 WebView 持续绘制：隔离 SVG 连线绘制区域，流动虚线采用每秒 30 步的亚像素更新，保留流速、卡片布局、磨砂和状态转圈。WebView CPU 中位数 152.325% → 87.00%，降低 42.89%（口径：本机 Windows Release、715×1000、10 卡/6 活动请求，旧→新→旧各 3×10 秒；100% 为一个逻辑核）。路径、颜色、线宽和卡片几何一致，7 组前端回归通过。详见 [性能报告](docs/perf/Perf_261108_1_webview-rendering.md)。
 

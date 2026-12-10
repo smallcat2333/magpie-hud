@@ -1,6 +1,8 @@
+use crate::agy::AgyPricing;
 use crate::live::{HistoryScope, LiveHistoryRoute, TurnRecord};
 use crate::usage::{
-    parse_history_line_filtered, FilteredHistoryLine, HistoryLineFilter, RawHistoryRecord,
+    is_continuation_stop, is_terminal_stop, parse_history_line_filtered, FilteredHistoryLine,
+    HistoryLineFilter, RawHistoryRecord, MAX_TASK_DURATION_MS, TASK_IDLE_GAP_MS, TASK_TOOL_GAP_MS,
 };
 #[cfg(test)]
 use chrono::Local;
@@ -78,6 +80,22 @@ pub struct RouteHistoryRow {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_ms: Option<f64>,
+    /// 单次请求总耗时（毫秒，日志 ms 字段）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<f64>,
+    /// 单次请求估算费用（USD）；按本地定价目录计算，未收录时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    #[serde(skip)]
+    pub stop: String,
+    #[serde(skip)]
+    pub turn_start_ms: Option<i64>,
+    #[serde(skip)]
+    pub local_source: bool,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -106,7 +124,14 @@ pub struct RouteHistoryGroup {
     pub tokens: Option<u64>,
 
     pub tokens_per_second: Option<f64>,
-
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_duration_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub cost_priced: usize,
     pub outcome: String,
 
     pub requests: Vec<RouteHistoryRow>,
@@ -179,10 +204,19 @@ fn generation_of(record: &RawHistoryRecord) -> Option<f64> {
         .filter(|ms| *ms > 0.0)
 }
 
-fn completed_row(record: RawHistoryRecord) -> RouteHistoryRow {
+fn completed_row(record: RawHistoryRecord, pricing: Option<&AgyPricing>) -> RouteHistoryRow {
     let tokens = tokens_of(&record);
     let tokens_per_second = tps_of(&record);
     let generation_ms = generation_of(&record);
+    let cost = pricing.and_then(|p| {
+        let inp = record.input?;
+        let out = record.output?;
+        let cache = record.cache_read.unwrap_or(0);
+        let served = record.served.as_deref().filter(|s| !s.is_empty());
+        served
+            .and_then(|name| p.price(name, inp, out, cache))
+            .or_else(|| p.price(&record.model, inp, out, cache))
+    });
     RouteHistoryRow {
         id: record.identity.clone(),
         session: record.session.clone(),
@@ -209,9 +243,14 @@ fn completed_row(record: RawHistoryRecord) -> RouteHistoryRow {
         rule_sure: None,
         rule_after: None,
         rule_fallback: None,
-        turn: None,
+        turn: record.turn,
         turn_held: false,
         generation_ms,
+        duration_ms: record.duration_ms,
+        cost,
+        stop: record.stop,
+        turn_start_ms: record.turn_start_ms,
+        local_source: record.local_source,
     }
 }
 
@@ -610,6 +649,11 @@ fn merge_live(rows: Vec<RouteHistoryRow>, live: &[LiveHistoryRoute]) -> Vec<Rout
             turn: None,
             turn_held: false,
             generation_ms: None,
+            duration_ms: None,
+            cost: None,
+            stop: String::new(),
+            turn_start_ms: None,
+            local_source: false,
         })
         .collect();
     rows.append(&mut enriched);
@@ -660,30 +704,77 @@ fn outcome_rank(outcome: &str) -> u8 {
 fn group_rows(rows: Vec<RouteHistoryRow>) -> Vec<RouteHistoryGroup> {
     let mut ordered = rows;
     ordered.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+    // 本地直采（Antigravity）写入的 turn 序号同一轮内所有步均为同一值，标记非首步为 turn_held 以便自然合并。
+    let mut seen_local_turn: HashSet<(String, String, i64)> = HashSet::new();
+    for row in &mut ordered {
+        if row.local_source {
+            if let Some(turn) = row.turn {
+                let key = (
+                    row.session.clone(),
+                    row.subagent.clone().unwrap_or_default(),
+                    turn,
+                );
+                if !seen_local_turn.insert(key) {
+                    row.turn_held = true;
+                }
+            }
+        }
+    }
     let mut groups: Vec<RouteHistoryGroup> = Vec::new();
 
     let mut latest: HashMap<(String, i64), usize> = HashMap::new();
+    // (会话线, 子Agent) → 最近一个无显式 turn 组的 (组下标, 末步结束时间, 末步 stop, 是否 local_source)。
+    let mut latest_unturned: HashMap<(String, String), (usize, i64, String, bool)> = HashMap::new();
     for row in ordered {
         let held = row.turn_held;
+        let sub_key = row.subagent.clone().unwrap_or_default();
+        let row_end = row
+            .duration_ms
+            .filter(|ms| ms.is_finite() && *ms > 0.0)
+            .map(|ms| row.timestamp.saturating_add(ms as i64))
+            .unwrap_or(row.timestamp);
+        let row_stop = row.stop.clone();
+        let row_local = row.local_source;
         let join = match row.turn {
-            None => None,
+            None => latest_unturned
+                .get(&(row.session.clone(), sub_key.clone()))
+                .and_then(|(idx, prev_end, prev_stop, prev_local)| {
+                    let gap = row.timestamp.saturating_sub(*prev_end);
+                    let chain = if is_terminal_stop(prev_stop) {
+                        false
+                    } else if is_continuation_stop(prev_stop) {
+                        gap <= TASK_TOOL_GAP_MS
+                    } else if prev_stop.eq_ignore_ascii_case("completed")
+                        || (*prev_local && row_local)
+                    {
+                        gap <= TASK_IDLE_GAP_MS
+                    } else {
+                        false
+                    };
+                    chain.then_some(*idx)
+                }),
             Some(_) if !held => None,
             Some(turn) => latest.get(&(row.session.clone(), turn)).copied(),
         };
-        match join {
+        let target_index = match join {
             Some(index) => {
                 let group = &mut groups[index];
                 group.count += 1;
                 group.requests.push(row);
+                index
             }
             None => {
                 let index = groups.len();
-                if let Some(turn) = row.turn {
-                    latest.insert((row.session.clone(), turn), index);
+                let turn = row.turn;
+                let session = row.session.clone();
+                if let Some(turn) = turn {
+                    latest.insert((session.clone(), turn), index);
+                    // 出现有显式 turn 的行时，中断该会话线的无 turn 续链。
+                    latest_unturned.remove(&(session, sub_key.clone()));
                 }
                 groups.push(RouteHistoryGroup {
                     id: row.id.clone(),
-                    turn: row.turn,
+                    turn,
                     count: 1,
                     timestamp: row.timestamp,
                     rule_intent: None,
@@ -695,10 +786,31 @@ fn group_rows(rows: Vec<RouteHistoryRow>) -> Vec<RouteHistoryGroup> {
                     efforts: Vec::new(),
                     tokens: None,
                     tokens_per_second: None,
+                    duration_ms: None,
+                    model_duration_ms: None,
+                    cost: None,
+                    cost_priced: 0,
                     outcome: String::new(),
                     requests: vec![row],
                 });
+                index
             }
+        };
+        if groups[target_index].turn.is_none() {
+            let session = groups[target_index]
+                .requests
+                .last()
+                .map(|r| r.session.clone())
+                .unwrap_or_default();
+            let prev_end = latest_unturned
+                .get(&(session.clone(), sub_key.clone()))
+                .filter(|(idx, _, _, _)| *idx == target_index)
+                .map(|(_, end, _, _)| *end)
+                .unwrap_or(row_end);
+            latest_unturned.insert(
+                (session, sub_key),
+                (target_index, prev_end.max(row_end), row_stop, row_local),
+            );
         }
     }
     for group in &mut groups {
@@ -742,6 +854,26 @@ fn summarize_group(group: &mut RouteHistoryGroup) {
     let mut output: u64 = 0;
     let mut generation: f64 = 0.0;
     let mut generation_known = false;
+    let mut model_ms: f64 = 0.0;
+    let mut model_ms_known = false;
+    let mut cost_sum: f64 = 0.0;
+    let mut cost_priced: usize = 0;
+    let first_ts = group
+        .requests
+        .first()
+        .map(|r| r.timestamp)
+        .unwrap_or(group.timestamp);
+    let start_ms = group
+        .requests
+        .iter()
+        .filter_map(|r| r.turn_start_ms)
+        .filter(|ts| {
+            let delta = first_ts.saturating_sub(*ts);
+            (0..=600_000).contains(&delta)
+        })
+        .min()
+        .unwrap_or(first_ts);
+    let mut end_ms = first_ts;
     for row in &group.requests {
         let model = row
             .served
@@ -766,12 +898,38 @@ fn summarize_group(group: &mut RouteHistoryGroup) {
             generation += ms;
             generation_known = true;
         }
+        if let Some(ms) = row.duration_ms.filter(|ms| ms.is_finite() && *ms > 0.0) {
+            model_ms += ms;
+            model_ms_known = true;
+            end_ms = end_ms.max(row.timestamp.saturating_add(ms as i64));
+        } else {
+            end_ms = end_ms.max(row.timestamp);
+        }
+        if let Some(cost) = row.cost.filter(|c| c.is_finite() && *c >= 0.0) {
+            cost_sum += cost;
+            cost_priced += 1;
+        }
     }
     group.outcome = outcome;
     group.tokens = tokens_known.then_some(tokens);
     group.tokens_per_second = generation_known
         .then_some(output as f64 * 1000.0 / generation)
         .filter(|speed| speed.is_finite());
+    let raw_wall = (end_ms - start_ms) as f64;
+    group.duration_ms = if (100.0..=MAX_TASK_DURATION_MS).contains(&raw_wall) {
+        Some(raw_wall.max(if model_ms_known {
+            model_ms.min(MAX_TASK_DURATION_MS)
+        } else {
+            0.0
+        }))
+    } else if model_ms_known && (100.0..=MAX_TASK_DURATION_MS).contains(&model_ms) {
+        Some(model_ms)
+    } else {
+        None
+    };
+    group.model_duration_ms = model_ms_known.then_some(model_ms);
+    group.cost = (cost_priced > 0).then_some(cost_sum);
+    group.cost_priced = cost_priced;
 }
 
 pub fn query(
@@ -782,11 +940,92 @@ pub fn query(
     scope: HistoryScope,
     today: NaiveDate,
 ) -> Result<RouteHistoryData, String> {
-    query_with_budget(path, session, subagent, limit, scope, today, MAX_SCAN_BYTES)
+    query_with_extra_and_pricing_budget(
+        path,
+        None,
+        None,
+        session,
+        subagent,
+        limit,
+        scope,
+        today,
+        MAX_SCAN_BYTES,
+    )
 }
 
 pub fn query_with_budget(
     path: &Path,
+    session: &str,
+    subagent: Option<&str>,
+    limit: usize,
+    scope: HistoryScope,
+    today: NaiveDate,
+    max_scan_bytes: u64,
+) -> Result<RouteHistoryData, String> {
+    query_with_extra_and_pricing_budget(
+        path,
+        None,
+        None,
+        session,
+        subagent,
+        limit,
+        scope,
+        today,
+        max_scan_bytes,
+    )
+}
+
+pub fn query_with_extra(
+    path: &Path,
+    extra_path: Option<&Path>,
+    session: &str,
+    subagent: Option<&str>,
+    limit: usize,
+    scope: HistoryScope,
+    today: NaiveDate,
+) -> Result<RouteHistoryData, String> {
+    query_with_extra_and_pricing_budget(
+        path,
+        extra_path,
+        None,
+        session,
+        subagent,
+        limit,
+        scope,
+        today,
+        MAX_SCAN_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn query_with_extra_and_pricing(
+    path: &Path,
+    extra_path: Option<&Path>,
+    pricing: Option<&AgyPricing>,
+    session: &str,
+    subagent: Option<&str>,
+    limit: usize,
+    scope: HistoryScope,
+    today: NaiveDate,
+) -> Result<RouteHistoryData, String> {
+    query_with_extra_and_pricing_budget(
+        path,
+        extra_path,
+        pricing,
+        session,
+        subagent,
+        limit,
+        scope,
+        today,
+        MAX_SCAN_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn query_with_extra_and_pricing_budget(
+    path: &Path,
+    extra_path: Option<&Path>,
+    pricing: Option<&AgyPricing>,
     session: &str,
     subagent: Option<&str>,
     limit: usize,
@@ -806,14 +1045,47 @@ pub fn query_with_budget(
         scope.family.clone()
     };
     let scan = cached_completed(path, &scan_family, subagent, start_day, end_day, budget)?;
-    let mut warnings = scan.warnings.clone();
-    let covered_start = scan.covered_start.map(|day| day.max(start_day));
-    let covered_end = scan.covered_end.map(|day| day.min(end_day));
+    let extra_scan = match extra_path.filter(|p| p.exists()) {
+        Some(extra) => Some(cached_completed(
+            extra,
+            &scan_family,
+            subagent,
+            start_day,
+            end_day,
+            budget,
+        )?),
+        None => None,
+    };
+    let mut warnings =
+        if extra_scan.as_ref().is_some_and(|s| !s.records.is_empty()) && !path.exists() {
+            Vec::new()
+        } else {
+            scan.warnings.clone()
+        };
+    let covered_start = [
+        scan.covered_start,
+        extra_scan.as_ref().and_then(|s| s.covered_start),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .map(|day| day.max(start_day));
+    let covered_end = [
+        scan.covered_end,
+        extra_scan.as_ref().and_then(|s| s.covered_end),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .map(|day| day.min(end_day));
     let (covered_start_date, covered_end_date) = match (covered_start, covered_end) {
         (Some(a), Some(b)) if a <= b => (Some(a.to_string()), Some(b.to_string())),
         _ => (None, None),
     };
-    if scan.byte_limited {
+    let byte_limited = scan.byte_limited || extra_scan.as_ref().is_some_and(|s| s.byte_limited);
+    let malformed = scan.malformed + extra_scan.as_ref().map_or(0, |s| s.malformed);
+    let bytes_scanned = scan.bytes_scanned + extra_scan.as_ref().map_or(0, |s| s.bytes_scanned);
+    if byte_limited {
         let budget_mb = budget / (1024 * 1024);
         let covered_note = match (&covered_start_date, &covered_end_date) {
             (Some(a), Some(b)) if a == b => format!("，实际覆盖 {a}"),
@@ -824,11 +1096,21 @@ pub fn query_with_budget(
             "更早记录未读取（本次只读日志末尾 {budget_mb} MiB{covered_note}）"
         ));
     }
-    if scan.malformed > 0 {
-        warnings.push(format!("跳过 {} 条无法解析的超长或坏行", scan.malformed));
+    if malformed > 0 {
+        warnings.push(format!("跳过 {malformed} 条无法解析的超长或坏行"));
     }
-
-    let completed: Vec<RouteHistoryRow> = scan.records.iter().cloned().map(completed_row).collect();
+    let mut seen_ids = HashSet::new();
+    let mut completed: Vec<RouteHistoryRow> = Vec::new();
+    for rec in scan
+        .records
+        .iter()
+        .chain(extra_scan.iter().flat_map(|s| s.records.iter()))
+    {
+        if seen_ids.insert(rec.identity.clone()) {
+            completed.push(completed_row(rec.clone(), pricing));
+        }
+    }
+    completed.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
     let mut rows = merge_live(completed, &scope.routes);
 
     annotate_turns(&mut rows, &scope.turns);
@@ -848,8 +1130,8 @@ pub fn query_with_budget(
         covered_start_date,
         covered_end_date,
         scan_budget_bytes: budget,
-        bytes_scanned: scan.bytes_scanned,
-        byte_limited: scan.byte_limited,
+        bytes_scanned,
+        byte_limited,
         row_limited,
         group_limited: row_limited,
         groups,
@@ -1213,7 +1495,7 @@ mod tests {
             .records
             .clone()
             .into_iter()
-            .map(completed_row)
+            .map(|rec| completed_row(rec, None))
             .collect();
         fn by_route(rows: &[RouteHistoryRow], id: i64) -> &RouteHistoryRow {
             rows.iter().find(|row| row.route_id == Some(id)).unwrap()
@@ -1486,27 +1768,34 @@ mod tests {
     fn live_merge_prefers_ledger_and_drops_matched() {
         let now = Local::now().timestamp_millis();
         let row_for = |id: &str, route: i64, model: &str, ts: i64| {
-            completed_row(RawHistoryRecord {
-                identity: id.into(),
-                route_id: Some(route),
-                session: "s1".into(),
-                subagent: String::new(),
-                timestamp_ms: ts,
-                day: Local::now().date_naive(),
-                model: model.into(),
-                served: None,
-                provider: String::new(),
-                account: "a@x.com".into(),
-                effort: "high".into(),
-                status: Some(200),
-                tries: 1,
-                handed_on: false,
-                input: Some(10),
-                output: Some(20),
-                cache_read: None,
-                duration_ms: Some(2000.0),
-                ttft_ms: Some(500.0),
-            })
+            completed_row(
+                RawHistoryRecord {
+                    identity: id.into(),
+                    route_id: Some(route),
+                    session: "s1".into(),
+                    subagent: String::new(),
+                    timestamp_ms: ts,
+                    day: Local::now().date_naive(),
+                    model: model.into(),
+                    served: None,
+                    provider: String::new(),
+                    account: "a@x.com".into(),
+                    effort: "high".into(),
+                    status: Some(200),
+                    tries: 1,
+                    handed_on: false,
+                    input: Some(10),
+                    output: Some(20),
+                    cache_read: None,
+                    duration_ms: Some(2000.0),
+                    ttft_ms: Some(500.0),
+                    stop: String::new(),
+                    turn: None,
+                    turn_start_ms: None,
+                    local_source: false,
+                },
+                None,
+            )
         };
         let ledger = row_for("id-7", 7, "m1", now - 1000);
         let conflicting = row_for("id-12", 12, "m2", now - 1000);
@@ -1569,32 +1858,39 @@ mod tests {
         outcome: &str,
         tokens: Option<u64>,
     ) -> RouteHistoryRow {
-        let mut row = completed_row(RawHistoryRecord {
-            identity: id.into(),
-            route_id: Some(route),
-            session: "s1".into(),
-            subagent: String::new(),
-            timestamp_ms: ts,
-            day: Local::now().date_naive(),
-            model: "m1".into(),
-            served: None,
-            provider: String::new(),
-            account: "a@x.com".into(),
-            effort: "high".into(),
-            status: match outcome {
-                "success" => Some(200),
-                "failed" => Some(500),
-                "cancelled" => Some(499),
-                _ => None,
+        let mut row = completed_row(
+            RawHistoryRecord {
+                identity: id.into(),
+                route_id: Some(route),
+                session: "s1".into(),
+                subagent: String::new(),
+                timestamp_ms: ts,
+                day: Local::now().date_naive(),
+                model: "m1".into(),
+                served: None,
+                provider: String::new(),
+                account: "a@x.com".into(),
+                effort: "high".into(),
+                status: match outcome {
+                    "success" => Some(200),
+                    "failed" => Some(500),
+                    "cancelled" => Some(499),
+                    _ => None,
+                },
+                tries: 1,
+                handed_on: false,
+                input: tokens,
+                output: tokens,
+                cache_read: None,
+                duration_ms: Some(2000.0),
+                ttft_ms: Some(1000.0),
+                stop: String::new(),
+                turn: None,
+                turn_start_ms: None,
+                local_source: false,
             },
-            tries: 1,
-            handed_on: false,
-            input: tokens,
-            output: tokens,
-            cache_read: None,
-            duration_ms: Some(2000.0),
-            ttft_ms: Some(1000.0),
-        });
+            None,
+        );
         row.outcome = outcome.into();
         row.tokens = tokens;
         row
@@ -1796,5 +2092,73 @@ mod tests {
             Some(today.to_string().as_str())
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn history_groups_compute_task_duration_cost_and_local_turns() {
+        let pricing = AgyPricing::load(None, None);
+        let make = |id: &str,
+                    ts: i64,
+                    ms: f64,
+                    stop: &str,
+                    turn: Option<i64>,
+                    turn_start_ms: Option<i64>,
+                    local: bool| {
+            completed_row(
+                RawHistoryRecord {
+                    identity: id.into(),
+                    route_id: None,
+                    session: "s1".into(),
+                    subagent: String::new(),
+                    timestamp_ms: ts,
+                    day: Local::now().date_naive(),
+                    model: "gemini-4-neon".into(),
+                    served: None,
+                    provider: String::new(),
+                    account: "a@x.com".into(),
+                    effort: "high".into(),
+                    status: Some(200),
+                    tries: 1,
+                    handed_on: false,
+                    input: Some(1_000_000),
+                    output: Some(100_000),
+                    cache_read: Some(0),
+                    duration_ms: Some(ms),
+                    ttft_ms: Some(500.0),
+                    stop: stop.into(),
+                    turn,
+                    turn_start_ms,
+                    local_source: local,
+                },
+                Some(&pricing),
+            )
+        };
+        // Antigravity 同轮两步应自动合并并按 turn_start_ms 算墙钟耗时与费用。
+        let agy_rows = vec![
+            make("a1", 102_000, 3_000.0, "", Some(1), Some(100_000), true),
+            make("a2", 108_000, 4_000.0, "", Some(1), Some(100_000), true),
+        ];
+        let agy_groups = group_rows(agy_rows);
+        assert_eq!(agy_groups.len(), 1);
+        assert_eq!(agy_groups[0].count, 2);
+        assert!((agy_groups[0].duration_ms.unwrap() - 12_000.0).abs() < 1.0);
+        assert!((agy_groups[0].model_duration_ms.unwrap() - 7_000.0).abs() < 1.0);
+        assert_eq!(agy_groups[0].cost_priced, 2);
+        // builtin gemini-4-neon: $3/1M in + $15/1M out => 每步 $4.5，两步 $9.0
+        assert!((agy_groups[0].cost.unwrap() - 9.0).abs() < 1e-6);
+
+        // Magpie 无 TurnRecord 时按 tool_calls -> stop 折叠为一轮，之后的新请求单独成轮。
+        let gw_rows = vec![
+            make("g1", 200_000, 3_000.0, "tool_calls", None, None, false),
+            make("g2", 208_000, 5_000.0, "stop", None, None, false),
+            make("g3", 220_000, 4_000.0, "stop", None, None, false),
+        ];
+        let gw_groups = group_rows(gw_rows);
+        assert_eq!(gw_groups.len(), 2);
+        assert_eq!(gw_groups[0].count, 1);
+        assert!((gw_groups[0].duration_ms.unwrap() - 4_000.0).abs() < 1.0);
+        assert_eq!(gw_groups[1].count, 2);
+        assert!((gw_groups[1].duration_ms.unwrap() - 13_000.0).abs() < 1.0);
+        assert!((gw_groups[1].model_duration_ms.unwrap() - 8_000.0).abs() < 1.0);
     }
 }

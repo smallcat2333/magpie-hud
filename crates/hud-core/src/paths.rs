@@ -21,6 +21,16 @@ pub fn config_path() -> PathBuf {
     base.join("magpie-hud").join("config.json")
 }
 
+pub fn magpie_models_cache_path() -> PathBuf {
+    #[cfg(not(windows))]
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("magpie").join("models.json");
+    }
+    directories_base()
+        .join(".cache")
+        .join("magpie")
+        .join("models.json")
+}
 pub fn local_timezone() -> String {
     if let Some(tz) = std::env::var("TZ")
         .ok()
