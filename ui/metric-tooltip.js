@@ -379,11 +379,11 @@
       models.push({
         ...m,
         speedMean,
-        speedCount: speedBox ? speedBox.count : m.speedSamples,
+        speedCount: m.speedSamples > 0 ? m.speedSamples : (speedBox ? speedBox.count : 0),
         ttftMean,
-        ttftCount: ttftBox ? ttftBox.count : m.ttftSamples,
+        ttftCount: m.ttftSamples > 0 ? m.ttftSamples : (ttftBox ? ttftBox.count : 0),
         taskMean,
-        taskSamples: taskBox ? taskBox.count : m.taskDurationSamples,
+        taskSamples: m.taskDurationSamples > 0 ? m.taskDurationSamples : (taskBox ? taskBox.count : 0),
         cacheRate,
         estCost,
         costIsEstimated,
@@ -881,7 +881,7 @@
     const agg = aggregateModels(state?.modelUsage, state?.modelPrices);
     const taskCount = agg.totalTaskCount || Math.max(0, Number(daily.taskCount) || 0);
     const liveTtftMs = agg.ttftBox ? agg.ttftBox.mean : (Number.isFinite(daily.ttftMs) ? daily.ttftMs : null);
-    const liveTtftCount = agg.ttftBox ? agg.ttftBox.count : Math.max(0, Number(daily.ttftSamples) || 0);
+    const liveTtftCount = Math.max(0, Number(daily.ttftSamples) || 0) || (agg.ttftBox ? agg.ttftBox.count : 0);
     const liveTaskMs = agg.taskBox ? agg.taskBox.mean : (Number.isFinite(daily.taskDurationMs) ? daily.taskDurationMs : null);
     const liveTaskModelMs = agg.taskBox && agg.taskBox.pairedMean !== null
       ? agg.taskBox.pairedMean

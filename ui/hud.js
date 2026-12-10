@@ -1081,7 +1081,7 @@
     }
     const ttftIqr = iqrSummary(ttftSamples, null, true);
     const ttftMs = ttftIqr ? ttftIqr.mean : (Number.isFinite(stats.ttftMs) ? stats.ttftMs : null);
-    const ttftCount = ttftIqr ? ttftIqr.count : (Number(stats.ttftSamples) || 0);
+    const ttftCount = (Number(stats.ttftSamples) || 0) || (ttftIqr ? ttftIqr.count : 0);
     metric('ttft-metric', 'daily-ttft', formatStatDuration(ttftMs), `TTFT 首字延迟 · ${scope}\n${ttftMs !== null
       ? `${formatStatDuration(ttftMs)}（Q1–Q3 均值，${ttftCount} 条有效成功请求）\n越小表示模型启动响应越快。`
       : '暂无带首响时间戳的成功请求样本。'}`);
@@ -1380,13 +1380,6 @@
     }
     if (byId('quota-scope').value === 'all') {
       for (const quota of snapshot.quotas || []) {
-        const account = quota.user || quota.name || quota.provider;
-        const key = JSON.stringify([quota.provider.toLowerCase(), account, quota.name]);
-        pushQuota(key, { provider: quota.provider, account }, new Set(), quota);
-      }
-    } else if (!entries.length && (snapshot.quotas || []).length) {
-      const healthy = snapshot.quotas.filter(quota => !quota.error && (quota.windows?.length || quota.balance));
-      for (const quota of healthy) {
         const account = quota.user || quota.name || quota.provider;
         const key = JSON.stringify([quota.provider.toLowerCase(), account, quota.name]);
         pushQuota(key, { provider: quota.provider, account }, new Set(), quota);
