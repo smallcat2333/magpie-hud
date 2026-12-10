@@ -2115,7 +2115,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "magpie-hud"
-version = "1.0.43"
+version = "1.0.44"
 dependencies = [
  "chrono",
  "keyring",
@@ -2126,12 +2126,14 @@ dependencies = [
  "tauri-build",
  "ureq",
  "url",
+ "webview2-com",
  "windows 0.61.3",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
 name = "magpie-hud-core"
-version = "1.0.43"
+version = "1.0.44"
 dependencies = [
  "chrono",
  "iana-time-zone",
@@ -2144,12 +2146,13 @@ dependencies = [
 
 [[package]]
 name = "magpie-hud-server"
-version = "1.0.43"
+version = "1.0.44"
 dependencies = [
  "async-stream",
  "axum",
  "chrono",
  "clap",
+ "flate2",
  "futures-core",
  "hex",
  "http-body-util",

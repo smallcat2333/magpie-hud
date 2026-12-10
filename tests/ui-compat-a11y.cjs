@@ -18,7 +18,7 @@ for (const file of fs.readdirSync(uiDir).filter(name => name.endsWith('.css')).s
 }
 
 const indexHtml = fs.readFileSync(path.join(uiDir, 'index.html'), 'utf8');
-for (const id of ['tokens-metric', 'speed-metric', 'cost-metric', 'cache-metric', 'calls-metric', 'average-metric']) {
+for (const id of ['tokens-metric', 'speed-metric', 'cost-metric', 'cache-metric', 'calls-metric', 'average-metric', 'ttft-metric', 'task-time-metric']) {
   const pattern = new RegExp(`id="${id}"[^>]*role="button"[^>]*tabindex="0"`);
   assert.ok(pattern.test(indexHtml), `ui/index.html 中 #${id} 必须具备 role="button" 和 tabindex="0"`);
 }

@@ -163,6 +163,7 @@ struct Health {
 
 struct Core {
     usage_path: PathBuf,
+    cache_dir: PathBuf,
     agy_usage_path: Option<PathBuf>,
     agy_config: agy::AgyConfig,
     agy_pricing: agy::AgyPricing,
@@ -173,6 +174,10 @@ struct Core {
     reader: Arc<Mutex<crate::reader::LogReader>>,
 
     base: Arc<usage::RouteSnapshot>,
+    ledger_payload_key: u64,
+    last_base_ptr: usize,
+    cached_model_prices_key: u64,
+    cached_model_prices: std::collections::BTreeMap<String, agy::ModelPrice>,
     live: live::LiveState,
     telemetry: telemetry::Telemetry,
 
@@ -189,6 +194,9 @@ struct Core {
 
 impl Core {
     fn new(config: &ServiceConfig, rev_signal: Arc<(Mutex<u64>, Condvar)>) -> Self {
+        if !config.cache_dir.as_os_str().is_empty() {
+            crate::tail::set_day_index_cache_dir(config.cache_dir.clone());
+        }
         let mut reader = crate::reader::LogReader::new(Local::now().date_naive());
         reader
             .ledger
@@ -227,8 +235,10 @@ impl Core {
         telemetry.has_gateway_records = reader.ledger.has_gateway_records();
         let (log_error, missing) = (update.error, update.missing);
         let base = update.base;
+        let last_base_ptr = Arc::as_ptr(&base) as usize;
         let mut core = Self {
             usage_path: config.usage_path.clone(),
+            cache_dir: config.cache_dir.clone(),
             agy_usage_path,
             agy_config: config.agy.clone(),
             agy_pricing,
@@ -243,6 +253,10 @@ impl Core {
                 ),
             reader: Arc::new(Mutex::new(reader)),
             base: Arc::clone(&base),
+            ledger_payload_key: 1,
+            last_base_ptr,
+            cached_model_prices_key: 0,
+            cached_model_prices: std::collections::BTreeMap::new(),
             live: live::LiveState::default(),
             telemetry,
             snapshot: Arc::clone(&base),
@@ -260,6 +274,11 @@ impl Core {
     }
 
     fn refresh(&mut self) {
+        let base_ptr = Arc::as_ptr(&self.base) as usize;
+        if base_ptr != self.last_base_ptr {
+            self.last_base_ptr = base_ptr;
+            self.ledger_payload_key = self.ledger_payload_key.wrapping_add(1).max(1);
+        }
         let mut snapshot = (*self.base).clone();
         if snapshot.date == self.snapshot.date
             && snapshot.daily.requests > self.snapshot.daily.requests
@@ -272,9 +291,14 @@ impl Core {
         self.telemetry.apply(&mut snapshot);
         self.channels.apply(&mut snapshot);
         snapshot.trim_sessions(usage::SNAPSHOT_RECENT_SESSION_CAP);
-        snapshot.model_prices = self
-            .agy_pricing
-            .prices_for_models(snapshot.model_usage.iter().map(|m| m.model.as_str()));
+        if self.cached_model_prices_key != self.ledger_payload_key {
+            self.cached_model_prices = self
+                .agy_pricing
+                .prices_for_models(snapshot.model_usage.iter().map(|m| m.model.as_str()));
+            self.cached_model_prices_key = self.ledger_payload_key;
+        }
+        snapshot.model_prices = self.cached_model_prices.clone();
+        snapshot.ledger_payload_key = self.ledger_payload_key;
         snapshot.revision = self.snapshot.revision;
         if snapshot != *self.snapshot {
             snapshot.revision = self.snapshot.revision + 1;
@@ -442,6 +466,12 @@ impl Service {
                 let args: DateArgs = parse_args(args)?;
                 serde_json::to_value(self.date_stats(&args.date)?)
             }
+            "query_recent_days" => {
+                let args: RecentDaysArgs = parse_args(args)?;
+                serde_json::to_value(
+                    self.recent_days(&args.date, args.days.unwrap_or(query::DEFAULT_RECENT_DAYS))?,
+                )
+            }
             "query_month_usage" => {
                 let args: MonthArgs = parse_args(args)?;
                 let (path, agy_path, include) = {
@@ -566,23 +596,7 @@ impl Service {
             if day == today && core.snapshot.date == today.to_string() {
                 return Ok(query::view_from_snapshot(&core.snapshot, today));
             }
-            let metadata = std::fs::metadata(&core.usage_path).ok();
-            let agy_meta = core
-                .agy_usage_path
-                .as_deref()
-                .and_then(|p| std::fs::metadata(p).ok());
-            let created = metadata.as_ref().and_then(|meta| meta.created().ok());
-            let modified = match (
-                metadata.as_ref().and_then(|meta| meta.modified().ok()),
-                agy_meta.as_ref().and_then(|meta| meta.modified().ok()),
-            ) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            let len = metadata
-                .as_ref()
-                .map_or(0, std::fs::Metadata::len)
-                .saturating_add(agy_meta.as_ref().map_or(0, std::fs::Metadata::len));
+            let (created, modified, len) = usage_file_meta(&core);
             if day < today {
                 if let Some(view) =
                     core.history
@@ -618,6 +632,162 @@ impl Service {
                 .store(day, host, created, modified, len, view.clone());
         }
         Ok(view)
+    }
+
+    pub fn recent_days(&self, date: &str, days: u32) -> Result<query::RecentDaysView, String> {
+        let clamped = days.clamp(1, query::MAX_RECENT_DAYS);
+        let today = Local::now().date_naive();
+        let end_day = query::parse_date(date, today)?;
+        let start_day = end_day - chrono::Duration::days(i64::from(clamped - 1));
+        let mut ordered_days = Vec::with_capacity(clamped as usize);
+        let mut cursor = start_day;
+        loop {
+            ordered_days.push(cursor);
+            if cursor >= end_day {
+                break;
+            }
+            cursor = cursor.succ_opt().ok_or("日期超出支持范围")?;
+        }
+
+        let (
+            path,
+            agy_path,
+            pricing,
+            host,
+            include,
+            created,
+            modified,
+            len,
+            snapshot_is_today,
+            mut resolved,
+            missing_days,
+        ) = {
+            let core = self.lock();
+            let (created, modified, len) = usage_file_meta(&core);
+            let snapshot_is_today = end_day == today && core.snapshot.date == today.to_string();
+            if snapshot_is_today && clamped == 1 {
+                let today_points = query::day_points(
+                    today,
+                    &core.snapshot.daily,
+                    &core.snapshot.agent_stats,
+                    &core.snapshot.model_usage,
+                );
+                return Ok(query::assemble_recent_days(end_day, &[today_points]));
+            }
+            if let Some(mut cached_points) = core.history.fresh_recent(
+                end_day,
+                clamped,
+                &core.magpie_host,
+                modified,
+                len,
+                !snapshot_is_today,
+            ) {
+                if snapshot_is_today {
+                    cached_points.push(query::day_points(
+                        today,
+                        &core.snapshot.daily,
+                        &core.snapshot.agent_stats,
+                        &core.snapshot.model_usage,
+                    ));
+                }
+                return Ok(query::assemble_recent_days(end_day, &cached_points));
+            }
+
+            let mut resolved: Vec<Option<query::DayPoints>> = vec![None; ordered_days.len()];
+            let mut missing_days = Vec::new();
+            for (idx, &day) in ordered_days.iter().enumerate() {
+                if day == today && snapshot_is_today {
+                    resolved[idx] = Some(query::day_points(
+                        day,
+                        &core.snapshot.daily,
+                        &core.snapshot.agent_stats,
+                        &core.snapshot.model_usage,
+                    ));
+                } else if day < today {
+                    if let Some(view) =
+                        core.history
+                            .fresh(day, &core.magpie_host, created, modified, len, today)
+                    {
+                        resolved[idx] = Some(query::day_points(
+                            day,
+                            &view.daily,
+                            &view.agent_stats,
+                            &view.model_usage,
+                        ));
+                    } else {
+                        missing_days.push((idx, day));
+                    }
+                } else {
+                    missing_days.push((idx, day));
+                }
+            }
+            (
+                core.usage_path.clone(),
+                core.agy_usage_path.clone(),
+                core.agy_pricing.clone(),
+                core.magpie_host.clone(),
+                core.include_unassociated,
+                created,
+                modified,
+                len,
+                snapshot_is_today,
+                resolved,
+                missing_days,
+            )
+        };
+
+        let mut gateway_online = true;
+        let mut fetched_days = Vec::with_capacity(missing_days.len());
+        for (idx, day) in missing_days {
+            let fetched = query::fetch_day_with_options(
+                &path,
+                agy_path.as_deref(),
+                &pricing,
+                &host,
+                day,
+                include,
+                true,
+                query::RECENT_DAYS_GATEWAY_TIMEOUT,
+                &mut gateway_online,
+            )?;
+            let points = query::day_points(
+                day,
+                &fetched.daily,
+                &fetched.agent_stats,
+                &fetched.model_usage,
+            );
+            resolved[idx] = Some(points);
+            if day < today {
+                fetched_days.push((day, fetched));
+            }
+        }
+
+        let all_points: Vec<query::DayPoints> = resolved.into_iter().flatten().collect();
+        let mut core = self.lock();
+        let snapshot_earliest = core.snapshot.earliest_date.clone();
+        for (day, fetched) in fetched_days {
+            let view = query::assemble_day(day, today, &snapshot_earliest, fetched);
+            core.history
+                .store(day, host.clone(), created, modified, len, view);
+        }
+        if snapshot_is_today {
+            if all_points.len() > 1 {
+                let historical = all_points[..all_points.len() - 1].to_vec();
+                core.history
+                    .store_recent(end_day, clamped, host, modified, len, false, historical);
+            }
+        } else if end_day < today {
+            core.history.store_recent(
+                end_day,
+                clamped,
+                host,
+                modified,
+                len,
+                true,
+                all_points.clone(),
+            );
+        }
+        Ok(query::assemble_recent_days(end_day, &all_points))
     }
 
     fn route_history(&self, args: HistoryArgs) -> Result<history::RouteHistoryData, String> {
@@ -956,9 +1126,13 @@ impl Service {
     }
 
     fn spawn_agy(self: &Arc<Self>) {
-        let (agy_config, agy_path) = {
+        let (agy_config, agy_path, cache_dir) = {
             let core = self.lock();
-            (core.agy_config.clone(), core.agy_usage_path.clone())
+            (
+                core.agy_config.clone(),
+                core.agy_usage_path.clone(),
+                core.cache_dir.clone(),
+            )
         };
         let Some(ledger_path) = agy_path else { return };
         if !agy_config.has_sources() {
@@ -967,7 +1141,10 @@ impl Service {
         let shared = self.clone_handle();
         let power = Arc::clone(&self.power);
         self.spawn(move || {
-            let mut collector = agy::AgyCollector::new(agy_config, ledger_path);
+            let mut collector = agy::AgyCollector::new(agy_config, ledger_path.clone());
+            if ledger_path.parent().is_some() && !cache_dir.as_os_str().is_empty() {
+                collector = collector.with_cursor_cache(cache_dir.join("agy-cursors-v1.json"));
+            }
             while !power.is_stopped() {
                 let update = collector.poll();
                 let background = power.is_background();
@@ -1048,13 +1225,18 @@ impl Service {
                         last_children = Instant::now();
                     }
                     let mut core = shared.lock();
+                    let aliases_changed = core.live.aliases != aliases;
                     if core.live.names != names
-                        || core.live.aliases != aliases
+                        || aliases_changed
                         || core.live.child_labels != child_labels
                     {
                         core.live.names = names.clone();
                         core.live.aliases = aliases.clone();
                         core.live.child_labels = child_labels.clone();
+                        if aliases_changed {
+                            core.ledger_payload_key =
+                                core.ledger_payload_key.wrapping_add(1).max(1);
+                        }
                         core.refresh();
                     }
                 }
@@ -1310,6 +1492,33 @@ fn probe_value(probe: &Probe) -> Value {
     })
 }
 
+fn usage_file_meta(
+    core: &Core,
+) -> (
+    Option<std::time::SystemTime>,
+    Option<std::time::SystemTime>,
+    u64,
+) {
+    let metadata = std::fs::metadata(&core.usage_path).ok();
+    let agy_meta = core
+        .agy_usage_path
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok());
+    let created = metadata.as_ref().and_then(|meta| meta.created().ok());
+    let modified = match (
+        metadata.as_ref().and_then(|meta| meta.modified().ok()),
+        agy_meta.as_ref().and_then(|meta| meta.modified().ok()),
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let len = metadata
+        .as_ref()
+        .map_or(0, std::fs::Metadata::len)
+        .saturating_add(agy_meta.as_ref().map_or(0, std::fs::Metadata::len));
+    (created, modified, len)
+}
+
 fn parse_args<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|_| "查询参数无效".to_string())
 }
@@ -1318,6 +1527,14 @@ fn parse_args<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, String> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DateArgs {
     date: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RecentDaysArgs {
+    date: String,
+    #[serde(default)]
+    days: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -1521,6 +1738,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[cfg(feature = "agy-sqlite")]
     #[test]
     fn agy_desktop_and_cli_collect_price_running_cards_and_queries_end_to_end() {
         let dir = std::env::temp_dir().join(format!("hud-core-agy-e2e-{}", std::process::id()));
@@ -1852,6 +2070,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "agy-sqlite")]
     #[test]
     fn background_power_mode_keeps_agy_collecting_to_disk_and_syncs_on_resume() {
         let dir = std::env::temp_dir().join(format!("hud-core-agy-bg-{}", std::process::id()));
@@ -2026,6 +2245,263 @@ mod tests {
         );
 
         service.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_days_returns_chronological_points_agents_iqr_and_caches() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let today = Local::now().date_naive();
+        let d2 = today - chrono::Duration::days(2);
+        let d1 = today - chrono::Duration::days(1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&http_hits);
+        let stop_server = Arc::new(AtomicUsize::new(0));
+        let stop_clone = Arc::clone(&stop_server);
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            while stop_clone.load(Ordering::SeqCst) == 0 {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut request_line = String::new();
+                        let _ = reader.read_line(&mut request_line);
+                        loop {
+                            let mut hdr = String::new();
+                            if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" {
+                                break;
+                            }
+                        }
+                        if request_line.contains("/v1/magpie/usage") {
+                            let period = request_line
+                                .split("period=")
+                                .nth(1)
+                                .and_then(|s| s.split_whitespace().next())
+                                .unwrap_or("today")
+                                .to_string();
+                            if period.contains("..") {
+                                hits_clone.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let since = period
+                                .split("..")
+                                .next()
+                                .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+                                .unwrap_or(today)
+                                .and_hms_opt(0, 0, 0)
+                                .unwrap()
+                                .and_local_timezone(Local)
+                                .single()
+                                .unwrap()
+                                .to_rfc3339();
+                            let body = json!({
+                                "period": period,
+                                "since": since,
+                                "calls": 1,
+                                "cost": 0.42,
+                                "unpriced": 0,
+                                "sessions": [],
+                                "series": []
+                            })
+                            .to_string();
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                        } else {
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "hud-core-service-recent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let usage_path = dir.join("usage.jsonl");
+        let ts_of = |d: chrono::NaiveDate, sec: u32| {
+            d.and_hms_opt(10, 0, sec)
+                .unwrap()
+                .and_local_timezone(Local)
+                .single()
+                .unwrap()
+                .to_rfc3339()
+        };
+        let lines = [
+            json!({
+                "t": ts_of(d2, 0),
+                "rid": "d2-1",
+                "session": "s-d2",
+                "agent": "Claude Code",
+                "provider": "claude",
+                "providerAccount": "a@example.com",
+                "model": "claude-opus-4-6",
+                "effort": "high",
+                "in": 300,
+                "out": 100,
+                "cache_read": 600,
+                "ms": 2000,
+                "ttft_ms": 200,
+                "stop": "end_turn",
+                "status": 200
+            })
+            .to_string(),
+            json!({
+                "t": ts_of(d1, 0),
+                "rid": "d1-1",
+                "session": "s-d1",
+                "agent": "Codex",
+                "provider": "codex",
+                "providerAccount": "b@example.com",
+                "model": "gpt-6.2-sol",
+                "effort": "medium",
+                "in": 500,
+                "out": 200,
+                "cache_read": 300,
+                "ms": 3000,
+                "ttft_ms": 400,
+                "stop": "stop",
+                "status": 200
+            })
+            .to_string(),
+            json!({
+                "t": ts_of(today, 0),
+                "rid": "t-1",
+                "session": "s-today",
+                "agent": "Claude Code",
+                "provider": "claude",
+                "providerAccount": "a@example.com",
+                "model": "claude-opus-4-6",
+                "effort": "high",
+                "in": 700,
+                "out": 300,
+                "cache_read": 1000,
+                "ms": 2500,
+                "ttft_ms": 500,
+                "stop": "end_turn",
+                "status": 200
+            })
+            .to_string(),
+        ];
+        std::fs::write(&usage_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let service = Service::start(ServiceConfig {
+            usage_path,
+            magpie_host: addr.to_string(),
+            cache_dir: dir.join("cache"),
+            include_unassociated: false,
+            history_scan_bytes: None,
+            agy: crate::agy::AgyConfig::disabled(),
+        });
+
+        let before = http_hits.load(Ordering::SeqCst);
+        let first = service.recent_days(&today.to_string(), 3).unwrap();
+        let after_first = http_hits.load(Ordering::SeqCst);
+        assert_eq!(first.end_date, today.to_string());
+        assert_eq!(first.days.len(), 3);
+        assert_eq!(first.days[0].date, d2.to_string());
+        assert_eq!(first.days[1].date, d1.to_string());
+        assert_eq!(first.days[2].date, today.to_string());
+        assert_eq!(first.days[0].input_tokens, 300);
+        assert_eq!(first.days[0].output_tokens, 100);
+        assert_eq!(first.days[0].cache_read_tokens, 600);
+        assert_eq!(first.days[0].tokens, 1000);
+        assert_eq!(first.days[0].ttft_ms, Some(200.0));
+        assert_eq!(first.days[0].task_count, 1);
+        assert_eq!(first.days[0].task_duration_ms, Some(2000.0));
+        assert_eq!(first.days[0].task_model_ms, Some(2000.0));
+        assert_eq!(first.days[0].cost, Some(0.42));
+        assert_eq!(first.days[1].input_tokens, 500);
+        assert_eq!(first.days[2].input_tokens, 700);
+
+        assert_eq!(first.agent_days.len(), 2);
+        let claude = first
+            .agent_days
+            .iter()
+            .find(|a| a.agent == "Claude Code")
+            .expect("Claude Code agent_days");
+        assert_eq!(claude.days.len(), 3);
+        assert_eq!(claude.days[0].requests, 1);
+        assert_eq!(claude.days[1].requests, 0);
+        assert_eq!(claude.days[2].requests, 1);
+        assert_eq!(claude.days[2].input_tokens, 700);
+        let codex = first
+            .agent_days
+            .iter()
+            .find(|a| a.agent == "Codex")
+            .expect("Codex agent_days");
+        assert_eq!(codex.days[0].requests, 0);
+        assert_eq!(codex.days[1].requests, 1);
+        assert_eq!(codex.days[2].requests, 0);
+
+        // Background usage_loop may also query `period=today`; wait briefly and record baseline before cached query.
+        let hits_before_second = http_hits.load(Ordering::SeqCst);
+        let second_val = service
+            .query(
+                "query_recent_days",
+                json!({ "date": today.to_string(), "days": 3 }),
+            )
+            .unwrap();
+        let second: query::RecentDaysView = serde_json::from_value(second_val).unwrap();
+        let hits_after_second = http_hits.load(Ordering::SeqCst);
+        assert_eq!(second.days[0], first.days[0]);
+        assert_eq!(second.days[1], first.days[1]);
+        assert_eq!(second.agent_days.len(), 2);
+        assert!(
+            after_first >= before + 2,
+            "首次查询应获取2天历史费用: before={before}, after={after_first}"
+        );
+        // Repeated call should hit HistoryCache without fetching past days again.
+        assert_eq!(
+            hits_after_second - hits_before_second,
+            0,
+            "缓存命中不应再次请求历史网关费用"
+        );
+
+        // Clamping check: days=99 clamps to 14, omitted days defaults to 7.
+        let clamped_val = service
+            .query(
+                "query_recent_days",
+                json!({ "date": d1.to_string(), "days": 99 }),
+            )
+            .unwrap();
+        let clamped: query::RecentDaysView = serde_json::from_value(clamped_val).unwrap();
+        assert_eq!(clamped.days.len(), 14);
+        let default_val = service
+            .query("query_recent_days", json!({ "date": d1.to_string() }))
+            .unwrap();
+        let default_view: query::RecentDaysView = serde_json::from_value(default_val).unwrap();
+        assert_eq!(default_view.days.len(), 7);
+
+        service.stop();
+        stop_server.store(1, Ordering::SeqCst);
+        let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

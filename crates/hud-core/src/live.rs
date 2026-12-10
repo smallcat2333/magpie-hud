@@ -1353,19 +1353,31 @@ impl LiveState {
                 folded[existing].task_duration_ms += row.task_duration_ms;
                 folded[existing].task_duration_samples += row.task_duration_samples;
                 folded[existing].task_model_ms += row.task_model_ms;
+                folded[existing].task_model_raw_ms += row.task_model_raw_ms;
+                folded[existing].ttft_total_ms += row.ttft_total_ms;
+                folded[existing].ttft_samples += row.ttft_samples;
                 folded[existing]
                     .speed_tps_x10
                     .extend_from_slice(&row.speed_tps_x10);
+                folded[existing]
+                    .ttft_ms_samples
+                    .extend_from_slice(&row.ttft_ms_samples);
                 folded[existing]
                     .task_durations
                     .extend_from_slice(&row.task_durations);
                 folded[existing]
                     .task_model_durations
                     .extend_from_slice(&row.task_model_durations);
+                folded[existing]
+                    .task_model_raw_durations
+                    .extend_from_slice(&row.task_model_raw_durations);
             } else {
                 index.insert(key, folded.len());
                 folded.push(crate::usage::ModelUsage { session, ..row });
             }
+        }
+        for row in &mut folded {
+            row.cap_samples();
         }
         view.model_usage = folded;
     }

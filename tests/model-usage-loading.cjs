@@ -191,10 +191,12 @@ const modelColors = app => Object.fromEntries(app.elements.get('model-usage-plot
   }, [{
     model: 'gemini-4-neon', effort: 'high', requests: 2, tokens: 62_700_000,
     outputTokens: 12_000, generationMs: 100_000, speedSamples: 2,
+    ttftTotalMs: 1000, ttftSamples: 2, ttftMsSamples: [400, 600],
     cacheReadTokens: 945_000, cacheDenominatorTokens: 1_000_000,
   }, {
     model: 'claude-fable-5-2', effort: 'high', requests: 1, tokens: 12_000_000,
     outputTokens: 6_000, generationMs: 100_000, speedSamples: 1,
+    ttftTotalMs: 2500, ttftSamples: 1, ttftMsSamples: [2500],
     cacheReadTokens: 500_000, cacheDenominatorTokens: 1_000_000,
   }, {
     model: 'gateway-only-model', effort: 'high', requests: 1, tokens: 5_000_000,
@@ -222,22 +224,26 @@ const modelColors = app => Object.fromEntries(app.elements.get('model-usage-plot
   assert.match(neonTip, /62\.7M/, '悬浮卡应展示 Token');
   assert.match(neonTip, /\$12\.34/, 'Token 模式下悬浮卡也应展示已加载的费用');
   assert.match(neonTip, /120\.0/, '悬浮卡应展示 TPS');
+  assert.match(neonTip, /500ms/, '悬浮卡应展示 TTFT');
   assert.match(neonTip, /94\.5%/, '悬浮卡应展示缓存命中率');
   assert.match(neonTip, /输入\s+\$3.*输出\s+\$15.*缓存\s+\$0\.15/, '悬浮卡应展示每百万 Token 定价');
   const neonBars = findAll(neonTooltip, el => el.className?.includes('model-usage-bar-fill'));
-  assert.equal(neonBars.length, 7, '4 个指标 + 3 项定价（输入/输出/缓存）应各有 1 条内嵌对比进度条');
+  assert.equal(neonBars.length, 9, '6 个指标 + 3 项定价（输入/输出/缓存）应各有 1 条内嵌对比进度条');
   assert.equal(neonBars[0].style.width, '100.0%', 'Token 最高的模型应占满 0-最高 进度条（100.0%）');
   assert.equal(neonBars[1].style.width, '50.0%', '费用 $12.34 相对当日最高 $24.68 应为 50.0%');
   assert.equal(neonBars[2].style.width, '40.0%', 'TPS 120.0 按 0-300 刻度应为 40.0%');
-  assert.equal(neonBars[3].style.width, '94.5%', '缓存 94.5% 按 0-100% 刻度应为 94.5%');
-  assert.equal(neonBars[4].style.width, '30.0%', '输入单价 $3 按 0-$10 刻度应为 30.0%');
-  assert.equal(neonBars[5].style.width, '30.0%', '输出单价 $15 按 0-$50 刻度应为 30.0%');
-  assert.equal(neonBars[6].style.width, '15.0%', '缓存单价 $0.15 按 0-$1 刻度应为 15.0%');
+  assert.equal(neonBars[3].style.width, '10.0%', 'TTFT 500ms 按 0-5.0s 刻度应为 10.0%');
+  assert.equal(neonBars[4].style.width, '94.5%', '缓存 94.5% 按 0-100% 刻度应为 94.5%');
+  assert.equal(neonBars[5].style.width, '100.0%', '调用 2 次相对当日最高 2 次应为 100.0%');
+  assert.equal(neonBars[6].style.width, '30.0%', '输入单价 $3 按 0-$10 刻度应为 30.0%');
+  assert.equal(neonBars[7].style.width, '30.0%', '输出单价 $15 按 0-$50 刻度应为 30.0%');
+  assert.equal(neonBars[8].style.width, '15.0%', '缓存单价 $0.15 按 0-$1 刻度应为 15.0%');
   const neonMetrics = findAll(neonTooltip, el => el.className === 'model-usage-metric');
-  assert.deepEqual(neonMetrics.map(el => el.dataset.tone), ['tokens', 'cost', 'speed', 'cache'], '4 个指标格应绑定与顶部统计一致的色系标识');
+  assert.deepEqual(neonMetrics.map(el => el.dataset.tone), ['tokens', 'cost', 'speed', 'ttft', 'cache', 'calls'], '6 个指标格应绑定与顶部统计一致的色系标识');
   assert.match(neonMetrics[0].title, /今日最高：62\.7M/, 'Token 悬停提示应展示 0 到当日最高');
   assert.match(neonMetrics[2].title, /刻度：0\.0 – 300\.0/, 'TPS 悬停提示应展示 0 到 300 刻度');
-  assert.match(neonMetrics[3].title, /刻度：0\.0% – 100\.0%/, '缓存悬停提示应展示 0% 到 100% 刻度');
+  assert.match(neonMetrics[3].title, /刻度：0ms – 5\.0s/, 'TTFT 悬停提示应展示 0 到 5.0s 刻度');
+  assert.match(neonMetrics[4].title, /刻度：0\.0% – 100\.0%/, '缓存悬停提示应展示 0% 到 100% 刻度');
   const neonPricingItems = findAll(neonTooltip, el => el.className === 'model-usage-pricing-item');
   assert.deepEqual(neonPricingItems.map(el => el.dataset.tone), ['pricing', 'pricing', 'pricing'], '3 项定价格应绑定统一定价色系标识');
   assert.match(neonPricingItems[0].title, /刻度：\$0 – \$10/, '输入单价悬停提示应展示 0-$10 刻度');
@@ -264,21 +270,25 @@ const modelColors = app => Object.fromEntries(app.elements.get('model-usage-plot
   barsApp.elements.get('model-usage-plot').clientHeight = 100;
   barsApp.update(1, null, {}, [
     // neon: TPS 样本含极低(10)和极高(900)异常点，Q1-Q3 保留 [180, 200, 220] => 200.0 TPS；耗时含极值(1s, 600s)，Q1-Q3 保留 [50s, 60s, 70s] => 60.0s
-    { model: 'gemini-4-neon', effort: 'high', requests: 5, tokens: 200_000, outputTokens: 20_000, generationMs: 100_000, speedSamples: 5,
-      speedTpsX10: [100, 1800, 2000, 2200, 9000], taskCount: 5, taskDurationMs: 781_000, taskDurationSamples: 5, taskModelMs: 200_000,
-      taskDurations: [1_000, 50_000, 60_000, 70_000, 600_000], taskModelDurations: [500, 20_000, 25_000, 30_000, 124_500] },
-    // claude: Q1-Q3 TPS = 150.0；Q1-Q3 耗时 = 40.0s
+    { model: 'gemini-4-neon', effort: 'high', requests: 10, tokens: 200_000, outputTokens: 20_000, generationMs: 100_000, speedSamples: 5,
+      speedTpsX10: [100, 1800, 2000, 2200, 9000], ttftTotalMs: 2000, ttftSamples: 5, ttftMsSamples: [100, 350, 400, 450, 9000],
+      taskCount: 5, taskDurationMs: 781_000, taskDurationSamples: 5, taskModelMs: 200_000, taskModelRawMs: 300_000,
+      taskDurations: [1_000, 50_000, 60_000, 70_000, 600_000], taskModelDurations: [500, 20_000, 25_000, 30_000, 124_500],
+      taskModelRawDurations: [500, 30_000, 37_500, 45_000, 187_000] },
+    // claude: Q1-Q3 TPS = 150.0；Q1-Q3 TTFT = 1.5s；Q1-Q3 耗时 = 40.0s
     { model: 'claude-fable-5-2', effort: 'high', requests: 5, tokens: 100_000, outputTokens: 15_000, generationMs: 100_000, speedSamples: 5,
-      speedTpsX10: [200, 1400, 1500, 1600, 5000], taskCount: 5, taskDurationMs: 200_000, taskDurationSamples: 5, taskModelMs: 100_000,
+      speedTpsX10: [200, 1400, 1500, 1600, 5000], ttftTotalMs: 7500, ttftSamples: 5, ttftMsSamples: [300, 1400, 1500, 1600, 8000],
+      taskCount: 5, taskDurationMs: 200_000, taskDurationSamples: 5, taskModelMs: 100_000,
       taskDurations: [5_000, 35_000, 40_000, 45_000, 300_000], taskModelDurations: [2_000, 15_000, 20_000, 25_000, 90_000] },
     // gpt: Q1-Q3 TPS = 60.0；Q1-Q3 耗时 = 30.0s
     { model: 'gpt-6.2-sol', effort: 'high', requests: 5, tokens: 50_000, outputTokens: 6_000, generationMs: 100_000, speedSamples: 5,
       speedTpsX10: [100, 550, 600, 650, 4000], taskCount: 5, taskDurationMs: 150_000, taskDurationSamples: 5, taskModelMs: 75_000,
       taskDurations: [2_000, 25_000, 30_000, 35_000, 200_000], taskModelDurations: [1_000, 12_000, 15_000, 18_000, 80_000] },
-    // custom-small: Q1-Q3 TPS = 40.0；Q1-Q3 耗时 = 10.0s
-    { model: 'custom-small', effort: 'medium', requests: 5, tokens: 20_000, outputTokens: 4_000, generationMs: 100_000, speedSamples: 5,
-      speedTpsX10: [50, 350, 400, 450, 3000], taskCount: 5, taskDurationMs: 50_000, taskDurationSamples: 5, taskModelMs: 25_000,
-      taskDurations: [1_000, 8_000, 10_000, 12_000, 180_000], taskModelDurations: [500, 4_000, 5_000, 6_000, 70_000] },
+    // custom-small: Q1-Q3 TPS = 40.0；Q1-Q3 耗时 = 10.0s（模型 5.0s / 原始模型 7.5s => 并发 1.5x）
+    { model: 'custom-small', effort: 'medium', requests: 10, tokens: 20_000, outputTokens: 4_000, generationMs: 100_000, speedSamples: 5,
+      speedTpsX10: [50, 350, 400, 450, 3000], taskCount: 5, taskDurationMs: 50_000, taskDurationSamples: 5, taskModelMs: 25_000, taskModelRawMs: 37_500,
+      taskDurations: [1_000, 8_000, 10_000, 12_000, 180_000], taskModelDurations: [500, 4_000, 5_000, 6_000, 70_000],
+      taskModelRawDurations: [500, 6_000, 7_500, 9_000, 105_000] },
     // below-threshold: 仅 4 个任务（即使极快 500 TPS / 2s），不得进入 TPS 或耗时排行，也不得并入「其他」
     { model: 'below-threshold', effort: 'high', requests: 4, tokens: 40_000, outputTokens: 20_000, generationMs: 40_000, speedSamples: 4,
       speedTpsX10: [5000, 5000, 5000, 5000], taskCount: 4, taskDurationMs: 8_000, taskDurationSamples: 4, taskModelMs: 4_000,
@@ -293,7 +303,10 @@ const modelColors = app => Object.fromEntries(app.elements.get('model-usage-plot
   assert.deepEqual(speedPlot.children.map(r => r.dataset.model), ['gemini-4-neon', 'claude-fable-5-2', '其他']);
   const speedFirstIcons = findAll(speedPlot.children[0], el => el.className === 'model-usage-icon');
   assert.equal(speedFirstIcons[0].src, 'icons/gemini-color.svg', 'TPS 柱条最前面应展示模型小图标');
-  assert.match(collectText(speedPlot.children[0]), /200\.0/, 'neon 的 Q1-Q3 均值应去掉 10 和 900 异常点，得到 200.0 TPS');
+  assert.match(collectText(speedPlot.children[0]), /200\.0.*400ms/, 'neon 的 Q1-Q3 均值应同时展示 200.0 TPS 与 400ms TTFT');
+  const speedDualTracks = findAll(speedPlot.children[0], el => el.className === 'model-usage-bar-track');
+  assert.equal(speedDualTracks.length, 2, 'TPS 页签每行应渲染双条轨道（TPS + TTFT）');
+  assert.deepEqual(speedDualTracks.map(el => el.dataset.metric), ['tps', 'ttft']);
   // 剩余两项合并样本 [50,100,350,400,450,550,600,650,3000,4000] => Q1=362.5, Q3=637.5 => 保留 [400,450,550,600] => 50.0 TPS
   assert.match(collectText(speedPlot.children[2]), /50\.0/, '「其他」应展示其余满 5 任务模型的 Q1-Q3 均值 TPS');
 
@@ -304,11 +317,18 @@ const modelColors = app => Object.fromEntries(app.elements.get('model-usage-plot
   // 耗时越短越优（升序）：custom-small 10.0s、gpt-6.2-sol 30.0s；其余 claude + neon 合并后 Q1-Q3 保留 [40s,45s,50s,60s] => 48.8s
   assert.deepEqual(speedPlot.children.map(r => r.dataset.model), ['custom-small', 'gpt-6.2-sol', '其他']);
   assert.match(collectText(speedPlot.children[0]), /10\.0s/, 'custom-small 应剔除 1s/180s 异常点得到 Q1-Q3 均值 10.0s');
+  const taskSegs = findAll(speedPlot.children[0], el => el.className === 'model-usage-bar-seg');
+  assert.deepEqual(taskSegs.map(el => el.dataset.seg), ['model', 'wait'], '耗时柱条应拆分为模型净耗时与工具/等待双色段');
+  assert.equal(taskSegs[0].style.width, '50.0%');
+  assert.equal(taskSegs[1].style.width, '50.0%');
   assert.match(collectText(speedPlot.children[2]), /48\.8s/, '「其他」应展示其余较慢模型的单任务 Q1-Q3 耗时');
   speedPlot.children[0].handlers.pointerenter();
   const taskTip = collectText(barsApp.elements.get('model-usage-tooltip'));
-  assert.match(taskTip, /单任务均值\s+5 个任务/, '悬浮卡应展示单任务均值区块与任务数');
+  assert.match(taskTip, /单任务均值\s+5 个任务 · 均 2\.0 轮/, '悬浮卡应展示单任务均值区块、任务数与均轮次');
   assert.match(taskTip, /耗时\s+10\.0s/, '悬浮卡应展示单任务 Q1-Q3 耗时');
+  assert.match(taskTip, /模型 5\.0s \(50%\)/, '悬浮卡应展示双色拆解模型净耗时');
+  assert.match(taskTip, /并发 1\.5x/, '悬浮卡应展示模型并发倍率');
+  assert.match(taskTip, /工具\/等待 5\.0s \(50%\)/, '悬浮卡应展示工具/等待耗时');
   assert.match(taskTip, /Token\s+4\.0k/, '悬浮卡应展示单任务均 Token');
 
   // 所有模型任务数均不足 5 个时，TPS 与耗时页签应明确提示门槛。

@@ -49,6 +49,8 @@ pub struct DailyStats {
     pub unpriced_requests: u64,
     pub credits: Option<f64>,
     pub credited_requests: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub input_tokens: u64,
     pub output_tokens: u64,
     pub generation_ms: f64,
     pub speed_samples: u64,
@@ -61,6 +63,23 @@ pub struct DailyStats {
 
     pub cost_per_call: Option<f64>,
 
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub ttft_total_ms: f64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub ttft_samples: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub task_count: u64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub task_duration_total_ms: f64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub task_duration_samples: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_duration_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_model_ms: Option<f64>,
+
     pub hourly: [HourlyStats; 24],
 }
 
@@ -70,6 +89,7 @@ impl DailyStats {
             self.requests += 1;
         }
         self.tokens += record.tokens;
+        self.input_tokens = self.input_tokens.saturating_add(record.input);
         self.hourly[record.hour].tokens = self.hourly[record.hour]
             .tokens
             .saturating_add(record.tokens);
@@ -91,11 +111,17 @@ impl DailyStats {
             self.speed_samples += 1;
             self.tokens_per_second = Some(self.output_tokens as f64 * 1000.0 / self.generation_ms);
         }
+        if let Some(ttft) = record.valid_ttft() {
+            self.ttft_total_ms += ttft;
+            self.ttft_samples += 1;
+            self.ttft_ms = Some(self.ttft_total_ms / self.ttft_samples as f64);
+        }
     }
 }
 
 pub(crate) const MAX_TRUSTED_TPS: f64 = 2000.0;
 const MIN_TRUSTED_WINDOW_MS: f64 = 1000.0;
+const MAX_TRUSTED_TTFT_MS: f64 = 600_000.0;
 
 pub(crate) fn trustworthy_speed(output: u64, generation_ms: f64) -> bool {
     generation_ms.is_finite()
@@ -150,6 +176,8 @@ struct Record {
     credits: Option<f64>,
     /// 本地直采（不经过 Magpie 网关）的记录标记，如 Antigravity Desktop / CLI。
     local_source: bool,
+    /// 本地直采记录是否具备经会话数据库提取的真实首响时间戳（区分占位 0.0）。
+    ttft_exact: bool,
     /// 响应停止原因（如 tool_calls / tool_use / end_turn / stop / completed），用于无显式轮次时的任务切分。
     stop: String,
     /// 显式用户输入轮次序号（Antigravity transcript.jsonl 的 USER_INPUT 序号）。
@@ -167,6 +195,22 @@ impl Record {
     fn speed_duration(&self) -> Option<f64> {
         let duration = self.generation_ms?;
         (self.success() && trustworthy_speed(self.output, duration)).then_some(duration)
+    }
+
+    fn valid_ttft(&self) -> Option<f64> {
+        if self.handed_on || !self.success() || (self.local_source && !self.ttft_exact) {
+            return None;
+        }
+        let ttft = self.ttft_ms?;
+        if !ttft.is_finite() || !(0.0..=MAX_TRUSTED_TTFT_MS).contains(&ttft) {
+            return None;
+        }
+        if let Some(dur) = self.duration_ms {
+            if dur.is_finite() && dur > 0.0 && ttft > dur {
+                return None;
+            }
+        }
+        Some(ttft)
     }
 
     fn shown_model(&self) -> &str {
@@ -242,7 +286,10 @@ impl Record {
         if self.tokens > 0 {
             text.push_str(&format!(" · {:.1}k token", self.tokens as f64 / 1000.0));
         }
-        if let Some(ttft) = self.ttft_ms {
+        if let Some(ttft) = self
+            .ttft_ms
+            .filter(|_| !self.local_source || self.ttft_exact)
+        {
             text.push_str(&format!(" · {:.1}s 后首响", ttft / 1000.0));
         }
         if let Some(hit) = self.cache_hit_percent {
@@ -372,6 +419,8 @@ pub struct RouteSnapshot {
     pub revision: u64,
 
     pub ledger_revision: u64,
+    #[serde(skip)]
+    pub ledger_payload_key: u64,
     pub date: String,
 
     pub earliest_date: String,
@@ -646,6 +695,7 @@ impl UsageLedger {
                     .rid
                     .as_str()
                     .is_some_and(|rid| rid.starts_with(crate::agy::RID_PREFIX)),
+            ttft_exact: raw.ttft_exact.as_bool().unwrap_or(false),
             stop: raw.stop.as_str().unwrap_or("").into(),
             turn: raw.turn.as_i64(),
             turn_start_ms: raw.turn_start_ms.as_i64(),
@@ -675,7 +725,7 @@ impl UsageLedger {
                 grouped.entry(&record.session).or_default().push(record);
             }
         }
-        let agent_stats = agent_groups(&self.records);
+        let mut agent_stats = agent_groups(&self.records);
         let mut sessions = Vec::new();
         for (session, records) in grouped {
             let latest = *records.iter().max_by_key(|record| record.sequence).unwrap();
@@ -931,9 +981,19 @@ impl UsageLedger {
         } else {
             "ready"
         };
+        let model_usage = model_usage(&self.records);
+        apply_model_usage_to_daily(&mut daily, model_usage.iter());
+        for session in &mut sessions {
+            apply_model_usage_to_daily(
+                &mut session.daily,
+                model_usage.iter().filter(|row| row.session == session.id),
+            );
+        }
+        apply_model_usage_to_agents(&mut agent_stats, &model_usage);
         RouteSnapshot {
             revision: self.revision,
             ledger_revision: self.revision,
+            ledger_payload_key: 0,
             date: self.day.to_string(),
             earliest_date: self
                 .earliest_day
@@ -954,7 +1014,7 @@ impl UsageLedger {
             decisions: Vec::new(),
             daily,
             agent_stats,
-            model_usage: model_usage(&self.records),
+            model_usage,
             model_prices: BTreeMap::new(),
             recent_requests: self.recent_requests(Local::now().timestamp_millis()),
             caller_key_names: self
@@ -1066,7 +1126,11 @@ impl UsageLedger {
         for record in &self.records {
             daily.add(record);
         }
-        (daily, agent_groups(&self.records), self.earliest_day)
+        let mut agent_stats = agent_groups(&self.records);
+        let usage = model_usage_grouped(&self.records, true);
+        apply_model_usage_to_daily(&mut daily, usage.iter());
+        apply_model_usage_to_agents(&mut agent_stats, &usage);
+        (daily, agent_stats, self.earliest_day)
     }
 
     pub fn scoped_days_in_range(&self) -> Vec<(String, String, String, Vec<DayUsage>)> {
@@ -1252,17 +1316,134 @@ impl RouteSnapshot {
                     .task_duration_samples
                     .saturating_add(row.task_duration_samples);
                 target.task_model_ms += row.task_model_ms;
+                target.task_model_raw_ms += row.task_model_raw_ms;
+                target.ttft_total_ms += row.ttft_total_ms;
+                target.ttft_samples = target.ttft_samples.saturating_add(row.ttft_samples);
                 target.speed_tps_x10.extend_from_slice(&row.speed_tps_x10);
+                target
+                    .ttft_ms_samples
+                    .extend_from_slice(&row.ttft_ms_samples);
                 target.task_durations.extend_from_slice(&row.task_durations);
                 target
                     .task_model_durations
                     .extend_from_slice(&row.task_model_durations);
+                target
+                    .task_model_raw_durations
+                    .extend_from_slice(&row.task_model_raw_durations);
             } else {
                 index.insert(key, folded.len());
                 folded.push(row);
             }
         }
+        for row in &mut folded {
+            row.cap_samples();
+        }
         self.model_usage = folded;
+    }
+
+    fn delta_wire(&self) -> RouteSnapshotDeltaWire<'_> {
+        RouteSnapshotDeltaWire {
+            revision: self.revision,
+            ledger_revision: self.ledger_revision,
+            date: &self.date,
+            earliest_date: &self.earliest_date,
+            state: &self.state,
+            watch_label: &self.watch_label,
+            magpie_host: &self.magpie_host,
+            sessions: &self.sessions,
+            total_sessions: self.total_sessions,
+            decisions: &self.decisions,
+            daily: &self.daily,
+            agent_stats: &self.agent_stats,
+            ledger_unchanged: true,
+            quotas: &self.quotas,
+            quota_error: &self.quota_error,
+            cost_error: &self.cost_error,
+            notes: &self.notes,
+            error: &self.error,
+        }
+    }
+
+    pub fn to_wire_value(
+        &self,
+        omit_heavy_ledger: bool,
+    ) -> Result<serde_json::Value, serde_json::Error> {
+        if omit_heavy_ledger {
+            serde_json::to_value(self.delta_wire())
+        } else {
+            serde_json::to_value(self)
+        }
+    }
+
+    pub fn to_wire_json(&self, omit_heavy_ledger: bool) -> Result<String, serde_json::Error> {
+        if omit_heavy_ledger {
+            serde_json::to_string(&self.delta_wire())
+        } else {
+            serde_json::to_string(self)
+        }
+    }
+}
+
+fn slice_is_empty<T>(slice: &&[T]) -> bool {
+    slice.is_empty()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RouteSnapshotDeltaWire<'a> {
+    revision: u64,
+    ledger_revision: u64,
+    date: &'a str,
+    earliest_date: &'a str,
+    state: &'a str,
+    watch_label: &'a str,
+    magpie_host: &'a str,
+    sessions: &'a [SessionView],
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    total_sessions: usize,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    decisions: &'a [crate::live::DecisionView],
+    daily: &'a DailyStats,
+    agent_stats: &'a [AgentStats],
+    ledger_unchanged: bool,
+    quotas: &'a [crate::telemetry::Quota],
+    quota_error: &'a Option<String>,
+    cost_error: &'a Option<String>,
+    notes: &'a [Note; 2],
+    error: &'a Option<String>,
+}
+
+pub fn hydrate_delta_snapshot(value: &mut serde_json::Value, previous: &RouteSnapshot) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    if obj
+        .get("ledgerUnchanged")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        return;
+    }
+    obj.remove("ledgerUnchanged");
+    if !obj.contains_key("modelUsage") {
+        if let Ok(v) = serde_json::to_value(&previous.model_usage) {
+            obj.insert("modelUsage".into(), v);
+        }
+    }
+    if !obj.contains_key("recentRequests") {
+        if let Ok(v) = serde_json::to_value(&previous.recent_requests) {
+            obj.insert("recentRequests".into(), v);
+        }
+    }
+    if !obj.contains_key("callerKeyNames") {
+        if let Ok(v) = serde_json::to_value(&previous.caller_key_names) {
+            obj.insert("callerKeyNames".into(), v);
+        }
+    }
+    if !obj.contains_key("modelPrices") && !previous.model_prices.is_empty() {
+        if let Ok(v) = serde_json::to_value(&previous.model_prices) {
+            obj.insert("modelPrices".into(), v);
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1321,8 +1502,15 @@ pub fn scan_day_stats_many(
     if !any_present {
         return Err("历史日志文件未找到，无法确认所选日期统计".into());
     }
-    let (daily, agent_stats, earliest) = ledger.day_stats();
+    let mut daily = DailyStats::default();
+    for record in &ledger.records {
+        daily.add(record);
+    }
+    let mut agent_stats = agent_groups(&ledger.records);
     let model_usage = model_usage_grouped(&ledger.records, true);
+    apply_model_usage_to_daily(&mut daily, model_usage.iter());
+    apply_model_usage_to_agents(&mut agent_stats, &model_usage);
+    let earliest = ledger.earliest_day;
     let local_costs = ledger.local_cost_summary(pricing);
     let has_gateway = ledger.has_gateway_records();
     Ok(DayStatsScan {
@@ -1477,15 +1665,101 @@ pub struct ModelUsage {
     pub task_duration_samples: u64,
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub task_model_ms: f64,
-    /// 单条有效请求的输出速度样本（0.1 token/s 整数），供前端做箱线图 Q1–Q3 去极值均值。
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub task_model_raw_ms: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub ttft_total_ms: f64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub ttft_samples: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speed_tps_x10: Vec<u32>,
-    /// 单轮任务的墙钟耗时样本（毫秒），供前端做箱线图 Q1–Q3 去极值均值。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ttft_ms_samples: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_durations: Vec<u32>,
-    /// 单轮任务的纯模型耗时样本（毫秒，与 task_durations 位置对齐）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_model_durations: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_model_raw_durations: Vec<u32>,
+}
+
+pub const MAX_MODEL_USAGE_SAMPLES: usize = 256;
+
+fn cap_u32_samples(values: &mut Vec<u32>, cap: usize) {
+    if values.len() <= cap {
+        return;
+    }
+    values.sort_unstable();
+    let len = values.len();
+    let mut sampled = Vec::with_capacity(cap);
+    for i in 0..cap {
+        let idx = ((i as u64 * (len - 1) as u64) / (cap - 1) as u64) as usize;
+        sampled.push(values[idx]);
+    }
+    *values = sampled;
+}
+
+fn cap_paired_task_samples(
+    durations: &mut Vec<u32>,
+    model_durations: &mut Vec<u32>,
+    raw_durations: &mut Vec<u32>,
+    cap: usize,
+) {
+    if durations.len() <= cap {
+        cap_u32_samples(model_durations, cap);
+        cap_u32_samples(raw_durations, cap);
+        return;
+    }
+    let len = durations.len();
+    let paired_model = model_durations.len() == len;
+    let paired_raw = raw_durations.len() == len;
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_unstable_by_key(|&i| durations[i]);
+    let mut next_dur = Vec::with_capacity(cap);
+    let mut next_model = if paired_model {
+        Vec::with_capacity(cap)
+    } else {
+        Vec::new()
+    };
+    let mut next_raw = if paired_raw {
+        Vec::with_capacity(cap)
+    } else {
+        Vec::new()
+    };
+    for i in 0..cap {
+        let pick = order[((i as u64 * (len - 1) as u64) / (cap - 1) as u64) as usize];
+        next_dur.push(durations[pick]);
+        if paired_model {
+            next_model.push(model_durations[pick]);
+        }
+        if paired_raw {
+            next_raw.push(raw_durations[pick]);
+        }
+    }
+    *durations = next_dur;
+    if paired_model {
+        *model_durations = next_model;
+    } else {
+        cap_u32_samples(model_durations, cap);
+    }
+    if paired_raw {
+        *raw_durations = next_raw;
+    } else {
+        cap_u32_samples(raw_durations, cap);
+    }
+}
+
+impl ModelUsage {
+    pub(crate) fn cap_samples(&mut self) {
+        cap_u32_samples(&mut self.speed_tps_x10, MAX_MODEL_USAGE_SAMPLES);
+        cap_u32_samples(&mut self.ttft_ms_samples, MAX_MODEL_USAGE_SAMPLES);
+        cap_paired_task_samples(
+            &mut self.task_durations,
+            &mut self.task_model_durations,
+            &mut self.task_model_raw_durations,
+            MAX_MODEL_USAGE_SAMPLES,
+        );
+    }
 }
 
 fn is_zero_f64(value: &f64) -> bool {
@@ -1637,9 +1911,14 @@ fn model_usage_grouped(records: &[Record], fold_sessions: bool) -> Vec<ModelUsag
                     task_duration_ms: 0.0,
                     task_duration_samples: 0,
                     task_model_ms: 0.0,
+                    task_model_raw_ms: 0.0,
+                    ttft_total_ms: 0.0,
+                    ttft_samples: 0,
                     speed_tps_x10: Vec::new(),
+                    ttft_ms_samples: Vec::new(),
                     task_durations: Vec::new(),
                     task_model_durations: Vec::new(),
+                    task_model_raw_durations: Vec::new(),
                 },
             );
         }
@@ -1670,6 +1949,13 @@ fn model_usage_grouped(records: &[Record], fold_sessions: bool) -> Vec<ModelUsag
                     }
                 }
             }
+        }
+        if let Some(ttft) = record.valid_ttft() {
+            group.ttft_total_ms += ttft;
+            group.ttft_samples += 1;
+            group
+                .ttft_ms_samples
+                .push(ttft.round().clamp(0.0, u32::MAX as f64) as u32);
         }
         let denominator = record.input.saturating_add(record.cache_read);
         if !record.cache_unknown && denominator > 0 {
@@ -1740,15 +2026,20 @@ fn model_usage_grouped(records: &[Record], fold_sessions: bool) -> Vec<ModelUsag
                 .min()
                 .unwrap_or(first_ts);
             let mut end_ms = first_ts;
-            let mut model_ms = 0.0;
+            let mut raw_model_ms = 0.0;
+            let mut intervals: Vec<(i64, i64)> = Vec::with_capacity(task.len());
             let mut bucket_scores: HashMap<ModelUsageKey, (u64, u64)> = HashMap::new();
             for r in &task {
                 let dur = r
                     .duration_ms
                     .filter(|ms| ms.is_finite() && *ms > 0.0)
                     .unwrap_or(0.0);
-                model_ms += dur;
-                end_ms = end_ms.max(r.timestamp_ms.saturating_add(dur as i64));
+                raw_model_ms += dur;
+                let r_end = r.timestamp_ms.saturating_add(dur as i64);
+                if dur > 0.0 && r_end > r.timestamp_ms {
+                    intervals.push((r.timestamp_ms, r_end));
+                }
+                end_ms = end_ms.max(r_end);
                 let session = if fold_sessions {
                     String::new()
                 } else {
@@ -1782,32 +2073,186 @@ fn model_usage_grouped(records: &[Record], fold_sessions: bool) -> Vec<ModelUsag
                 continue;
             };
             group.task_count += 1;
+            let union_model_ms = merged_interval_ms(&mut intervals);
             let raw_wall = (end_ms - start_ms) as f64;
             let wall_ms = if (100.0..=MAX_TASK_DURATION_MS).contains(&raw_wall) {
-                Some(raw_wall.max(model_ms.min(MAX_TASK_DURATION_MS)))
-            } else if (100.0..=MAX_TASK_DURATION_MS).contains(&model_ms) {
-                Some(model_ms)
+                Some(raw_wall.max(union_model_ms.min(MAX_TASK_DURATION_MS)))
+            } else if (100.0..=MAX_TASK_DURATION_MS).contains(&union_model_ms) {
+                Some(union_model_ms)
             } else {
                 None
             };
             if let Some(wall) = wall_ms {
-                let clamped_model = model_ms.min(wall);
+                let clamped_model = union_model_ms.min(wall);
                 group.task_duration_ms += wall;
                 group.task_duration_samples += 1;
                 group.task_model_ms += clamped_model;
+                group.task_model_raw_ms += raw_model_ms;
                 group
                     .task_durations
                     .push(wall.round().clamp(1.0, u32::MAX as f64) as u32);
                 group
                     .task_model_durations
                     .push(clamped_model.round().clamp(0.0, u32::MAX as f64) as u32);
+                group
+                    .task_model_raw_durations
+                    .push(raw_model_ms.round().clamp(0.0, u32::MAX as f64) as u32);
             }
         }
     }
     order
         .into_iter()
-        .filter_map(|key| groups.remove(&key))
+        .filter_map(|key| {
+            let mut row = groups.remove(&key)?;
+            row.cap_samples();
+            Some(row)
+        })
         .collect()
+}
+
+fn merged_interval_ms(intervals: &mut [(i64, i64)]) -> f64 {
+    if intervals.is_empty() {
+        return 0.0;
+    }
+    intervals.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut total: i64 = 0;
+    let (mut cur_start, mut cur_end) = intervals[0];
+    for &(start, end) in &intervals[1..] {
+        if start <= cur_end {
+            cur_end = cur_end.max(end);
+        } else {
+            total = total.saturating_add(cur_end.saturating_sub(cur_start));
+            cur_start = start;
+            cur_end = end;
+        }
+    }
+    total = total.saturating_add(cur_end.saturating_sub(cur_start));
+    total.max(0) as f64
+}
+
+fn quantile_f64(sorted: &[f64], p: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    if sorted.len() == 1 {
+        return Some(sorted[0]);
+    }
+    let pos = p * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    if lo == hi {
+        Some(sorted[lo])
+    } else {
+        Some(sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64))
+    }
+}
+
+fn iqr_stats_u32(
+    values: &[u32],
+    paired: Option<&[u32]>,
+    allow_zero: bool,
+) -> Option<(f64, Option<f64>)> {
+    let mut pairs: Vec<(f64, Option<f64>)> = Vec::with_capacity(values.len());
+    for (i, &raw) in values.iter().enumerate() {
+        if !allow_zero && raw == 0 {
+            continue;
+        }
+        let p = paired.and_then(|arr| arr.get(i).copied()).map(|v| v as f64);
+        pairs.push((raw as f64, p));
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let sorted: Vec<f64> = pairs.iter().map(|(v, _)| *v).collect();
+    let q1 = quantile_f64(&sorted, 0.25)?;
+    let q3 = quantile_f64(&sorted, 0.75)?;
+    let mut sum = 0.0;
+    let mut count = 0_usize;
+    let mut paired_sum = 0.0;
+    let mut paired_count = 0_usize;
+    for &(v, p) in &pairs {
+        if v >= q1 && v <= q3 {
+            sum += v;
+            count += 1;
+            if let Some(pv) = p {
+                paired_sum += pv;
+                paired_count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        for &(v, p) in &pairs {
+            sum += v;
+            count += 1;
+            if let Some(pv) = p {
+                paired_sum += pv;
+                paired_count += 1;
+            }
+        }
+    }
+    let mean = sum / count as f64;
+    let paired_mean = (paired_count > 0).then(|| paired_sum / paired_count as f64);
+    Some((mean, paired_mean))
+}
+
+fn apply_model_usage_to_daily<'a>(
+    stats: &mut DailyStats,
+    rows: impl Iterator<Item = &'a ModelUsage>,
+) {
+    let mut task_count = 0_u64;
+    let mut task_duration_total_ms = 0.0_f64;
+    let mut task_duration_samples = 0_u64;
+    let mut task_durations = Vec::new();
+    let mut task_model_durations = Vec::new();
+    let mut ttft_samples = Vec::new();
+    for row in rows {
+        task_count = task_count.saturating_add(row.task_count);
+        task_duration_total_ms += row.task_duration_ms;
+        task_duration_samples = task_duration_samples.saturating_add(row.task_duration_samples);
+        task_durations.extend_from_slice(&row.task_durations);
+        task_model_durations.extend_from_slice(&row.task_model_durations);
+        ttft_samples.extend_from_slice(&row.ttft_ms_samples);
+    }
+    stats.task_count = task_count;
+    stats.task_duration_total_ms = task_duration_total_ms;
+    stats.task_duration_samples = task_duration_samples;
+    if let Some((mean, paired)) = iqr_stats_u32(
+        &task_durations,
+        (task_model_durations.len() == task_durations.len()).then_some(&task_model_durations),
+        false,
+    ) {
+        stats.task_duration_ms = Some(mean);
+        stats.task_model_ms = paired;
+    } else if task_duration_samples > 0 {
+        stats.task_duration_ms = Some(task_duration_total_ms / task_duration_samples as f64);
+    }
+    if let Some((mean, _)) = iqr_stats_u32(&ttft_samples, None, true) {
+        stats.ttft_ms = Some(mean);
+    }
+}
+
+fn apply_model_usage_to_agents(groups: &mut [AgentStats], model_usage: &[ModelUsage]) {
+    for group in groups {
+        let group_name_key = if group.caller_key_id.is_empty() {
+            group.caller_key_name.as_str()
+        } else {
+            ""
+        };
+        apply_model_usage_to_daily(
+            &mut group.daily,
+            model_usage.iter().filter(|row| {
+                let row_name_key = if row.caller_key_id.is_empty() {
+                    row.caller_key_name.as_str()
+                } else {
+                    ""
+                };
+                row.agent == group.agent
+                    && row.caller_key_id == group.caller_key_id
+                    && row_name_key == group_name_key
+            }),
+        );
+    }
 }
 
 fn agent_groups(records: &[Record]) -> Vec<AgentStats> {
@@ -2226,6 +2671,8 @@ struct RawUsageLine<'a> {
     rid: JsonScalar<'a>,
     #[serde(default, borrow)]
     agy_local: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    ttft_exact: JsonScalar<'a>,
     #[serde(default, borrow)]
     stop: JsonScalar<'a>,
     #[serde(default, borrow)]
@@ -4158,6 +4605,180 @@ mod tests {
         assert!((gw.task_model_ms - 14_000.0).abs() < 1.0);
         assert_eq!(gw.task_durations, vec![15_000, 5_000]);
         assert_eq!(gw.task_model_durations, vec![9_000, 5_000]);
+        assert_eq!(gw.task_model_raw_durations, vec![9_000, 5_000]);
         assert_eq!(gw.speed_tps_x10, vec![286, 333, 444]);
+        assert_eq!(gw.ttft_samples, 3);
+        assert_eq!(gw.ttft_ms_samples, vec![500, 500, 500]);
+        assert_eq!(agy.ttft_samples, 0, "本地直采伪 0 TTFT 不应计入首响统计");
+        assert!(agy.ttft_ms_samples.is_empty());
+        assert_eq!(snap.daily.ttft_samples, 3);
+        assert!((snap.daily.ttft_ms.unwrap() - 500.0).abs() < 1.0);
+        assert_eq!(snap.daily.task_count, 3);
+        assert!((snap.daily.task_duration_ms.unwrap() - 12_000.0).abs() < 1.0);
+
+        // 带 ttft_exact=true 的本地直采记录应正常计入 TTFT，并按扣除 TTFT 后的生成时长计算 TPS。
+        let exact_line = serde_json::json!({
+            "rid": "agy:s-agy-exact:1", "t": format!("2026-12-08T10:05:00{tz}"), "session": "s-agy-exact",
+            "agent": "Antigravity Desktop", "provider": "antigravity", "model": "gemini-4-hydra",
+            "effort": "high", "status": 200, "in": 1000, "out": 400, "cache_read": 0,
+            "ms": 6000, "ttft_ms": 4000, "ttft_exact": true, "agy_local": true, "turn": 1
+        });
+        ledger.ingest(exact_line.to_string().as_bytes());
+        let snap2 = ledger.snapshot("h", "ready", None);
+        let hydra = snap2
+            .model_usage
+            .iter()
+            .find(|m| m.model == "gemini-4-hydra")
+            .unwrap();
+        assert_eq!(hydra.ttft_samples, 1);
+        assert_eq!(hydra.ttft_ms_samples, vec![4000]);
+        assert_eq!(hydra.speed_tps_x10, vec![2000], "400 tok / 2s = 200.0 TPS");
+    }
+
+    #[test]
+    fn overlapping_requests_in_task_merge_model_intervals_and_preserve_raw_sum() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let mut ledger = UsageLedger::new(day);
+        let tz = Local::now().format("%:z").to_string();
+        for line in [
+            serde_json::json!({
+                "route_id": 11, "t": format!("2026-12-08T11:00:00{tz}"), "session": "s-par",
+                "agent": "Claude Code", "provider": "anthropic", "model": "claude-fable-5-2",
+                "effort": "high", "status": 200, "in": 500, "out": 100, "cache_read": 0,
+                "ms": 4000, "ttft_ms": 400, "stop": "tool_calls"
+            }),
+            serde_json::json!({
+                "route_id": 12, "t": format!("2026-12-08T11:00:01{tz}"), "session": "s-par",
+                "agent": "Claude Code", "provider": "anthropic", "model": "claude-fable-5-2",
+                "effort": "high", "status": 200, "in": 500, "out": 100, "cache_read": 0,
+                "ms": 4000, "ttft_ms": 600, "stop": "stop"
+            }),
+        ] {
+            ledger.ingest(line.to_string().as_bytes());
+        }
+        let snap = ledger.snapshot("h", "ready", None);
+        let model = snap
+            .model_usage
+            .iter()
+            .find(|m| m.model == "claude-fable-5-2")
+            .unwrap();
+        assert_eq!(model.task_count, 1);
+        assert_eq!(model.task_durations, vec![5_000]);
+        assert_eq!(model.task_model_durations, vec![5_000]);
+        assert_eq!(model.task_model_raw_durations, vec![8_000]);
+        assert!((model.task_model_ms - 5_000.0).abs() < 1.0);
+        assert!((model.task_model_raw_ms - 8_000.0).abs() < 1.0);
+        assert_eq!(model.ttft_ms_samples, vec![400, 600]);
+    }
+
+    #[test]
+    fn model_usage_caps_oversized_samples_while_preserving_paired_alignment() {
+        let mut row = ModelUsage {
+            model: "gemini-4-neon".into(),
+            ..Default::default()
+        };
+        for i in 0..400u32 {
+            // 故意乱序输入，验证按 task_durations 排序后保持 paired 对齐
+            let val = if i % 2 == 0 { 400 - i } else { i };
+            row.speed_tps_x10.push(val * 10);
+            row.ttft_ms_samples.push(val * 5);
+            row.task_durations.push(val * 100);
+            row.task_model_durations.push(val * 60);
+            row.task_model_raw_durations.push(val * 70);
+        }
+        row.cap_samples();
+        assert_eq!(row.speed_tps_x10.len(), MAX_MODEL_USAGE_SAMPLES);
+        assert_eq!(row.ttft_ms_samples.len(), MAX_MODEL_USAGE_SAMPLES);
+        assert_eq!(row.task_durations.len(), MAX_MODEL_USAGE_SAMPLES);
+        assert_eq!(row.task_model_durations.len(), MAX_MODEL_USAGE_SAMPLES);
+        assert_eq!(row.task_model_raw_durations.len(), MAX_MODEL_USAGE_SAMPLES);
+        assert_eq!(row.speed_tps_x10.first().copied(), Some(10));
+        assert_eq!(row.speed_tps_x10.last().copied(), Some(4000));
+        for idx in 0..MAX_MODEL_USAGE_SAMPLES {
+            let wall = row.task_durations[idx];
+            assert_eq!(row.task_model_durations[idx] * 100, wall * 60);
+            assert_eq!(row.task_model_raw_durations[idx] * 100, wall * 70);
+        }
+
+        // <= 256 样本保持原序不变
+        let mut small = ModelUsage {
+            speed_tps_x10: vec![300, 100, 200],
+            task_durations: vec![5000, 1000],
+            task_model_durations: vec![3000, 800],
+            ..Default::default()
+        };
+        small.cap_samples();
+        assert_eq!(small.speed_tps_x10, vec![300, 100, 200]);
+        assert_eq!(small.task_durations, vec![5000, 1000]);
+        assert_eq!(small.task_model_durations, vec![3000, 800]);
+    }
+
+    #[test]
+    fn wire_delta_snapshot_omits_heavy_ledger_and_hydrates_identically() {
+        let mut prices = BTreeMap::new();
+        prices.insert(
+            "gemini-4-neon".into(),
+            crate::agy::ModelPrice {
+                input: 3.0,
+                output: 15.0,
+                cache_read: 0.15,
+                tiered: false,
+            },
+        );
+        let mut caller_names = HashMap::new();
+        caller_names.insert("k1".into(), "研发密钥".into());
+        let snapshot = RouteSnapshot {
+            revision: 7,
+            ledger_revision: 3,
+            ledger_payload_key: 42,
+            date: "2026-12-08".into(),
+            earliest_date: "2026-12-01".into(),
+            state: "ready".into(),
+            watch_label: "当日记录 · 只读监视".into(),
+            magpie_host: "127.0.0.1:8787".into(),
+            total_sessions: 2,
+            model_usage: vec![ModelUsage {
+                model: "gemini-4-neon".into(),
+                requests: 5,
+                tokens: 12000,
+                ..Default::default()
+            }],
+            model_prices: prices,
+            recent_requests: vec![RecentRequest {
+                session: "s1".into(),
+                agent: "Codex".into(),
+                start: 1000,
+                end: 2000,
+                output: 50,
+                ..Default::default()
+            }],
+            caller_key_names: caller_names,
+            ..Default::default()
+        };
+
+        let full_value = snapshot.to_wire_value(false).unwrap();
+        assert_eq!(full_value, serde_json::to_value(&snapshot).unwrap());
+        assert!(full_value.get("ledgerUnchanged").is_none());
+        assert!(full_value.get("ledgerPayloadKey").is_none());
+
+        let delta_json = snapshot.to_wire_json(true).unwrap();
+        let mut delta_value: serde_json::Value = serde_json::from_str(&delta_json).unwrap();
+        assert_eq!(delta_value["ledgerUnchanged"], serde_json::json!(true));
+        assert!(delta_value.get("modelUsage").is_none());
+        assert!(delta_value.get("modelPrices").is_none());
+        assert!(delta_value.get("recentRequests").is_none());
+        assert!(delta_value.get("callerKeyNames").is_none());
+        assert!(delta_value.get("daily").is_some());
+        assert!(delta_value.get("agentStats").is_some());
+
+        hydrate_delta_snapshot(&mut delta_value, &snapshot);
+        assert!(delta_value.get("ledgerUnchanged").is_none());
+        assert_eq!(delta_value, full_value);
+
+        let restored: RouteSnapshot = serde_json::from_value(delta_value).unwrap();
+        assert_eq!(restored.model_usage, snapshot.model_usage);
+        assert_eq!(restored.model_prices, snapshot.model_prices);
+        assert_eq!(restored.recent_requests, snapshot.recent_requests);
+        assert_eq!(restored.caller_key_names, snapshot.caller_key_names);
     }
 }

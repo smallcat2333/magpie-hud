@@ -4,7 +4,7 @@ use auth::{Auth, SESSION_SECONDS};
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Path, Request, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode, Uri},
     middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -19,12 +19,13 @@ use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     convert::Infallible,
     net::SocketAddr,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -100,13 +101,50 @@ impl ServerConfig {
     }
 }
 
+struct PublishedFrame {
+    revision: u64,
+    #[allow(dead_code)]
+    ledger_revision: u64,
+    ledger_sig: u64,
+    event_id: Arc<str>,
+    full_json: Arc<str>,
+    delta_json: Option<Arc<str>>,
+    shutdown: bool,
+}
+
+impl PublishedFrame {
+    fn empty() -> Self {
+        Self {
+            revision: 0,
+            ledger_revision: 0,
+            ledger_sig: 0,
+            event_id: Arc::from(""),
+            full_json: Arc::from(""),
+            delta_json: None,
+            shutdown: false,
+        }
+    }
+}
+
+struct LastPublishedHeavy {
+    ledger_revision: u64,
+    date: String,
+    ledger_sig: u64,
+    model_usage: Option<Value>,
+    recent_requests: Option<Value>,
+    caller_key_names: Option<Value>,
+    model_prices: Option<Value>,
+}
+
 pub struct App {
     pub service: Arc<Service>,
     pub config: ServerConfig,
     pub auth: Auth,
     pub instance_id: String,
     pub boot_id: String,
-    current: watch::Sender<Arc<Value>>,
+    current: watch::Sender<Arc<PublishedFrame>>,
+    last_heavy: Mutex<Option<LastPublishedHeavy>>,
+    scrub_paths: Vec<String>,
     queries: Arc<Semaphore>,
     shutdown: AtomicBool,
 }
@@ -153,7 +191,12 @@ impl App {
             history_scan_bytes: None,
             agy,
         });
-        let (current, _) = watch::channel(Arc::new(Value::Null));
+        let scrub_paths: Vec<String> = [&config.usage_jsonl_path, &config.data_dir]
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let (current, _) = watch::channel(Arc::new(PublishedFrame::empty()));
         let app = Arc::new(Self {
             auth: Auth::new(config.data_dir.clone()),
             config,
@@ -161,6 +204,8 @@ impl App {
             instance_id,
             boot_id: auth::random_secret(),
             current,
+            last_heavy: Mutex::new(None),
+            scrub_paths,
             queries: Arc::new(Semaphore::new(8)),
             shutdown: AtomicBool::new(false),
         });
@@ -172,37 +217,135 @@ impl App {
         if self.shutdown.swap(true, Ordering::AcqRel) {
             return;
         }
-        let _ = self.current.send(Arc::new(json!({"shutdown":true})));
+        let _ = self.current.send(Arc::new(PublishedFrame {
+            revision: 0,
+            ledger_revision: 0,
+            ledger_sig: 0,
+            event_id: Arc::from(""),
+            full_json: Arc::from(r#"{"shutdown":true}"#),
+            delta_json: None,
+            shutdown: true,
+        }));
     }
 
     pub fn publish(&self) {
         if self.shutdown.load(Ordering::Acquire) {
             return;
         }
-        let previous_revision = self
-            .current
-            .borrow()
-            .get("revision")
-            .and_then(Value::as_u64);
+        let previous_revision = {
+            let current = self.current.borrow();
+            (!current.full_json.is_empty()).then_some(current.revision)
+        };
         let Some(snapshot) = self.service.snapshot_if_changed(previous_revision) else {
             return;
         };
+        self.publish_snapshot(snapshot.as_ref());
+    }
+
+    pub fn publish_snapshot(&self, snapshot: &hud_core::usage::RouteSnapshot) {
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
         let revision = snapshot.revision;
-        let mut value = serde_json::to_value(snapshot.as_ref()).unwrap_or(Value::Null);
+        let ledger_revision = snapshot.ledger_revision;
+        let date = snapshot.date.clone();
+        let mut value = serde_json::to_value(snapshot).unwrap_or(Value::Null);
         self.scrub(&mut value);
-        self.current.send_replace(Arc::new(json!({
-            "instanceId": self.instance_id, "bootId": self.boot_id, "revision": revision,
-            "collectedAt": chrono::Utc::now().to_rfc3339(),
-            "serverNow": chrono::Local::now().to_rfc3339(),
-            "timezone": self.config.timezone.clone().unwrap_or_else(hud_core::paths::local_timezone), "snapshot": value,
-        })));
+
+        let collected_at = chrono::Utc::now().to_rfc3339();
+        let server_now = chrono::Local::now().to_rfc3339();
+        let timezone = self
+            .config
+            .timezone
+            .clone()
+            .unwrap_or_else(hud_core::paths::local_timezone);
+
+        let mut last_heavy = self.last_heavy.lock().unwrap_or_else(|e| e.into_inner());
+        let (ledger_sig, unchanged) = if let Value::Object(map) = &value {
+            let model_usage = map.get("modelUsage");
+            let recent_requests = map.get("recentRequests");
+            let caller_key_names = map.get("callerKeyNames");
+            let model_prices = map.get("modelPrices");
+            let is_unchanged = last_heavy.as_ref().is_some_and(|prev| {
+                prev.ledger_revision == ledger_revision
+                    && prev.date == date
+                    && prev.model_usage.as_ref() == model_usage
+                    && prev.recent_requests.as_ref() == recent_requests
+                    && prev.caller_key_names.as_ref() == caller_key_names
+                    && prev.model_prices.as_ref() == model_prices
+            });
+            if is_unchanged {
+                (last_heavy.as_ref().unwrap().ledger_sig, true)
+            } else {
+                let next_sig = last_heavy
+                    .as_ref()
+                    .map_or(1, |prev| prev.ledger_sig.wrapping_add(1));
+                *last_heavy = Some(LastPublishedHeavy {
+                    ledger_revision,
+                    date,
+                    ledger_sig: next_sig,
+                    model_usage: model_usage.cloned(),
+                    recent_requests: recent_requests.cloned(),
+                    caller_key_names: caller_key_names.cloned(),
+                    model_prices: model_prices.cloned(),
+                });
+                (next_sig, false)
+            }
+        } else {
+            let next_sig = last_heavy
+                .as_ref()
+                .map_or(1, |prev| prev.ledger_sig.wrapping_add(1));
+            *last_heavy = None;
+            (next_sig, false)
+        };
+
+        let mut envelope = json!({
+            "instanceId": self.instance_id,
+            "bootId": self.boot_id,
+            "revision": revision,
+            "collectedAt": collected_at,
+            "serverNow": server_now,
+            "timezone": timezone,
+            "snapshot": value,
+        });
+        let full_json: Arc<str> = Arc::from(envelope.to_string());
+
+        let delta_json = if unchanged {
+            if let Some(Value::Object(snap_map)) = envelope.get_mut("snapshot") {
+                snap_map.remove("modelUsage");
+                snap_map.remove("recentRequests");
+                snap_map.remove("callerKeyNames");
+                snap_map.remove("modelPrices");
+                snap_map.insert("ledgerUnchanged".into(), Value::Bool(true));
+                Some(Arc::from(envelope.to_string()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let event_id: Arc<str> = Arc::from(format!("{}:{}", self.boot_id, revision));
+        self.current.send_replace(Arc::new(PublishedFrame {
+            revision,
+            ledger_revision,
+            ledger_sig,
+            event_id,
+            full_json,
+            delta_json,
+            shutdown: false,
+        }));
     }
     fn scrub(&self, value: &mut Value) {
+        fn ends_with_error(key: &str) -> bool {
+            let bytes = key.as_bytes();
+            bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"error")
+        }
         fn collect(value: &Value, errors: &mut Vec<String>) {
             match value {
                 Value::Object(map) => {
                     for (key, value) in map {
-                        if key.to_ascii_lowercase().ends_with("error") {
+                        if ends_with_error(key) {
                             if let Some(text) = value.as_str().filter(|s| !s.is_empty()) {
                                 if !errors.iter().any(|old| old == text) {
                                     errors.push(text.into());
@@ -225,40 +368,44 @@ impl App {
         self.scrub_value(value, &errors);
     }
     fn scrub_value(&self, value: &mut Value, errors: &[String]) {
+        fn ends_with_error(key: &str) -> bool {
+            let bytes = key.as_bytes();
+            bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"error")
+        }
+        let has_aliases = !self.config.caller_key_aliases.is_empty();
         match value {
             Value::Object(map) => {
-                if let Some(name) = map
-                    .get("callerKeyId")
-                    .and_then(Value::as_str)
-                    .and_then(|id| self.config.caller_key_aliases.get(id))
-                    .cloned()
-                {
-                    map.insert("callerKeyName".into(), Value::String(name));
-                }
-                if let Some(Value::Object(names)) = map.get_mut("callerKeyNames") {
-                    for (id, alias) in &self.config.caller_key_aliases {
-                        if names.contains_key(id) {
-                            names.insert(id.clone(), Value::String(alias.clone()));
+                if has_aliases {
+                    if let Some(name) = map
+                        .get("callerKeyId")
+                        .and_then(Value::as_str)
+                        .and_then(|id| self.config.caller_key_aliases.get(id))
+                        .cloned()
+                    {
+                        map.insert("callerKeyName".into(), Value::String(name));
+                    }
+                    if let Some(Value::Object(names)) = map.get_mut("callerKeyNames") {
+                        for (id, alias) in &self.config.caller_key_aliases {
+                            if let Some(slot) = names.get_mut(id) {
+                                *slot = Value::String(alias.clone());
+                            }
                         }
                     }
                 }
 
-                let paths: Vec<String> = [&self.config.usage_jsonl_path, &self.config.data_dir]
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .filter(|p| !p.is_empty())
-                    .collect();
                 for (key, value) in map.iter_mut() {
                     if let Value::String(text) = value {
-                        if key.to_ascii_lowercase().ends_with("error") {
+                        if ends_with_error(key) {
                             *text = "采集或查询暂时不可用，请检查 Magpie 状态".into();
                         } else {
-                            if key == "text" || key == "detail" {
+                            if !errors.is_empty() && (key == "text" || key == "detail") {
                                 for error in errors {
-                                    *text = text.replace(error, "请求失败（上游详情已隐藏）");
+                                    if text.contains(error.as_str()) {
+                                        *text = text.replace(error, "请求失败（上游详情已隐藏）");
+                                    }
                                 }
                             }
-                            for path in &paths {
+                            for path in &self.scrub_paths {
                                 if text.contains(path.as_str()) {
                                     *text = text.replace(path.as_str(), "[服务器数据]");
                                 }
@@ -275,10 +422,9 @@ impl App {
                 }
             }
             Value::String(text) => {
-                for path in [&self.config.usage_jsonl_path, &self.config.data_dir] {
-                    let path = path.to_string_lossy();
-                    if !path.is_empty() && text.contains(path.as_ref()) {
-                        *text = text.replace(path.as_ref(), "[服务器数据]");
+                for path in &self.scrub_paths {
+                    if text.contains(path.as_str()) {
+                        *text = text.replace(path.as_str(), "[服务器数据]");
                     }
                 }
             }
@@ -341,7 +487,9 @@ pub fn router(app: Arc<App>) -> Router {
 async fn response_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    }
     headers.insert("x-content-type-options", "nosniff".parse().unwrap());
     headers.insert("referrer-policy", "no-referrer".parse().unwrap());
     headers.insert("content-security-policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'self'".parse().unwrap());
@@ -428,8 +576,13 @@ async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
         "features":{"fullSnapshots":true,"history":true,"details":true,"detailsPaged":true,"sourceFilter":true},"collectors":health}),
     )
 }
-async fn snapshot(State(app): State<Arc<App>>) -> Json<Value> {
-    Json((**app.current.borrow()).clone())
+async fn snapshot(State(app): State<Arc<App>>) -> Response {
+    let frame = app.current.borrow().clone();
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        Body::from(frame.full_json.as_ref().to_owned()),
+    )
+        .into_response()
 }
 async fn query(
     State(app): State<Arc<App>>,
@@ -439,6 +592,7 @@ async fn query(
     if !matches!(
         command.as_str(),
         "query_date_stats"
+            | "query_recent_days"
             | "query_month_usage"
             | "query_route_history"
             | "query_usage_details"
@@ -479,15 +633,35 @@ async fn events(
         let mut check = tokio::time::interval(Duration::from_secs(1));
 
         let initial = receiver.borrow_and_update().clone();
-        yield Ok(Event::default().event("snapshot").id(event_id(&initial)).data(initial.to_string()));
+        if initial.shutdown {
+            return;
+        }
+        let mut last_sent_ledger_sig = Some(initial.ledger_sig);
+        yield Ok(
+            Event::default()
+                .event("snapshot")
+                .id(initial.event_id.as_ref())
+                .data(initial.full_json.as_ref()),
+        );
         loop {
             tokio::select! {
                 changed = receiver.changed() => {
                     if changed.is_err() { break; }
                     if identity(&app, &headers).is_none() { yield Ok(Event::default().event("auth-expired").data("{}")); break; }
-                    let value = receiver.borrow_and_update().clone();
-                    if value.get("shutdown").and_then(Value::as_bool) == Some(true) { break; }
-                    yield Ok(Event::default().event("snapshot").id(event_id(&value)).data(value.to_string()));
+                    let frame = receiver.borrow_and_update().clone();
+                    if frame.shutdown { break; }
+                    let payload = if last_sent_ledger_sig == Some(frame.ledger_sig) {
+                        frame.delta_json.as_deref().unwrap_or(frame.full_json.as_ref())
+                    } else {
+                        last_sent_ledger_sig = Some(frame.ledger_sig);
+                        frame.full_json.as_ref()
+                    };
+                    yield Ok(
+                        Event::default()
+                            .event("snapshot")
+                            .id(frame.event_id.as_ref())
+                            .data(payload),
+                    );
                 }
                 _ = check.tick() => {
                     if identity(&app, &headers).is_none() { yield Ok(Event::default().event("auth-expired").data("{}")); break; }
@@ -501,28 +675,150 @@ async fn events(
             .text("hud-heartbeat"),
     )
 }
-fn event_id(value: &Value) -> String {
-    format!(
-        "{}:{}",
-        value["bootId"].as_str().unwrap_or(""),
-        value["revision"].as_u64().unwrap_or(0)
-    )
+
+static GZIP_CACHE: OnceLock<Mutex<HashMap<String, Arc<[u8]>>>> = OnceLock::new();
+
+fn has_version_query(uri: &Uri) -> bool {
+    uri.query().is_some_and(|q| {
+        url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == "v" && !v.is_empty())
+    })
 }
-async fn index() -> Response {
-    static_asset("index.html")
+
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    headers.get_all(header::IF_NONE_MATCH).iter().any(|val| {
+        val.to_str().ok().is_some_and(|raw| {
+            raw.split(',').any(|part| {
+                let candidate = part.trim();
+                let candidate = candidate
+                    .strip_prefix("W/")
+                    .or_else(|| candidate.strip_prefix("w/"))
+                    .unwrap_or(candidate)
+                    .trim();
+                candidate == "*" || candidate == etag
+            })
+        })
+    })
 }
-async fn asset(Path(path): Path<String>) -> Response {
-    static_asset(&path)
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers.get_all(header::ACCEPT_ENCODING).iter().any(|val| {
+        val.to_str().ok().is_some_and(|raw| {
+            raw.split(',').any(|entry| {
+                let mut parts = entry.split(';');
+                let encoding = parts.next().unwrap_or("").trim();
+                if !encoding.eq_ignore_ascii_case("gzip") {
+                    return false;
+                }
+                for param in parts {
+                    let param = param.trim();
+                    if let Some(q) = param
+                        .strip_prefix("q=")
+                        .or_else(|| param.strip_prefix("Q="))
+                    {
+                        if let Ok(weight) = q.trim().parse::<f32>() {
+                            return weight > 0.0;
+                        }
+                    }
+                }
+                true
+            })
+        })
+    })
 }
-fn static_asset(path: &str) -> Response {
+
+fn is_compressible_mime(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || mime == "application/javascript"
+        || mime == "text/javascript"
+        || mime == "application/json"
+        || mime == "image/svg+xml"
+}
+
+fn cached_gzip(cache_key: &str, raw: &[u8]) -> Option<Arc<[u8]>> {
+    let cache = GZIP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(cache_key)
+        .cloned()
+    {
+        return Some(hit);
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, raw).ok()?;
+    let compressed: Arc<[u8]> = Arc::from(encoder.finish().ok()?);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard
+        .entry(cache_key.to_owned())
+        .or_insert_with(|| Arc::clone(&compressed));
+    Some(Arc::clone(entry))
+}
+
+async fn index(uri: Uri, headers: HeaderMap) -> Response {
+    static_asset("index.html", &uri, &headers)
+}
+async fn asset(Path(path): Path<String>, uri: Uri, headers: HeaderMap) -> Response {
+    static_asset(&path, &uri, &headers)
+}
+fn static_asset(path: &str, uri: &Uri, headers: &HeaderMap) -> Response {
     let Some(asset) = Assets::get(path) else {
         return failure(StatusCode::NOT_FOUND, "资源不存在");
     };
+    let hash = asset.metadata.sha256_hash();
+    let etag = format!("\"{}\"", hex::encode(&hash[..16]));
+    let is_html = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
+    let cache_control = if is_html {
+        "no-store"
+    } else if has_version_query(uri) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600, must-revalidate"
+    };
+
+    if if_none_match_matches(headers, &etag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, cache_control.to_owned()),
+                (header::VARY, "Accept-Encoding".to_owned()),
+            ],
+            Body::empty(),
+        )
+            .into_response();
+    }
+
     let mime = mime_guess::from_path(path)
         .first_or_octet_stream()
         .to_string();
+    let raw = asset.data.as_ref();
+    if raw.len() >= 512 && is_compressible_mime(&mime) && accepts_gzip(headers) {
+        let cache_key = format!("{path}:{etag}");
+        if let Some(compressed) = cached_gzip(&cache_key, raw) {
+            return (
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::ETAG, etag),
+                    (header::CACHE_CONTROL, cache_control.to_owned()),
+                    (header::VARY, "Accept-Encoding".to_owned()),
+                    (header::CONTENT_ENCODING, "gzip".to_owned()),
+                ],
+                Body::from(compressed.as_ref().to_vec()),
+            )
+                .into_response();
+        }
+    }
+
     (
-        [(header::CONTENT_TYPE, mime)],
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, cache_control.to_owned()),
+            (header::VARY, "Accept-Encoding".to_owned()),
+        ],
         Body::from(asset.data.into_owned()),
     )
         .into_response()
@@ -537,11 +833,10 @@ pub async fn serve(config: ServerConfig) -> Result<(), String> {
     eprintln!("Magpie HUD Server listening on {}", app.config.listen);
     let publisher = app.clone();
     let task = tokio::task::spawn_blocking(move || {
-        let mut previous = publisher
-            .current
-            .borrow()
-            .get("revision")
-            .and_then(Value::as_u64);
+        let mut previous = {
+            let current = publisher.current.borrow();
+            (!current.full_json.is_empty()).then_some(current.revision)
+        };
         while !publisher.shutdown.load(Ordering::Acquire) {
             if let Some(snapshot) = publisher
                 .service

@@ -1,6 +1,6 @@
 [package]
 name = "magpie-hud"
-version = "1.0.43"
+version = "1.0.44"
 description = "只读监视 Magpie 路由结果的桌面悬浮窗"
 authors = ["smallcat_SY"]
 edition = "2021"
@@ -26,6 +26,8 @@ keyring = { version = "3", features = ["apple-native"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+webview2-com = "0.39"
+windows-core = "0.62"
 windows = { version = "0.61", features = [
     "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_System_Threading",

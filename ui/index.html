@@ -4,32 +4,34 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>Magpie HUD V.1.0.43</title>
+  <title>Magpie HUD V.1.0.44</title>
   <link rel="icon" href="icons/magpie.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="hud.css?v=1.0.43">
-  <script src="data-client.js?v=1.0.43" defer></script>
-  <script src="motion.js?v=1.0.43" defer></script>
-  <script src="hourly.js?v=1.0.43" defer></script>
-  <link rel="stylesheet" href="dates.css?v=1.0.43">
-  <script src="dates.js?v=1.0.43" defer></script>
-  <link rel="stylesheet" href="history.css?v=1.0.43">
-  <script src="history.js?v=1.0.43" defer></script>
-  <link rel="stylesheet" href="model-usage.css?v=1.0.43">
-  <script src="model-costs.js?v=1.0.43" defer></script>
-  <script src="model-usage.js?v=1.0.43" defer></script>
-  <link rel="stylesheet" href="decision-route.css?v=1.0.43">
-  <script src="decision-route.js?v=1.0.43" defer></script>
-  <script src="redact.js?v=1.0.43" defer></script>
-  <script src="source-icons.js?v=1.0.43" defer></script>
-  <script src="live-speed.js?v=1.0.43" defer></script>
-  <script src="live-trend.js?v=1.0.43" defer></script>
-  <script src="hud.js?v=1.0.43" defer></script>
+  <link rel="stylesheet" href="hud.css?v=1.0.44">
+  <script src="data-client.js?v=1.0.44" defer></script>
+  <script src="motion.js?v=1.0.44" defer></script>
+  <script src="hourly.js?v=1.0.44" defer></script>
+  <link rel="stylesheet" href="dates.css?v=1.0.44">
+  <script src="dates.js?v=1.0.44" defer></script>
+  <link rel="stylesheet" href="history.css?v=1.0.44">
+  <script src="history.js?v=1.0.44" defer></script>
+  <link rel="stylesheet" href="model-usage.css?v=1.0.44">
+  <script src="model-costs.js?v=1.0.44" defer></script>
+  <script src="model-usage.js?v=1.0.44" defer></script>
+  <link rel="stylesheet" href="decision-route.css?v=1.0.44">
+  <script src="decision-route.js?v=1.0.44" defer></script>
+  <script src="redact.js?v=1.0.44" defer></script>
+  <script src="source-icons.js?v=1.0.44" defer></script>
+  <script src="live-speed.js?v=1.0.44" defer></script>
+  <script src="live-trend.js?v=1.0.44" defer></script>
+  <link rel="stylesheet" href="metric-tooltip.css?v=1.0.44">
+  <script src="metric-tooltip.js?v=1.0.44" defer></script>
+  <script src="hud.js?v=1.0.44" defer></script>
 </head>
 <body>
 <main class="hud" id="hud" data-state="waiting" data-sources="compact" data-focus="true">
   <header class="window-bar" id="drag-region" data-tauri-drag-region>
     <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 17 4-12 5 10 5-10 4 12M7 5l5 3 5-3"/></svg>
-    <h1 class="brand-name">Magpie HUD <span class="app-version" id="app-version">V.1.0.43</span></h1><span class="brand-subtitle">路由监视</span>
+    <h1 class="brand-name">Magpie HUD <span class="app-version" id="app-version">V.1.0.44</span></h1><span class="brand-subtitle">路由监视</span>
     <span class="watch-state" id="watch-label" role="status">等待今日记录</span>
     <button id="agent-select" class="agent-select" type="button" role="combobox" aria-label="按 Agent 筛选路由" aria-haspopup="listbox" aria-expanded="false" aria-controls="agent-options"><span class="agent-caption">Agent</span><span class="agent-icon" aria-hidden="true">∗</span><span class="agent-value">全部</span><span class="agent-arrow" aria-hidden="true">⌄</span></button>
     <label class="scope-label" for="session-select">查看</label>
@@ -59,6 +61,8 @@
         <div class="metric secondary-metric" id="cache-metric" role="button" tabindex="0"><dt><span class="label-wide">缓存命中</span><span class="label-compact">缓存</span></dt><dd id="daily-cache">—</dd></div>
         <div class="metric secondary-metric" id="calls-metric" role="button" tabindex="0"><dt><span class="label-wide">调用次数</span><span class="label-compact">调用</span></dt><dd id="daily-calls">0</dd></div>
         <div class="metric secondary-metric" id="average-metric" role="button" tabindex="0"><dt><span class="label-wide">均次费用</span><span class="label-compact">$/次</span></dt><dd id="daily-average">—</dd></div>
+        <div class="metric secondary-metric" id="ttft-metric" role="button" tabindex="0"><dt><span class="label-wide">TTFT</span><span class="label-compact">TTFT</span></dt><dd id="daily-ttft">—</dd></div>
+        <div class="metric secondary-metric" id="task-time-metric" role="button" tabindex="0"><dt><span class="label-wide">任务耗时</span><span class="label-compact">耗时</span></dt><dd id="daily-task-time">—</dd></div>
       </dl>
       <span class="stats-scope" id="stats-scope" hidden>全部会话</span>
     </section>
@@ -78,11 +82,12 @@
       <div class="model-usage-heading"><h2 id="model-usage-heading">统计</h2><div class="model-usage-modes" role="group" aria-label="模型使用统计口径"><button type="button" data-model-mode="tokens" aria-pressed="true">Token</button><button type="button" data-model-mode="cost" aria-pressed="false">费用</button><button type="button" data-model-mode="speed" aria-pressed="false">TPS</button><button type="button" data-model-mode="taskTime" aria-pressed="false" title="单任务平均耗时" aria-label="单任务耗时">耗时</button></div></div>
       <div id="model-usage-plot" class="model-usage-plot" role="group" aria-label="今日模型使用比例"></div>
       <p id="model-usage-summary" class="model-usage-summary"></p>
-      <table class="model-usage-table"><caption>今日模型使用明细</caption><thead><tr><th>模型</th><th>Token</th><th>费用</th><th>TPS</th><th>单任务耗时</th></tr></thead><tbody id="model-usage-table-body"></tbody></table>
+      <table class="model-usage-table"><caption>今日模型使用明细</caption><thead><tr><th>模型</th><th>Token</th><th>费用</th><th>TPS</th><th>TTFT</th><th>单任务耗时</th></tr></thead><tbody id="model-usage-table-body"></tbody></table>
     </section>
     </aside>
     <section class="routing" aria-label="Agent 经 magpie 路由到会话账号">
       <svg id="route-lines" class="route-lines" aria-hidden="true"></svg>
+      <canvas id="route-lines-canvas" class="route-lines-canvas" aria-hidden="true"></canvas>
       <div class="transit">
       <div class="active-monitor">
         <div id="active-sessions" class="active-sessions" role="status" aria-live="polite" aria-label="0 个会话正在请求"><strong id="active-session-count">0</strong><span id="active-tps" title="" hidden></span></div>
@@ -95,6 +100,7 @@
         </figure>
       </div>
       <svg id="source-lines" class="source-lines" aria-hidden="true"></svg>
+      <canvas id="source-lines-canvas" class="source-lines-canvas" aria-hidden="true"></canvas>
       <div class="source-node" tabindex="0" id="source-node">
         <div id="source-list" class="source-list"><div class="source-entry"><div class="source-heading"><span class="source-icon"><img src="icons/claude-color.svg" alt=""></span><strong>等待请求</strong></div></div></div>
       </div>
@@ -120,6 +126,7 @@
   </section>
 </main>
 <div id="quota-tooltip" class="quota-tooltip" role="tooltip" hidden></div>
+<div id="metric-tooltip" class="metric-tooltip" role="tooltip" hidden></div>
 <div id="model-usage-tooltip" class="model-usage-tooltip" role="tooltip" hidden></div>
 <div id="agent-options" class="agent-options" role="listbox" aria-label="Agent 来源" hidden></div>
 <div id="stats-calendar" class="stats-calendar" role="dialog" aria-modal="false" aria-labelledby="calendar-title" hidden>

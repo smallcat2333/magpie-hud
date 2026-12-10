@@ -13,6 +13,7 @@
   let connectionError = '';
   let lastRevision = -Infinity;
   let envelope = null;
+  let cachedLedgerFields = null;
   let capabilities = null;
   let serverToday = '';
   let serverTimeZone = '';
@@ -127,6 +128,33 @@
     emit('stale', value);
   }
 
+  function hydrateSnapshot(snap) {
+    if (!snap || typeof snap !== 'object') return snap;
+    if (snap.ledgerUnchanged === true && cachedLedgerFields
+        && (!snap.date || !cachedLedgerFields.date || snap.date === cachedLedgerFields.date)) {
+      const hydrated = {
+        ...snap,
+        modelUsage: snap.modelUsage !== undefined ? snap.modelUsage : cachedLedgerFields.modelUsage,
+        recentRequests: snap.recentRequests !== undefined ? snap.recentRequests : cachedLedgerFields.recentRequests,
+        callerKeyNames: snap.callerKeyNames !== undefined ? snap.callerKeyNames : cachedLedgerFields.callerKeyNames,
+        modelPrices: snap.modelPrices !== undefined ? snap.modelPrices : cachedLedgerFields.modelPrices,
+      };
+      delete hydrated.ledgerUnchanged;
+      return hydrated;
+    }
+    if (snap.modelUsage !== undefined || snap.recentRequests !== undefined) {
+      cachedLedgerFields = {
+        date: snap.date || '',
+        ledgerRevision: snap.ledgerRevision ?? null,
+        modelUsage: snap.modelUsage,
+        recentRequests: snap.recentRequests,
+        callerKeyNames: snap.callerKeyNames,
+        modelPrices: snap.modelPrices,
+      };
+    }
+    return snap;
+  }
+
   function noteSource(payload, force = false) {
     const body = payload && typeof payload === 'object' ? payload : {};
     const known = ['instanceId', 'bootId', 'mode', 'remoteUrl'].some(key => body[key] != null && String(body[key]) !== '');
@@ -139,6 +167,7 @@
     if (!force && ident === sourceKey && !genChanged) return;
     sourceKey = ident;
     generation += 1;
+    cachedLedgerFields = null;
     serverToday = '';
     serverTimeZone = typeof body.timezone === 'string' ? body.timezone : '';
     serverNowOffset = 0;
@@ -159,6 +188,7 @@
       sourceKey = ident;
       generation += 1;
       lastRevision = -Infinity;
+      cachedLedgerFields = null;
       emit('source-change', { generation, sourceKey, instanceId, bootId });
     }
     const rev = Number(env.revision);
@@ -166,12 +196,13 @@
       if (!(rev > lastRevision)) return false;
       lastRevision = rev;
     }
-    envelope = env;
+    const hydrated = hydrateSnapshot(env.snapshot);
+    envelope = hydrated === env.snapshot ? env : { ...env, snapshot: hydrated };
 
     if (typeof env.timezone === 'string' && env.timezone) serverTimeZone = env.timezone;
     noteClockSource(env);
-    noteSnapshotDate(env.snapshot);
-    if (notify) emit('route-update', env.snapshot);
+    noteSnapshotDate(envelope.snapshot);
+    if (notify) emit('route-update', envelope.snapshot);
     return true;
   }
 
@@ -228,7 +259,10 @@
 
   function bindShellEvent(event) {
     if (shellBound.has(event)) return shellBound.get(event);
-    const pending = window.__TAURI__.event.listen(event, message => emit(event, message?.payload))
+    const pending = window.__TAURI__.event.listen(event, message => {
+      const payload = event === 'route-update' ? hydrateSnapshot(message?.payload) : message?.payload;
+      emit(event, payload);
+    })
       .catch(error => { shellBound.delete(event); throw error; });
     shellBound.set(event, pending);
     return pending;
@@ -444,9 +478,15 @@
     return noteSnapshotDate(state?.snapshot);
   }
 
+  function hydrateDesktopState(raw) {
+    if (!raw || typeof raw !== 'object' || !raw.snapshot) return raw;
+    const snapshot = hydrateSnapshot(raw.snapshot);
+    return snapshot === raw.snapshot ? raw : { ...raw, snapshot };
+  }
+
   async function refreshDesktopSnapshot() {
     try {
-      const state = await desktopInvoke('startup_state');
+      const state = hydrateDesktopState(await desktopInvoke('startup_state'));
       noteDesktopState(state);
       if (state?.snapshot) emit('route-update', state.snapshot);
     } catch {   }
@@ -472,7 +512,7 @@
   async function startup() {
     if (preview) return { snapshot: null, pinned: false, preview: true };
     if (shell) {
-      const state = await desktopInvoke('startup_state');
+      const state = hydrateDesktopState(await desktopInvoke('startup_state'));
       noteDesktopState(state);
       return state;
     }
@@ -552,6 +592,7 @@
     }
     setStale(false);
     capabilities = null;
+    cachedLedgerFields = null;
     await requireLogin();
   }
 

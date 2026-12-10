@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -22,7 +22,7 @@ type Shared = Arc<Mutex<Runtime>>;
 pub(crate) struct Runtime {
     pub config: AppConfig,
     pub config_error: Option<String>,
-    pub snapshot: RouteSnapshot,
+    pub snapshot: Arc<RouteSnapshot>,
     pub timezone: String,
     pub server_clock_offset_ms: i64,
     pub window_save: Arc<WindowSave>,
@@ -36,7 +36,9 @@ pub(crate) struct Runtime {
     pub main_visible: bool,
     pub any_visible: bool,
     main_visible_flag: Arc<AtomicBool>,
+    any_visible_flag: Arc<AtomicBool>,
     vis_wake: Arc<(Mutex<u64>, Condvar)>,
+    last_emitted_snapshot: Option<Arc<RouteSnapshot>>,
     pending_route_emit: bool,
     pending_connection_status: Option<Value>,
 }
@@ -46,7 +48,7 @@ impl Runtime {
             Ok(value) => (value, None),
             Err(error) => (AppConfig::default(), Some(error)),
         };
-        let snapshot = empty_snapshot(&config, config_error.clone());
+        let snapshot = Arc::new(empty_snapshot(&config, config_error.clone()));
         Self {
             window_save: Arc::new(WindowSave::new(config.window.filter(crate::stable_window))),
             details_save: Arc::new(WindowSave::new(
@@ -66,7 +68,9 @@ impl Runtime {
             main_visible: true,
             any_visible: true,
             main_visible_flag: Arc::new(AtomicBool::new(true)),
+            any_visible_flag: Arc::new(AtomicBool::new(true)),
             vis_wake: Arc::new((Mutex::new(0), Condvar::new())),
+            last_emitted_snapshot: None,
             pending_route_emit: false,
             pending_connection_status: None,
         }
@@ -92,9 +96,79 @@ fn shared(app: &AppHandle) -> Shared {
     app.state::<Shared>().inner().clone()
 }
 
+fn heavy_ledger_unchanged(prev: &RouteSnapshot, cur: &RouteSnapshot) -> bool {
+    prev.date == cur.date
+        && prev.ledger_revision == cur.ledger_revision
+        && prev.model_usage == cur.model_usage
+        && prev.recent_requests == cur.recent_requests
+        && prev.caller_key_names == cur.caller_key_names
+        && prev.model_prices == cur.model_prices
+}
+
+fn route_update_payload(snapshot: &RouteSnapshot, omit_heavy_ledger: bool) -> Value {
+    let mut value = serde_json::to_value(snapshot).unwrap_or(Value::Null);
+    if omit_heavy_ledger {
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("modelUsage");
+            obj.remove("recentRequests");
+            obj.remove("callerKeyNames");
+            obj.remove("modelPrices");
+            obj.insert("ledgerUnchanged".into(), Value::Bool(true));
+        }
+    }
+    value
+}
+
+fn prepare_route_emit(runtime: &mut Runtime) -> Option<(Arc<RouteSnapshot>, bool)> {
+    if !runtime.main_visible {
+        runtime.pending_route_emit = true;
+        return None;
+    }
+    runtime.pending_route_emit = false;
+    let current = Arc::clone(&runtime.snapshot);
+    let omit_heavy = runtime
+        .last_emitted_snapshot
+        .as_deref()
+        .is_some_and(|prev| heavy_ledger_unchanged(prev, &current));
+    runtime.last_emitted_snapshot = Some(Arc::clone(&current));
+    Some((current, omit_heavy))
+}
+
+fn hydrate_remote_delta(
+    delta_json: &Value,
+    snapshot: &mut RouteSnapshot,
+    previous: &RouteSnapshot,
+) {
+    let Some(obj) = delta_json.as_object() else {
+        return;
+    };
+    if !obj.contains_key("modelUsage") {
+        snapshot.model_usage = previous.model_usage.clone();
+    }
+    if !obj.contains_key("recentRequests") {
+        snapshot.recent_requests = previous.recent_requests.clone();
+    }
+    if !obj.contains_key("callerKeyNames") {
+        snapshot.caller_key_names = previous.caller_key_names.clone();
+    }
+    if !obj.contains_key("modelPrices") {
+        snapshot.model_prices = previous.model_prices.clone();
+    }
+}
+
 pub(crate) fn start_source(app: AppHandle) {
     let state = shared(&app);
-    let (config, generation, stop, previous, main_visible_flag, vis_wake) = {
+    let (
+        config,
+        generation,
+        stop,
+        previous,
+        main_visible_flag,
+        any_visible_flag,
+        vis_wake,
+        source_change,
+        route_emit,
+    ) = {
         let mut runtime = lock(&state);
         runtime.stop.store(true, Ordering::Release);
         notify_wake(&runtime.vis_wake);
@@ -103,31 +177,43 @@ pub(crate) fn start_source(app: AppHandle) {
         runtime.generation += 1;
         runtime.epoch += 1;
         runtime.remote_stamp = None;
+        runtime.last_emitted_snapshot = None;
         runtime.pending_route_emit = false;
         runtime.pending_connection_status = None;
         runtime.stop = Arc::new(AtomicBool::new(false));
-        runtime.snapshot = empty_snapshot(&runtime.config, runtime.config_error.clone());
+        runtime.snapshot = Arc::new(empty_snapshot(
+            &runtime.config,
+            runtime.config_error.clone(),
+        ));
         runtime.timezone = if runtime.config.connection.mode == "remote" {
             String::new()
         } else {
             hud_core::paths::local_timezone()
         };
         runtime.server_clock_offset_ms = 0;
-        let _ = app.emit("source-change", json!({"mode":runtime.config.connection.mode,"remoteUrl":runtime.config.connection.remote_url,"generation":runtime.generation,"timezone":runtime.timezone}));
-        if runtime.main_visible {
-            let _ = app.emit("route-update", &runtime.snapshot);
-        } else {
-            runtime.pending_route_emit = true;
-        }
+        let source_change = json!({
+            "mode": runtime.config.connection.mode,
+            "remoteUrl": runtime.config.connection.remote_url,
+            "generation": runtime.generation,
+            "timezone": runtime.timezone,
+        });
+        let route_emit = prepare_route_emit(&mut runtime);
         (
             runtime.config.clone(),
             runtime.generation,
             runtime.stop.clone(),
             previous,
             runtime.main_visible_flag.clone(),
+            runtime.any_visible_flag.clone(),
             runtime.vis_wake.clone(),
+            source_change,
+            route_emit,
         )
     };
+    let _ = app.emit("source-change", source_change);
+    if let Some((snapshot, omit_heavy)) = route_emit {
+        let _ = app.emit("route-update", route_update_payload(&snapshot, omit_heavy));
+    }
     if let Some(service) = previous {
         std::thread::spawn(move || service.stop());
     }
@@ -147,22 +233,30 @@ pub(crate) fn start_source(app: AppHandle) {
             while !stop.load(Ordering::Acquire) {
                 match client.capabilities() {
                     Ok(capabilities) => {
-                        let mut runtime = lock(&state);
-                        if runtime.generation != generation {
-                            return;
-                        }
-                        runtime.remote = Some(client.clone());
-                        runtime.timezone = capabilities["timezone"]
-                            .as_str()
-                            .unwrap_or("UTC")
-                            .to_owned();
-                        note_server_clock(&mut runtime, &capabilities);
-                        let _ = app.emit("connection-status", json!({"connected":true,"timezone":capabilities["timezone"],"serverNow":capabilities["serverNow"],"collectors":capabilities["collectors"]}));
+                        let conn_payload = {
+                            let mut runtime = lock(&state);
+                            if runtime.generation != generation {
+                                return;
+                            }
+                            runtime.remote = Some(client.clone());
+                            runtime.timezone = capabilities["timezone"]
+                                .as_str()
+                                .unwrap_or("UTC")
+                                .to_owned();
+                            note_server_clock(&mut runtime, &capabilities);
+                            json!({
+                                "connected": true,
+                                "timezone": capabilities["timezone"],
+                                "serverNow": capabilities["serverNow"],
+                                "collectors": capabilities["collectors"],
+                            })
+                        };
+                        let _ = app.emit("connection-status", conn_payload);
                         break;
                     }
                     Err(error) => {
                         source_error(&app, generation, &error);
-                        if !pause(&stop, 20) {
+                        if !remote::wait_delay_or_stop(&vis_wake, &stop, Duration::from_secs(2)) {
                             return;
                         }
                     }
@@ -175,6 +269,8 @@ pub(crate) fn start_source(app: AppHandle) {
             let disconnected = app.clone();
             client.subscribe(
                 stop,
+                any_visible_flag,
+                vis_wake,
                 move |value| accept_remote(&incoming, generation, value),
                 move || source_error(&disconnected, generation, "远端 HUD 已断开，显示最后数据"),
             );
@@ -223,20 +319,21 @@ pub(crate) fn start_source(app: AppHandle) {
                 {
                     previous = Some(current.revision);
                     let mut snapshot = (*current).clone();
-                    let mut runtime = lock(&state);
-                    if runtime.generation != generation {
-                        break;
-                    }
-                    snapshot.revision = runtime.snapshot.revision + 1;
-                    if runtime.config_error.is_some() {
-                        snapshot.error = runtime.config_error.clone();
-                    }
-                    runtime.snapshot = snapshot;
-                    if runtime.main_visible {
-                        runtime.pending_route_emit = false;
-                        let _ = app.emit("route-update", &runtime.snapshot);
-                    } else {
-                        runtime.pending_route_emit = true;
+                    let route_emit = {
+                        let mut runtime = lock(&state);
+                        if runtime.generation != generation {
+                            break;
+                        }
+                        snapshot.revision = runtime.snapshot.revision + 1;
+                        if runtime.config_error.is_some() {
+                            snapshot.error = runtime.config_error.clone();
+                        }
+                        runtime.snapshot = Arc::new(snapshot);
+                        prepare_route_emit(&mut runtime)
+                    };
+                    if let Some((snapshot, omit_heavy)) = route_emit {
+                        let _ =
+                            app.emit("route-update", route_update_payload(&snapshot, omit_heavy));
                     }
                 }
             }
@@ -265,7 +362,7 @@ fn wait_visible_or_stop(
 /// - `any_visible`（主窗或详情窗任一可见）决定本地采集服务的功耗档位。
 pub(crate) fn set_window_visibility(app: &AppHandle, main_visible: bool, any_visible: bool) {
     let state = shared(app);
-    let (main_changed, any_changed, local, vis_wake, flush_conn, flush_snapshot) = {
+    let (main_changed, any_changed, local, vis_wake, flush_conn, flush_route) = {
         let mut runtime = lock(&state);
         let main_changed = runtime.main_visible != main_visible;
         let any_changed = runtime.any_visible != any_visible;
@@ -277,14 +374,16 @@ pub(crate) fn set_window_visibility(app: &AppHandle, main_visible: bool, any_vis
         runtime
             .main_visible_flag
             .store(main_visible, Ordering::Release);
+        runtime
+            .any_visible_flag
+            .store(any_visible, Ordering::Release);
         let flush_conn = if main_visible {
             runtime.pending_connection_status.take()
         } else {
             None
         };
-        let flush_snapshot = if main_visible && runtime.pending_route_emit {
-            runtime.pending_route_emit = false;
-            Some(runtime.snapshot.clone())
+        let flush_route = if main_visible && runtime.pending_route_emit {
+            prepare_route_emit(&mut runtime)
         } else {
             None
         };
@@ -294,7 +393,7 @@ pub(crate) fn set_window_visibility(app: &AppHandle, main_visible: bool, any_vis
             runtime.local.clone(),
             runtime.vis_wake.clone(),
             flush_conn,
-            flush_snapshot,
+            flush_route,
         )
     };
     if main_changed || any_changed {
@@ -315,51 +414,55 @@ pub(crate) fn set_window_visibility(app: &AppHandle, main_visible: bool, any_vis
     if let Some(conn) = flush_conn {
         let _ = app.emit("connection-status", conn);
     }
-    if let Some(snapshot) = flush_snapshot {
-        let _ = app.emit("route-update", &snapshot);
+    if let Some((snapshot, omit_heavy)) = flush_route {
+        let _ = app.emit("route-update", route_update_payload(&snapshot, omit_heavy));
     }
-}
-fn pause(stop: &AtomicBool, ticks: usize) -> bool {
-    for _ in 0..ticks {
-        if stop.load(Ordering::Acquire) {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    !stop.load(Ordering::Acquire)
 }
 fn source_error(app: &AppHandle, generation: u64, error: &str) {
     let state = shared(app);
-    let mut runtime = lock(&state);
-    if runtime.generation != generation {
-        return;
-    }
-    runtime.snapshot.revision += 1;
-    runtime.snapshot.state = "disconnected".into();
-    runtime.snapshot.watch_label = "远端已断开 · 最后数据".into();
-    runtime.snapshot.error = Some(error.into());
-    for session in &mut runtime.snapshot.sessions {
-        for card in session
-            .routes
-            .iter_mut()
-            .chain(session.subagents.iter_mut())
+    let (emit_conn, route_emit) = {
+        let mut runtime = lock(&state);
+        if runtime.generation != generation {
+            return;
+        }
+        runtime.last_emitted_snapshot = None;
         {
-            card.current = false;
-            if card.state == "running" || card.state == "active" || card.state == "pending" {
-                card.state = "unknown".into();
-                card.detail = "连接已断开，状态待确认".into();
+            let snapshot = Arc::make_mut(&mut runtime.snapshot);
+            snapshot.revision += 1;
+            snapshot.state = "disconnected".into();
+            snapshot.watch_label = "远端已断开 · 最后数据".into();
+            snapshot.error = Some(error.into());
+            for session in &mut snapshot.sessions {
+                for card in session
+                    .routes
+                    .iter_mut()
+                    .chain(session.subagents.iter_mut())
+                {
+                    card.current = false;
+                    if card.state == "running" || card.state == "active" || card.state == "pending"
+                    {
+                        card.state = "unknown".into();
+                        card.detail = "连接已断开，状态待确认".into();
+                    }
+                }
             }
         }
-    }
-    let conn = json!({"connected":false,"error":error});
-    if runtime.main_visible {
-        runtime.pending_route_emit = false;
-        runtime.pending_connection_status = None;
+        let conn = json!({"connected":false,"error":error});
+        if runtime.main_visible {
+            runtime.pending_connection_status = None;
+            let route_emit = prepare_route_emit(&mut runtime);
+            (Some(conn), route_emit)
+        } else {
+            runtime.pending_route_emit = true;
+            runtime.pending_connection_status = Some(conn);
+            (None, None)
+        }
+    };
+    if let Some(conn) = emit_conn {
         let _ = app.emit("connection-status", conn);
-        let _ = app.emit("route-update", &runtime.snapshot);
-    } else {
-        runtime.pending_route_emit = true;
-        runtime.pending_connection_status = Some(conn);
+    }
+    if let Some((snapshot, omit_heavy)) = route_emit {
+        let _ = app.emit("route-update", route_update_payload(&snapshot, omit_heavy));
     }
 }
 fn note_server_clock(runtime: &mut Runtime, value: &Value) {
@@ -383,46 +486,79 @@ fn accept_remote(app: &AppHandle, generation: u64, value: Value) {
     let Some(revision) = value["revision"].as_u64() else {
         return;
     };
+    let is_delta = value["snapshot"]["ledgerUnchanged"].as_bool() == Some(true);
     let Ok(mut snapshot) = serde_json::from_value::<RouteSnapshot>(value["snapshot"].clone())
     else {
         source_error(app, generation, "远端 HUD 快照格式不兼容");
         return;
     };
     let state = shared(app);
-    let mut runtime = lock(&state);
-    if runtime.generation != generation {
-        return;
-    }
-    if let Some((old_instance, old_boot, old_revision)) = &runtime.remote_stamp {
-        if old_instance == instance && old_boot == boot && revision < *old_revision {
+    let (source_change, emit_conn, route_emit) = {
+        let mut runtime = lock(&state);
+        if runtime.generation != generation {
             return;
         }
-    }
-    let changed = runtime
-        .remote_stamp
-        .as_ref()
-        .is_none_or(|(old_instance, old_boot, _)| old_instance != instance || old_boot != boot);
-    if changed {
-        runtime.epoch += 1;
-        let _ = app.emit("source-change", json!({"mode":"remote","remoteUrl":runtime.config.connection.remote_url,"instanceId":instance,"bootId":boot,"generation":runtime.generation}));
-    }
-    runtime.remote_stamp = Some((instance.into(), boot.into(), revision));
-    note_server_clock(&mut runtime, &value);
-    if let Some(timezone) = value["timezone"].as_str().filter(|zone| !zone.is_empty()) {
-        runtime.timezone = timezone.to_owned();
-    }
+        if let Some((old_instance, old_boot, old_revision)) = &runtime.remote_stamp {
+            if old_instance == instance && old_boot == boot && revision < *old_revision {
+                return;
+            }
+        }
+        let changed = runtime
+            .remote_stamp
+            .as_ref()
+            .is_none_or(|(old_instance, old_boot, _)| old_instance != instance || old_boot != boot);
+        if is_delta {
+            if changed {
+                // 新实例/重启后若意外收到无基线的增量帧，直接忽略，避免清空账本
+                return;
+            }
+            hydrate_remote_delta(&value["snapshot"], &mut snapshot, &runtime.snapshot);
+        }
+        let source_change = if changed {
+            runtime.epoch += 1;
+            runtime.last_emitted_snapshot = None;
+            Some(json!({
+                "mode": "remote",
+                "remoteUrl": runtime.config.connection.remote_url,
+                "instanceId": instance,
+                "bootId": boot,
+                "generation": runtime.generation,
+            }))
+        } else {
+            None
+        };
+        runtime.remote_stamp = Some((instance.into(), boot.into(), revision));
+        note_server_clock(&mut runtime, &value);
+        if let Some(timezone) = value["timezone"].as_str().filter(|zone| !zone.is_empty()) {
+            runtime.timezone = timezone.to_owned();
+        }
 
-    snapshot.revision = runtime.snapshot.revision + 1;
-    runtime.snapshot = snapshot;
-    let conn = json!({"connected":true,"collectedAt":value["collectedAt"],"timezone":runtime.timezone,"serverNow":value["serverNow"]});
-    if runtime.main_visible {
-        runtime.pending_route_emit = false;
-        runtime.pending_connection_status = None;
+        snapshot.revision = runtime.snapshot.revision + 1;
+        runtime.snapshot = Arc::new(snapshot);
+        let conn = json!({
+            "connected": true,
+            "collectedAt": value["collectedAt"],
+            "timezone": runtime.timezone,
+            "serverNow": value["serverNow"],
+        });
+        if runtime.main_visible {
+            runtime.pending_connection_status = None;
+            let route_emit = prepare_route_emit(&mut runtime);
+            (source_change, Some(conn), route_emit)
+        } else {
+            runtime.pending_route_emit = true;
+            runtime.pending_connection_status = Some(conn);
+            (source_change, None, None)
+        }
+    };
+    if let Some(payload) = source_change {
+        let _ = app.emit("source-change", payload);
+    }
+    if let Some(conn) = emit_conn {
         let _ = app.emit("connection-status", conn);
-        let _ = app.emit("route-update", &runtime.snapshot);
-    } else {
-        runtime.pending_route_emit = true;
-        runtime.pending_connection_status = Some(conn);
+    }
+    if let Some((snapshot, omit_heavy)) = route_emit {
+        let _ = app.emit("route-update", route_update_payload(&snapshot, omit_heavy));
     }
 }
 
@@ -607,5 +743,106 @@ pub(crate) fn stop_source(app: &AppHandle) {
     };
     if let Some(service) = previous {
         std::thread::spawn(move || service.stop());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hud_core::{
+        agy::ModelPrice,
+        usage::{ModelUsage, RecentRequest},
+    };
+
+    fn sample_snapshot(revision: u64, ledger_revision: u64) -> RouteSnapshot {
+        let mut snap = RouteSnapshot {
+            revision,
+            ledger_revision,
+            date: "2026-12-10".into(),
+            earliest_date: "2026-12-01".into(),
+            state: "watching".into(),
+            watch_label: "监听中".into(),
+            magpie_host: "http://127.0.0.1:4321".into(),
+            ..Default::default()
+        };
+        snap.model_usage.push(ModelUsage {
+            session: "sess-1".into(),
+            agent: "codex".into(),
+            model: "claude-opus-4".into(),
+            requests: 5,
+            tokens: 12_000,
+            ..Default::default()
+        });
+        snap.recent_requests.push(RecentRequest {
+            session: "sess-1".into(),
+            agent: "codex".into(),
+            start: 1_700_000_000_000,
+            end: 1_700_000_005_000,
+            output: 2400,
+            ..Default::default()
+        });
+        snap.caller_key_names
+            .insert("k1".into(), "Primary Key".into());
+        snap.model_prices.insert(
+            "claude-opus-4".into(),
+            ModelPrice {
+                input: 15.0,
+                output: 75.0,
+                cache_read: 1.5,
+                tiered: false,
+            },
+        );
+        snap
+    }
+
+    #[test]
+    fn route_update_payload_omits_heavy_ledger_when_unchanged_and_keeps_full_when_changed() {
+        let snap = sample_snapshot(2, 7);
+
+        let full = route_update_payload(&snap, false);
+        assert!(full.get("ledgerUnchanged").is_none());
+        assert_eq!(full["modelUsage"].as_array().unwrap().len(), 1);
+        assert_eq!(full["recentRequests"].as_array().unwrap().len(), 1);
+        assert_eq!(full["callerKeyNames"]["k1"], "Primary Key");
+        assert!(full["modelPrices"]["claude-opus-4"].is_object());
+
+        let delta = route_update_payload(&snap, true);
+        assert_eq!(delta["ledgerUnchanged"], Value::Bool(true));
+        assert!(delta.get("modelUsage").is_none());
+        assert!(delta.get("recentRequests").is_none());
+        assert!(delta.get("callerKeyNames").is_none());
+        assert!(delta.get("modelPrices").is_none());
+        assert_eq!(delta["revision"], 2);
+        assert_eq!(delta["ledgerRevision"], 7);
+        assert_eq!(delta["date"], "2026-12-10");
+
+        // 同账本修订但快照修订递增 -> 判定未变；账本修订变化 -> 判定变化
+        let next_live = sample_snapshot(3, 7);
+        assert!(heavy_ledger_unchanged(&snap, &next_live));
+        let next_ledger = sample_snapshot(4, 8);
+        assert!(!heavy_ledger_unchanged(&snap, &next_ledger));
+    }
+
+    #[test]
+    fn remote_delta_hydration_restores_omitted_heavy_ledger_fields() {
+        let previous = sample_snapshot(1, 7);
+        let mut next = sample_snapshot(2, 7);
+        next.watch_label = "新状态".into();
+        let delta_json = route_update_payload(&next, true);
+        assert_eq!(delta_json["ledgerUnchanged"], Value::Bool(true));
+
+        let mut decoded: RouteSnapshot = serde_json::from_value(delta_json.clone()).unwrap();
+        assert!(decoded.model_usage.is_empty());
+        assert!(decoded.recent_requests.is_empty());
+        assert!(decoded.caller_key_names.is_empty());
+        assert!(decoded.model_prices.is_empty());
+
+        hydrate_remote_delta(&delta_json, &mut decoded, &previous);
+        assert_eq!(decoded.watch_label, "新状态");
+        assert_eq!(decoded.model_usage, previous.model_usage);
+        assert_eq!(decoded.recent_requests, previous.recent_requests);
+        assert_eq!(decoded.caller_key_names, previous.caller_key_names);
+        assert_eq!(decoded.model_prices, previous.model_prices);
+        assert!(heavy_ledger_unchanged(&previous, &decoded));
     }
 }

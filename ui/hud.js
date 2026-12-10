@@ -11,7 +11,249 @@
   const routeList = byId('routes');
   const lineLayer = byId('route-lines');
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const forcedColors = window.matchMedia('(forced-colors: active)');
   const namespace = 'http://www.w3.org/2000/svg';
+  const EMPTY_MODEL_PRICES = Object.freeze({});
+  const FLOW_DASH_ACTIVE = [6, 8];
+  const FLOW_DASH_REDUCED = [4, 4];
+  const FLOW_DASH_SOLID = [];
+  const flowPalette = { route: '#e064a2', running: '#38bdf8', waiting: '#e6cf89' };
+  const supportsFlowCanvas = typeof Path2D === 'function';
+  let flowFrame = 0;
+  let lastFlowPaint = 0;
+  const flowEpoch = performance.now();
+
+  function refreshFlowPalette() {
+    if (forcedColors.matches) {
+      flowPalette.route = 'Highlight';
+      flowPalette.running = 'Highlight';
+      flowPalette.waiting = 'Highlight';
+      return;
+    }
+    const styles = getComputedStyle(document.documentElement);
+    flowPalette.route = styles.getPropertyValue('--route').trim() || '#e064a2';
+    flowPalette.running = styles.getPropertyValue('--route-running').trim() || '#38bdf8';
+    flowPalette.waiting = styles.getPropertyValue('--route-waiting').trim() || '#e6cf89';
+  }
+
+  class FlowCanvasLayer {
+    constructor(canvas) {
+      this.canvas = canvas || null;
+      this.ctx = supportsFlowCanvas && this.canvas && typeof this.canvas.getContext === 'function'
+        ? this.canvas.getContext('2d')
+        : null;
+      this.supported = Boolean(this.ctx);
+      this.items = new Map();
+      this.list = [];
+      this.listDirty = false;
+      this.cssW = 0;
+      this.cssH = 0;
+      this.dpr = 0;
+      this.pixelW = 0;
+      this.pixelH = 0;
+      this.hasPaintedContent = false;
+    }
+
+    get size() {
+      return this.items.size;
+    }
+
+    has(key) {
+      return this.items.has(key);
+    }
+
+    syncSize(cssW, cssH) {
+      if (!this.supported) return;
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const nextW = Math.max(0, Math.round(cssW * dpr));
+      const nextH = Math.max(0, Math.round(cssH * dpr));
+      if (nextW !== this.pixelW || nextH !== this.pixelH || dpr !== this.dpr || cssW !== this.cssW || cssH !== this.cssH) {
+        this.cssW = cssW;
+        this.cssH = cssH;
+        this.dpr = dpr;
+        this.pixelW = nextW;
+        this.pixelH = nextH;
+        if (this.canvas.width !== nextW) this.canvas.width = nextW;
+        if (this.canvas.height !== nextH) this.canvas.height = nextH;
+      }
+    }
+
+    upsert(key, spec) {
+      if (!this.supported) return;
+      let item = this.items.get(key);
+      if (!item) {
+        item = {
+          key,
+          d: spec.d,
+          path2d: new Path2D(spec.d),
+          baseColor: spec.baseColor || null,
+          strokeColor: spec.strokeColor,
+          baseOpacity: spec.baseOpacity || 0,
+          dash: spec.dash || FLOW_DASH_ACTIVE,
+          speedPxPerSec: spec.speedPxPerSec || 28,
+          bornAt: spec.isEntrance ? performance.now() : 0,
+        };
+        this.items.set(key, item);
+        this.listDirty = true;
+        return;
+      }
+      if (item.d !== spec.d) {
+        item.d = spec.d;
+        item.path2d = new Path2D(spec.d);
+      }
+      item.baseColor = spec.baseColor || null;
+      item.strokeColor = spec.strokeColor;
+      item.baseOpacity = spec.baseOpacity || 0;
+      item.dash = spec.dash || FLOW_DASH_ACTIVE;
+      item.speedPxPerSec = spec.speedPxPerSec || 28;
+    }
+
+    prune(activeKeys) {
+      if (!this.supported) return;
+      for (const key of this.items.keys()) {
+        if (!activeKeys.has(key)) {
+          this.items.delete(key);
+          this.listDirty = true;
+        }
+      }
+      if (this.items.size === 0) this.clearCanvas();
+    }
+
+    clearCanvas() {
+      if (!this.supported || !this.hasPaintedContent) return;
+      this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+      this.ctx.clearRect(0, 0, this.pixelW, this.pixelH);
+      this.hasPaintedContent = false;
+    }
+
+    clear() {
+      this.items.clear();
+      this.list.length = 0;
+      this.listDirty = false;
+      this.clearCanvas();
+    }
+
+    paint(now, isReduced) {
+      if (!this.supported) return false;
+      if (this.items.size === 0) {
+        this.clearCanvas();
+        return false;
+      }
+      if (this.pixelW <= 0 || this.pixelH <= 0) return false;
+      if (this.listDirty) {
+        this.list.length = 0;
+        for (const entry of this.items.values()) this.list.push(entry);
+        this.listDirty = false;
+      }
+      const ctx = this.ctx;
+      ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      ctx.clearRect(0, 0, this.cssW, this.cssH);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      const elapsedSec = (now - flowEpoch) / 1000;
+      const list = this.list;
+      for (let i = 0; i < list.length; i += 1) {
+        const item = list[i];
+        let alpha = 1;
+        let width = 2;
+        if (!isReduced && item.bornAt > 0) {
+          const age = now - item.bornAt;
+          if (age >= 320) {
+            item.bornAt = 0;
+          } else if (age >= 0) {
+            const t = age / 320;
+            if (t < 0.4) {
+              const p = t / 0.4;
+              alpha = 0.3 + 0.7 * p;
+              width = 2 + p;
+            } else {
+              const p = (t - 0.4) / 0.6;
+              alpha = 1 - 0.14 * p;
+              width = 3 - p;
+            }
+          }
+        }
+        if (item.baseColor && item.baseOpacity > 0) {
+          ctx.lineWidth = 2;
+          ctx.setLineDash(FLOW_DASH_SOLID);
+          ctx.lineDashOffset = 0;
+          ctx.globalAlpha = item.baseOpacity * alpha;
+          ctx.strokeStyle = item.baseColor;
+          ctx.stroke(item.path2d);
+        }
+        ctx.lineWidth = width;
+        ctx.setLineDash(isReduced ? FLOW_DASH_REDUCED : item.dash);
+        ctx.lineDashOffset = isReduced ? 0 : -((elapsedSec * item.speedPxPerSec) % 28);
+        ctx.globalAlpha = alpha;
+        ctx.strokeStyle = item.strokeColor;
+        ctx.stroke(item.path2d);
+      }
+      ctx.globalAlpha = 1;
+      ctx.setLineDash(FLOW_DASH_SOLID);
+      ctx.lineDashOffset = 0;
+      this.hasPaintedContent = true;
+      return true;
+    }
+  }
+
+  refreshFlowPalette();
+  const routeFlowCanvas = new FlowCanvasLayer(byId('route-lines-canvas'));
+  const sourceFlowCanvas = new FlowCanvasLayer(byId('source-lines-canvas'));
+
+  function stopFlowLoop() {
+    if (flowFrame) {
+      cancelAnimationFrame(flowFrame);
+      flowFrame = 0;
+    }
+  }
+
+  function hasActiveFlowItems() {
+    return routeFlowCanvas.size > 0 || sourceFlowCanvas.size > 0;
+  }
+
+  function paintFlowLayers(now) {
+    const isReduced = reduced.matches;
+    routeFlowCanvas.paint(now, isReduced);
+    sourceFlowCanvas.paint(now, isReduced);
+    lastFlowPaint = now;
+  }
+
+  function tickFlowLoop(now) {
+    flowFrame = 0;
+    if (isSuspended() || !hasActiveFlowItems()) return;
+    if (reduced.matches) {
+      paintFlowLayers(now);
+      return;
+    }
+    if (now - lastFlowPaint >= 33) {
+      paintFlowLayers(now);
+    }
+    flowFrame = requestAnimationFrame(tickFlowLoop);
+  }
+
+  function syncFlowLoop(forcePaint = false) {
+    if (!hasActiveFlowItems()) {
+      stopFlowLoop();
+      routeFlowCanvas.clearCanvas();
+      sourceFlowCanvas.clearCanvas();
+      return;
+    }
+    if (isSuspended()) {
+      stopFlowLoop();
+      return;
+    }
+    if (reduced.matches) {
+      stopFlowLoop();
+      paintFlowLayers(performance.now());
+      return;
+    }
+    if (forcePaint) {
+      paintFlowLayers(performance.now());
+    }
+    if (!flowFrame) {
+      flowFrame = requestAnimationFrame(tickFlowLoop);
+    }
+  }
   let snapshot = null;
   let selectedCard = null;
   let renderedIds = new Set();
@@ -45,6 +287,9 @@
   let lastQuotaLayoutKey = '';
   let lastRouteStructKey = '';
   let lastRedactLedgerRev = -1;
+  let cachedModelRowsKey = '';
+  let cachedModelRowsSource = null;
+  let cachedModelRows = [];
   const isSuspended = () => Boolean(document.hidden || window.HudData?.suspended);
 
   function text(id, value) {
@@ -642,9 +887,9 @@
   function metric(id, valueId, value, detail) {
     window.hudMotion.roll(byId(valueId), value);
     const element = byId(id);
-    element.title = detail;
+    element.removeAttribute('title');
     element.setAttribute('aria-label', detail);
-    byId(valueId).title = detail;
+    byId(valueId).removeAttribute('title');
   }
 
   function callCost(value) {
@@ -748,7 +993,56 @@
     window.hudLiveTrend.update(window.hudLiveSpeed.recentTrend(requests, activeTrendWindow.points, clock, hasLog));
     requestDraw();
   }
-  function renderStats(stats, scope, costError = snapshot.costError, historical = false) {
+  function formatStatDuration(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return '—';
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+    const totalSec = Math.round(ms / 1000);
+    if (totalSec < 3600) {
+      const min = Math.floor(totalSec / 60);
+      const sec = totalSec % 60;
+      return `${min}m${String(sec).padStart(2, '0')}s`;
+    }
+    const totalMin = Math.round(totalSec / 60);
+    return `${Math.floor(totalMin / 60)}h${String(totalMin % 60).padStart(2, '0')}m`;
+  }
+
+  function iqrSummary(values, paired = null, allowZero = false) {
+    const pairs = [];
+    for (let i = 0; i < values.length; i++) {
+      const v = Number(values[i]);
+      if (!Number.isFinite(v) || (allowZero ? v < 0 : v <= 0)) continue;
+      const rawPaired = paired && i < paired.length ? paired[i] : null;
+      const p = rawPaired !== null && rawPaired !== undefined && Number.isFinite(Number(rawPaired))
+        ? Math.max(0, Number(rawPaired))
+        : null;
+      pairs.push([v, p]);
+    }
+    if (!pairs.length) return null;
+    pairs.sort((a, b) => a[0] - b[0]);
+    const pickQuantile = p => {
+      if (pairs.length === 1) return pairs[0][0];
+      const pos = p * (pairs.length - 1);
+      const lo = Math.floor(pos);
+      const hi = Math.ceil(pos);
+      return lo === hi ? pairs[lo][0] : pairs[lo][0] + (pairs[hi][0] - pairs[lo][0]) * (pos - lo);
+    };
+    const q1 = pickQuantile(0.25);
+    const q3 = pickQuantile(0.75);
+    let kept = pairs.filter(([v]) => v >= q1 && v <= q3);
+    if (!kept.length) kept = pairs;
+    const mean = kept.reduce((sum, [v]) => sum + v, 0) / kept.length;
+    let pairedMean = null;
+    if (paired) {
+      const validPaired = kept.filter(([, p]) => p !== null);
+      if (validPaired.length) {
+        pairedMean = validPaired.reduce((sum, [, p]) => sum + p, 0) / validPaired.length;
+      }
+    }
+    return { mean, pairedMean, count: pairs.length };
+  }
+
+  function renderStats(stats, scope, costError = snapshot.costError, historical = false, modelUsage = []) {
     const tokens = compact(stats.tokens);
     text('request-count', `${stats.requests} 次请求`);
     metric('tokens-metric', 'daily-tokens', tokens, `Token · ${scope}\n当日 ${stats.tokens.toLocaleString('zh-CN')} Token；输入 + 输出 + 缓存读取（不含 cache_write 重复叠加与内部分类调用，含重试中间计费 Token）。`);
@@ -768,6 +1062,36 @@
     metric('average-metric', 'daily-average', callCost(average), `单次调用费用 · ${scope}\n${Number.isFinite(average)
       ? `$${average.toFixed(8)} USD / 次 = 当日费用 / ${stats.pricedRequests} 次已定价调用，不计未定价调用。${costError ? '\n费用为旧读数' : ''}`
       : '暂无可用的已定价调用，等待费用读数。'}`);
+    const ttftSamples = [];
+    const taskDurations = [];
+    const taskModelDurations = [];
+    let scopedTaskCount = 0;
+    for (const row of Array.isArray(modelUsage) ? modelUsage : []) {
+      scopedTaskCount += Math.max(0, Number(row.taskCount) || 0);
+      if (Array.isArray(row.ttftMsSamples)) {
+        for (const s of row.ttftMsSamples) ttftSamples.push(s);
+      }
+      if (Array.isArray(row.taskDurations) && row.taskDurations.length) {
+        const hasModel = Array.isArray(row.taskModelDurations) && row.taskModelDurations.length === row.taskDurations.length;
+        for (let i = 0; i < row.taskDurations.length; i++) {
+          taskDurations.push(row.taskDurations[i]);
+          taskModelDurations.push(hasModel ? row.taskModelDurations[i] : null);
+        }
+      }
+    }
+    const ttftIqr = iqrSummary(ttftSamples, null, true);
+    const ttftMs = ttftIqr ? ttftIqr.mean : (Number.isFinite(stats.ttftMs) ? stats.ttftMs : null);
+    const ttftCount = ttftIqr ? ttftIqr.count : (Number(stats.ttftSamples) || 0);
+    metric('ttft-metric', 'daily-ttft', formatStatDuration(ttftMs), `TTFT 首字延迟 · ${scope}\n${ttftMs !== null
+      ? `${formatStatDuration(ttftMs)}（Q1–Q3 均值，${ttftCount} 条有效成功请求）\n越小表示模型启动响应越快。`
+      : '暂无带首响时间戳的成功请求样本。'}`);
+    const taskIqr = iqrSummary(taskDurations, taskModelDurations, false);
+    const taskMs = taskIqr ? taskIqr.mean : (Number.isFinite(stats.taskDurationMs) ? stats.taskDurationMs : null);
+    const taskModelMs = taskIqr ? taskIqr.pairedMean : (Number.isFinite(stats.taskModelMs) ? stats.taskModelMs : null);
+    const taskCount = scopedTaskCount || (Number(stats.taskCount) || 0);
+    metric('task-time-metric', 'daily-task-time', formatStatDuration(taskMs), `单任务耗时 · ${scope}\n${taskMs !== null
+      ? `Q1–Q3 均耗时 ${formatStatDuration(taskMs)}（共 ${taskCount} 个任务）${taskModelMs !== null ? `\n纯模型净耗时 ${formatStatDuration(taskModelMs)} · 工具与等待 ${formatStatDuration(Math.max(0, taskMs - taskModelMs))}` : ''}`
+      : '暂无已完成的单任务耗时样本。'}`);
     text('stats-scope', scope);
   }
 
@@ -827,14 +1151,23 @@
 
   function scopedDaily(groups) {
     const result = { hourly: Array.from({ length: 24 }, () => ({ tokens: 0, cost: null, costPartial: false })) };
-    const sums = ['requests', 'tokens', 'pricedRequests', 'unpricedRequests', 'outputTokens', 'generationMs', 'speedSamples', 'cacheReadTokens', 'cacheDenominatorTokens'];
+    const sums = ['requests', 'tokens', 'pricedRequests', 'unpricedRequests', 'outputTokens', 'generationMs', 'speedSamples', 'cacheReadTokens', 'cacheDenominatorTokens', 'ttftTotalMs', 'ttftSamples', 'taskCount', 'taskDurationTotalMs', 'taskDurationSamples'];
     sums.forEach(key => { result[key] = groups.reduce((sum, group) => sum + (group.daily[key] || 0), 0); });
+    if (groups.length === 0) {
+      result.inputTokens = 0;
+    } else if (groups.some(group => group.daily.inputTokens != null)) {
+      result.inputTokens = groups.reduce((sum, group) => sum + (group.daily.inputTokens != null
+        ? group.daily.inputTokens
+        : Math.max(0, (group.daily.tokens || 0) - (group.daily.outputTokens || 0) - (group.daily.cacheReadTokens || 0))), 0);
+    }
     const priced = groups.filter(group => group.daily.requests > 0);
     result.cost = priced.length && priced.every(group => Number.isFinite(group.daily.cost))
       ? priced.reduce((sum, group) => sum + group.daily.cost, 0) : priced.length ? null : 0;
     result.costPerCall = result.cost !== null && result.pricedRequests > 0 ? result.cost / result.pricedRequests : null;
     result.tokensPerSecond = result.generationMs > 0 ? result.outputTokens * 1000 / result.generationMs : null;
     result.cacheHitRate = result.cacheDenominatorTokens > 0 ? result.cacheReadTokens / result.cacheDenominatorTokens : null;
+    result.ttftMs = result.ttftSamples > 0 ? result.ttftTotalMs / result.ttftSamples : null;
+    result.taskDurationMs = result.taskDurationSamples > 0 ? result.taskDurationTotalMs / result.taskDurationSamples : null;
     result.hourly.forEach((hour, index) => {
       hour.tokens = groups.reduce((sum, group) => sum + (group.daily.hourly?.[index]?.tokens || 0), 0);
       const values = priced.map(group => group.daily.hourly?.[index]);
@@ -1047,6 +1380,13 @@
     }
     if (byId('quota-scope').value === 'all') {
       for (const quota of snapshot.quotas || []) {
+        const account = quota.user || quota.name || quota.provider;
+        const key = JSON.stringify([quota.provider.toLowerCase(), account, quota.name]);
+        pushQuota(key, { provider: quota.provider, account }, new Set(), quota);
+      }
+    } else if (!entries.length && (snapshot.quotas || []).length) {
+      const healthy = snapshot.quotas.filter(quota => !quota.error && (quota.windows?.length || quota.balance));
+      for (const quota of healthy) {
         const account = quota.user || quota.name || quota.provider;
         const key = JSON.stringify([quota.provider.toLowerCase(), account, quota.name]);
         pushQuota(key, { provider: quota.provider, account }, new Set(), quota);
@@ -1349,6 +1689,7 @@
         quotaTooltip.scrollTop = 0;
       }
       quotaTooltipView = view;
+      window.hudMetricTooltip?.hide();
       renderQuotaTooltip(view);
       quotaTooltip.hidden = false;
       view.item.setAttribute('aria-describedby', 'quota-tooltip');
@@ -1601,15 +1942,26 @@
     renderSources(sessions);
     renderQuotas(session ? [session] : filterAgent(snapshot.sessions), forceQuotaOrder);
     // 模型统计来自完整当日账本（切历史日期时由 hud-stats-view 替换为所选日明细），不取截断后的会话卡片。
-    const modelRows = (snapshot.modelUsage || []).filter(row =>
-      (!session || row.session === session.id) && (selectedAgent === '*' || sourceKey(row) === selectedAgent));
+    const rawModelUsage = Array.isArray(snapshot.modelUsage) ? snapshot.modelUsage : [];
+    const ledgerRev = Number(snapshot.ledgerRevision) || 0;
+    const nextModelRowsKey = `${ledgerRev}|${snapshot.date || ''}|${selectedAgent}|${session ? session.id : ''}|${rawModelUsage.length}`;
+    let modelRows;
+    if (nextModelRowsKey === cachedModelRowsKey && (ledgerRev > 0 || rawModelUsage === cachedModelRowsSource)) {
+      modelRows = cachedModelRows;
+    } else {
+      modelRows = rawModelUsage.filter(row =>
+        (!session || row.session === session.id) && (selectedAgent === '*' || sourceKey(row) === selectedAgent));
+      cachedModelRowsKey = nextModelRowsKey;
+      cachedModelRowsSource = rawModelUsage;
+      cachedModelRows = modelRows;
+    }
     window.dispatchEvent(new CustomEvent('hud-live-stats', { detail: {
       daily: session ? session.daily : statsForSource(snapshot),
       date: snapshot.date, latestDate: snapshot.latestDate || snapshot.date, earliestDate: snapshot.earliestDate, host: snapshot.magpieHost,
       scope: session ? session.label : statsScope(), costError: snapshot.costError,
       agentScope: selectedAgent, agentScopeLabel: statsScope(),
       modelUsage: modelRows,
-      modelPrices: snapshot.modelPrices || {},
+      modelPrices: snapshot.modelPrices || EMPTY_MODEL_PRICES,
       session: session ? session.id : null,
       sourceKey: selectedAgent === '*' ? null : selectedAgent,
       revision: snapshot.ledgerRevision || 0,
@@ -1817,18 +2169,13 @@
       layer.setAttribute('viewBox', viewBox);
       layer.dataset.viewBox = viewBox;
     }
-    const present = new Set();
+    const useCanvas = sourceFlowCanvas.supported;
+    if (useCanvas) sourceFlowCanvas.syncSize(bounds.width, bounds.height);
+    const presentSvg = new Set();
+    const activeCanvasKeys = new Set();
     let index = 0;
     for (const { agent, entry, icon } of measured) {
       if (!icon.width || icon.bottom <= bounds.top || icon.top >= bounds.bottom) continue;
-      present.add(agent);
-      let path = sourceBranches.get(agent);
-      if (!path) {
-        path = document.createElementNS(namespace, 'path');
-        path.dataset.source = agent;
-        sourceBranches.set(agent, path);
-        layer.append(path);
-      }
       const stacked = router.top >= icon.bottom;
       index += 1;
       const port = index / (measured.length + 1);
@@ -1840,19 +2187,46 @@
       const d = stacked
         ? `M${x} ${y}C${lane} ${y} ${lane} ${endY} ${endX} ${endY}`
         : `M${x} ${y}C${x + (endX - x) * .5} ${y} ${endX - 12} ${endY} ${endX} ${endY}`;
+      const flowing = entry.dataset.active === 'true';
+      if (useCanvas && flowing) {
+        activeCanvasKeys.add(agent);
+        sourceFlowCanvas.upsert(agent, {
+          d,
+          baseColor: null,
+          strokeColor: flowPalette.route,
+          baseOpacity: 0,
+          dash: FLOW_DASH_ACTIVE,
+          speedPxPerSec: 28,
+          isEntrance: false,
+        });
+        const existingSvg = sourceBranches.get(agent);
+        if (existingSvg) {
+          existingSvg.remove();
+          sourceBranches.delete(agent);
+        }
+        continue;
+      }
+      presentSvg.add(agent);
+      let path = sourceBranches.get(agent);
+      if (!path) {
+        path = document.createElementNS(namespace, 'path');
+        path.dataset.source = agent;
+        sourceBranches.set(agent, path);
+        layer.append(path);
+      }
       if (path.dataset.d !== d) {
         path.setAttribute('d', d);
         path.dataset.d = d;
       }
-      const flowing = entry.dataset.active === 'true';
       if (path.dataset.active !== String(flowing)) {
         path.setAttribute('class', `route-active${flowing ? ' flowing' : ''}`);
         path.dataset.active = String(flowing);
       }
     }
     for (const [agent, path] of sourceBranches) {
-      if (!present.has(agent)) { path.remove(); sourceBranches.delete(agent); }
+      if (!presentSvg.has(agent)) { path.remove(); sourceBranches.delete(agent); }
     }
+    if (useCanvas) sourceFlowCanvas.prune(activeCanvasKeys);
   }
 
   function drawLines(newIds = []) {
@@ -1890,7 +2264,10 @@
       lineLayer.setAttribute('viewBox', viewBox);
       lineLayer.dataset.viewBox = viewBox;
     }
-    const visibleIds = new Set();
+    const useCanvas = routeFlowCanvas.supported;
+    if (useCanvas) routeFlowCanvas.syncSize(layer.width, layer.height);
+    const visibleSvgIds = new Set();
+    const activeCanvasKeys = new Set();
     let trunk = lineLayer.querySelector('.branch-trunk');
     if (tall && parentRects.length) {
       if (!trunk) {
@@ -1917,17 +2294,9 @@
       const y = rectangle.top + rectangle.height / 2 - layer.top;
       const id = isChild
         ? JSON.stringify([group.dataset.sessionId, card.dataset.subagentId]) : card.dataset.cardId;
-      visibleIds.add(id);
-      let view = branchViews.get(id);
-      const isNew = !view;
-      if (!view) {
-        const path = document.createElementNS(namespace, 'path');
-        path.dataset.cardId = id;
-        view = { path, base: null, state: null, d: '', baseClass: '' };
-        branchViews.set(id, view);
-      }
-      const { path } = view;
       const state = states.find(name => card.classList.contains(name)) || 'unknown';
+      const isFlowing = state === 'running' || state === 'waiting';
+      const isNew = !branchViews.has(id) && !routeFlowCanvas.has(id);
       let d;
       if (isChild) {
         const parent = groupParentRect.get(group) || group.querySelector(':scope > .route-card').getBoundingClientRect();
@@ -1939,11 +2308,40 @@
       } else {
         d = `M${startX} ${origin}C${startX + Math.max(18, (x - startX) * .45)} ${origin} ${startX + Math.max(18, (x - startX) * .25)} ${y} ${x} ${y}`;
       }
+      if (useCanvas && isFlowing) {
+        activeCanvasKeys.add(id);
+        const color = state === 'waiting' ? flowPalette.waiting : flowPalette.running;
+        routeFlowCanvas.upsert(id, {
+          d,
+          baseColor: color,
+          strokeColor: color,
+          baseOpacity: 0.35,
+          dash: FLOW_DASH_ACTIVE,
+          speedPxPerSec: 28,
+          isEntrance: isNew && newIds.includes(id) && !reduced.matches && !isSuspended(),
+        });
+        const existingSvg = branchViews.get(id);
+        if (existingSvg) {
+          existingSvg.base?.remove();
+          existingSvg.path.remove();
+          branchViews.delete(id);
+        }
+        continue;
+      }
+      visibleSvgIds.add(id);
+      let view = branchViews.get(id);
+      if (!view) {
+        const path = document.createElementNS(namespace, 'path');
+        path.dataset.cardId = id;
+        view = { path, base: null, state: null, d: '', baseClass: '' };
+        branchViews.set(id, view);
+      }
+      const { path } = view;
       if (view.d !== d) {
         path.setAttribute('d', d);
         view.d = d;
       }
-      if (state === 'running' || state === 'waiting') {
+      if (isFlowing) {
         if (!view.base) {
           view.base = document.createElementNS(namespace, 'path');
           view.baseClass = '';
@@ -1973,11 +2371,13 @@
       }
     }
     for (const [id, view] of branchViews) {
-      if (visibleIds.has(id)) continue;
+      if (visibleSvgIds.has(id)) continue;
       view.base?.remove();
       view.path.remove();
       branchViews.delete(id);
     }
+    if (useCanvas) routeFlowCanvas.prune(activeCanvasKeys);
+    syncFlowLoop(true);
   }
 
   let motionFrame = 0;
@@ -2067,6 +2467,7 @@
 
   function pauseRenderWork() {
     stopClockTimer();
+    stopFlowLoop();
     cancelAnimationFrame(frame);
     frame = 0;
     cancelAnimationFrame(motionFrame);
@@ -2089,6 +2490,7 @@
     updateSessionOrder(snapshot);
     updateSelector(sessionsForView());
     render(false);
+    syncFlowLoop(true);
     quotaCarousel();
     updateQuotaClocks();
   }
@@ -2149,6 +2551,12 @@
     lastQuotaLayoutKey = '';
     lastRouteStructKey = '';
     lastRedactLedgerRev = -1;
+    cachedModelRowsKey = '';
+    cachedModelRowsSource = null;
+    cachedModelRows = [];
+    routeFlowCanvas.clear();
+    sourceFlowCanvas.clear();
+    stopFlowLoop();
     softenLiveRoutes();
   }
 
@@ -2367,6 +2775,7 @@
     syncFocus(document.hasFocus());
     quotaTooltip.addEventListener('pointerenter', () => clearTimeout(quotaTooltipHideTimer));
     quotaTooltip.addEventListener('pointerleave', scheduleQuotaTooltipHide);
+    window.addEventListener('hud-close-tooltips', event => { if (event.detail?.except !== 'quota') hideQuotaTooltip(); });
     document.addEventListener('keydown', event => { if (event.key === 'Escape') hideQuotaTooltip(); });
     document.addEventListener('pointerdown', event => {
       if (!quotaTooltip.contains(event.target) && !event.target.closest('.quota-item')) hideQuotaTooltip();
@@ -2457,7 +2866,8 @@
     new ResizeObserver(() => { lastRouteStructKey = ''; if (!isSuspended()) render(false); else renderDirty = true; }).observe(hud);
     new ResizeObserver(() => { lastRouteStructKey = ''; if (!isSuspended()) requestDraw(); else renderDirty = true; }).observe(document.querySelector('.routing'));
     document.querySelector('.content').addEventListener('scroll', () => requestDraw(), { passive: true });
-    reduced.addEventListener('change', () => requestDraw());
+    reduced.addEventListener('change', () => { syncFlowLoop(true); requestDraw(); });
+    forcedColors.addEventListener?.('change', () => { refreshFlowPalette(); requestDraw(); });
     document.addEventListener('visibilitychange', syncVisibility);
     window.addEventListener('hud-visibility-change', syncVisibility);
     byId('redact').addEventListener('click', () => window.hudRedact.toggle());
@@ -2521,18 +2931,21 @@
       }
     } catch (error) { reportError(error); }
   }
-  ['tokens', 'speed', 'cost', 'cache', 'calls', 'average'].forEach(metric => {
-    const element = byId(`${metric}-metric`);
-    element.addEventListener('dblclick', () => openDetails(metric));
+  [
+    ['tokens', 'tokens'], ['speed', 'speed'], ['cost', 'cost'], ['cache', 'cache'],
+    ['calls', 'calls'], ['average', 'average'], ['ttft', 'speed'], ['task-time', 'tokens'],
+  ].forEach(([id, detailMetric]) => {
+    const element = byId(`${id}-metric`);
+    element.addEventListener('dblclick', () => openDetails(detailMetric));
     element.addEventListener('keydown', event => {
-      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openDetails(metric); }
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openDetails(detailMetric); }
     });
     element.setAttribute('aria-description', '双击或按 Enter/空格 打开用量详情');
   });
 
   window.addEventListener('hud-stats-view', event => {
     const { daily, scope, date, costError, historical, modelUsage, modelPrices, session, sourceKey: viewSourceKey, revision } = event.detail;
-    renderStats(daily, scope, costError, historical);
+    renderStats(daily, scope, costError, historical, modelUsage);
     window.dispatchEvent(new CustomEvent('hud-hourly-update', { detail: {
       hourly: daily.hourly, date, scope, error: costError,
       sourceKey: selectedAgent === '*' ? null : selectedAgent,
@@ -2544,7 +2957,23 @@
       sourceKey: viewSourceKey ?? (selectedAgent === '*' ? null : selectedAgent),
       revision: historical ? 0 : (revision || 0),
       historical: Boolean(historical),
-      modelPrices: modelPrices || {},
+      modelPrices: modelPrices || EMPTY_MODEL_PRICES,
+    });
+    window.hudMetricTooltip?.update({
+      daily,
+      scope,
+      date: date || snapshot?.date || '',
+      latestDate: snapshot?.latestDate || snapshot?.date || window.HudData?.today?.() || '',
+      costError,
+      historical: Boolean(historical),
+      modelUsage: modelUsage || [],
+      modelPrices: modelPrices || EMPTY_MODEL_PRICES,
+      session: historical ? null : (session || null),
+      sourceKey: viewSourceKey ?? (selectedAgent === '*' ? null : selectedAgent),
+      agentScope: selectedAgent,
+      agentScopeLabel: statsScope(),
+      revision: historical ? 0 : (revision || 0),
+      filterAgent,
     });
   });
 

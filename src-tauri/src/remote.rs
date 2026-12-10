@@ -4,10 +4,71 @@ use std::{
     io::{BufRead, BufReader, Read},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Condvar, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+pub const REMOTE_BACKGROUND_GRACE: Duration = Duration::from_secs(60);
+
+pub(crate) fn wait_delay_or_stop(
+    wake: &(Mutex<u64>, Condvar),
+    stop: &AtomicBool,
+    delay: Duration,
+) -> bool {
+    let deadline = Instant::now() + delay;
+    let mut seq = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !stop.load(Ordering::Acquire) {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let (next, result) = wake
+            .1
+            .wait_timeout(seq, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        seq = next;
+        if result.timed_out() {
+            break;
+        }
+    }
+    !stop.load(Ordering::Acquire)
+}
+
+fn wait_visible_or_stop(
+    wake: &(Mutex<u64>, Condvar),
+    stop: &AtomicBool,
+    visible: &AtomicBool,
+) -> bool {
+    let mut seq = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !stop.load(Ordering::Acquire) && !visible.load(Ordering::Acquire) {
+        seq = wake.1.wait(seq).unwrap_or_else(|e| e.into_inner());
+    }
+    !stop.load(Ordering::Acquire)
+}
+
+fn check_background_pause(
+    any_visible: &AtomicBool,
+    grace: Duration,
+    hidden_since: &mut Option<Instant>,
+) -> bool {
+    if any_visible.load(Ordering::Acquire) {
+        *hidden_since = None;
+        false
+    } else {
+        let since = *hidden_since.get_or_insert_with(Instant::now);
+        since.elapsed() >= grace
+    }
+}
+
+enum StreamExit {
+    Stopped,
+    BackgroundPaused,
+    CleanEof,
+    Error,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
@@ -102,6 +163,7 @@ impl RemoteClient {
         if !matches!(
             command,
             "query_date_stats"
+                | "query_recent_days"
                 | "query_month_usage"
                 | "query_route_history"
                 | "query_usage_details"
@@ -130,79 +192,147 @@ impl RemoteClient {
     pub fn subscribe(
         self: Arc<Self>,
         stop: Arc<AtomicBool>,
+        any_visible: Arc<AtomicBool>,
+        vis_wake: Arc<(Mutex<u64>, Condvar)>,
+        receive: impl Fn(Value) + Send + 'static,
+        disconnected: impl Fn() + Send + 'static,
+    ) {
+        self.subscribe_with_grace(
+            stop,
+            any_visible,
+            vis_wake,
+            REMOTE_BACKGROUND_GRACE,
+            receive,
+            disconnected,
+        );
+    }
+
+    fn subscribe_with_grace(
+        self: Arc<Self>,
+        stop: Arc<AtomicBool>,
+        any_visible: Arc<AtomicBool>,
+        vis_wake: Arc<(Mutex<u64>, Condvar)>,
+        grace: Duration,
         receive: impl Fn(Value) + Send + 'static,
         disconnected: impl Fn() + Send + 'static,
     ) {
         std::thread::spawn(move || {
             let mut delay = 1u64;
+            let mut hidden_since: Option<Instant> = None;
             while !stop.load(Ordering::Acquire) {
-                let result = self.read_events(&stop, &receive);
+                if check_background_pause(&any_visible, grace, &mut hidden_since) {
+                    delay = 1;
+                    if !wait_visible_or_stop(&vis_wake, &stop, &any_visible) {
+                        break;
+                    }
+                    hidden_since = None;
+                }
+                match self.read_events(&stop, &any_visible, grace, &mut hidden_since, &receive) {
+                    StreamExit::Stopped => break,
+                    StreamExit::BackgroundPaused => {
+                        delay = 1;
+                        if !wait_visible_or_stop(&vis_wake, &stop, &any_visible) {
+                            break;
+                        }
+                        hidden_since = None;
+                        continue;
+                    }
+                    StreamExit::CleanEof => {
+                        delay = 1;
+                    }
+                    StreamExit::Error => {
+                        if check_background_pause(&any_visible, grace, &mut hidden_since) {
+                            delay = 1;
+                            if !wait_visible_or_stop(&vis_wake, &stop, &any_visible) {
+                                break;
+                            }
+                            hidden_since = None;
+                            continue;
+                        }
+                        disconnected();
+                        delay = (delay * 2).min(30);
+                    }
+                }
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                if result.is_err() {
-                    disconnected();
-                    delay = (delay * 2).min(30);
-                } else {
-                    delay = 1;
-                }
-                for _ in 0..delay * 10 {
-                    if stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+                if !wait_delay_or_stop(&vis_wake, &stop, Duration::from_secs(delay)) {
+                    break;
                 }
             }
         });
     }
-    fn read_events(&self, stop: &AtomicBool, receive: &impl Fn(Value)) -> Result<(), String> {
-        let response = self.response(&self.stream, "/api/v1/events", None)?;
+
+    fn read_events(
+        &self,
+        stop: &AtomicBool,
+        any_visible: &AtomicBool,
+        grace: Duration,
+        hidden_since: &mut Option<Instant>,
+        receive: &impl Fn(Value),
+    ) -> StreamExit {
+        let Ok(response) = self.response(&self.stream, "/api/v1/events", None) else {
+            return if stop.load(Ordering::Acquire) {
+                StreamExit::Stopped
+            } else {
+                StreamExit::Error
+            };
+        };
         if !response
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream"))
         {
-            return Err("远端未提供实时事件流".into());
+            return StreamExit::Error;
         }
-        let mut reader = BufReader::new(response.into_body().into_reader().take(64 * 1024 * 1024));
+        let mut reader = BufReader::new(response.into_body().into_reader());
         let mut line = String::new();
         let mut event = String::new();
         let mut data = String::new();
         let mut received = false;
         loop {
             if stop.load(Ordering::Acquire) {
-                return Ok(());
+                return StreamExit::Stopped;
+            }
+            if check_background_pause(any_visible, grace, hidden_since) {
+                return StreamExit::BackgroundPaused;
             }
             line.clear();
             match reader.read_line(&mut line) {
-                Ok(0) => {
-                    return if received {
-                        Ok(())
-                    } else {
-                        Err("远端实时连接已关闭".into())
+                Ok(0) | Err(_) => {
+                    if stop.load(Ordering::Acquire) {
+                        return StreamExit::Stopped;
                     }
-                }
-                Err(_) => {
-                    return if received {
-                        Ok(())
-                    } else {
-                        Err("远端实时连接中断".into())
+                    if check_background_pause(any_visible, grace, hidden_since) {
+                        return StreamExit::BackgroundPaused;
                     }
+                    return if received {
+                        StreamExit::CleanEof
+                    } else {
+                        StreamExit::Error
+                    };
                 }
                 Ok(_) => {}
             }
+            if stop.load(Ordering::Acquire) {
+                return StreamExit::Stopped;
+            }
+            if check_background_pause(any_visible, grace, hidden_since) {
+                return StreamExit::BackgroundPaused;
+            }
             if line.len() + data.len() > 8 * 1024 * 1024 {
-                return Err("远端快照超过大小限制".into());
+                return StreamExit::Error;
             }
             let value = line.trim_end_matches(['\r', '\n']);
             if value.is_empty() {
                 if event == "auth-expired" {
-                    return Err("HUD 查看密钥已失效".into());
+                    return StreamExit::Error;
                 }
                 if event == "snapshot" && !data.is_empty() {
-                    let parsed: Value =
-                        serde_json::from_str(&data).map_err(|_| "远端快照格式无效")?;
+                    let Ok(parsed) = serde_json::from_str::<Value>(&data) else {
+                        return StreamExit::Error;
+                    };
                     receive(parsed);
                     received = true;
                 }
@@ -427,9 +557,13 @@ mod tests {
             30
         );
         let stop = Arc::new(AtomicBool::new(false));
+        let any_visible = Arc::new(AtomicBool::new(true));
+        let vis_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
         let (send, receive) = std::sync::mpsc::channel();
         client.subscribe(
             stop.clone(),
+            any_visible,
+            vis_wake.clone(),
             move |value| {
                 let _ = send.send(value);
             },
@@ -437,7 +571,113 @@ mod tests {
         );
         let value = receive.recv_timeout(Duration::from_secs(5)).unwrap();
         stop.store(true, Ordering::Release);
+        {
+            let mut seq = vis_wake.0.lock().unwrap();
+            *seq = seq.wrapping_add(1);
+            vis_wake.1.notify_all();
+        }
         assert_eq!(value["revision"], 3);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn remote_sse_pauses_cleanly_in_background_and_resumes_on_visible() {
+        use std::{
+            io::Write,
+            net::TcpListener,
+            sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let connections_srv = connections.clone();
+
+        let worker = std::thread::spawn(move || {
+            for rev in [1u64, 2u64] {
+                let (mut stream, _) = listener.accept().unwrap();
+                connections_srv.fetch_add(1, AtomicOrdering::AcqRel);
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut input = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    input.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                stream.write_all(header.as_bytes()).unwrap();
+                let body = format!(
+                    "event: snapshot\ndata: {{\"instanceId\":\"inst\",\"bootId\":\"boot\",\"revision\":{rev},\"snapshot\":{{\"date\":\"2026-11-08\"}}}}\n\n"
+                );
+                stream.write_all(body.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                if rev == 1 {
+                    // 持续发心跳直到客户端因后台宽限期到期主动断开
+                    for _ in 0..80 {
+                        std::thread::sleep(Duration::from_millis(15));
+                        if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let client =
+            RemoteClient::new(&format!("http://{address}"), "hud-test-key".into()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let any_visible = Arc::new(AtomicBool::new(true));
+        let vis_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let disconnects = Arc::new(AtomicUsize::new(0));
+        let disconnects_cb = disconnects.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+
+        client.subscribe_with_grace(
+            stop.clone(),
+            any_visible.clone(),
+            vis_wake.clone(),
+            Duration::from_millis(50),
+            move |value| {
+                let _ = send.send(value);
+            },
+            move || {
+                disconnects_cb.fetch_add(1, AtomicOrdering::AcqRel);
+            },
+        );
+
+        let first = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first["revision"], 1);
+
+        // 切入后台，超过 50ms 宽限期后应静默断开且不触发错误横幅、不再重连
+        any_visible.store(false, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(180));
+        assert_eq!(connections.load(AtomicOrdering::Acquire), 1);
+        assert_eq!(disconnects.load(AtomicOrdering::Acquire), 0);
+
+        // 恢复可见后立即重连拿到新快照
+        any_visible.store(true, Ordering::Release);
+        {
+            let mut seq = vis_wake.0.lock().unwrap();
+            *seq = seq.wrapping_add(1);
+            vis_wake.1.notify_all();
+        }
+        let second = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(second["revision"], 2);
+        assert_eq!(connections.load(AtomicOrdering::Acquire), 2);
+        assert_eq!(disconnects.load(AtomicOrdering::Acquire), 0);
+
+        stop.store(true, Ordering::Release);
+        {
+            let mut seq = vis_wake.0.lock().unwrap();
+            *seq = seq.wrapping_add(1);
+            vis_wake.1.notify_all();
+        }
         worker.join().unwrap();
     }
 }

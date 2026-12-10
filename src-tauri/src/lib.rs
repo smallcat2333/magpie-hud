@@ -6,6 +6,7 @@ mod occlusion;
 mod placement;
 mod remote;
 mod single;
+mod webview_power;
 mod winmon;
 
 use config::{save_config, WindowPlacement};
@@ -142,6 +143,47 @@ impl VisibilityCoordinator {
         self.wake.notify_all();
     }
 
+    fn current_seq(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).seq
+    }
+
+    fn observe_samples(
+        &self,
+        main_raw: occlusion::WindowVisibility,
+        details_raw: occlusion::WindowVisibility,
+    ) -> (bool, bool, bool, bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let main_vis = state.main.observe(main_raw);
+        let details_vis = state.details.observe(details_raw);
+        let both_hidden = main_raw == occlusion::WindowVisibility::Hidden
+            && details_raw == occlusion::WindowVisibility::Hidden;
+        (main_vis, details_vis, main_vis || details_vis, both_hidden)
+    }
+
+    fn wait_next_cycle(&self, start_seq: u64, both_hidden: bool, active_poll: Duration) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stop {
+            return false;
+        }
+        if state.seq != start_seq {
+            return true;
+        }
+        state = if both_hidden {
+            // 主窗与详情窗均隐藏时零唤醒挂起，等待显示/创建/焦点/退出事件唤醒。
+            self.wake
+                .wait_while(state, |s| !s.stop && s.seq == start_seq)
+                .unwrap_or_else(|e| e.into_inner())
+        } else {
+            // 显示中定时检查遮挡，显隐/焦点事件立即唤醒。
+            let (next, _) = self
+                .wake
+                .wait_timeout_while(state, active_poll, |s| !s.stop && s.seq == start_seq)
+                .unwrap_or_else(|e| e.into_inner());
+            next
+        };
+        !state.stop
+    }
+
     fn sample_and_apply(&self, app: &AppHandle) -> bool {
         #[cfg(windows)]
         let (main_raw, details_raw) = {
@@ -160,43 +202,34 @@ impl VisibilityCoordinator {
                 .map(|w| occlusion::probe_window(&w))
                 .unwrap_or(occlusion::WindowVisibility::Hidden),
         );
-        let (main_visible, any_visible, both_hidden) = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let main_vis = state.main.observe(main_raw);
-            let details_vis = state.details.observe(details_raw);
-            let both_hidden = main_raw == occlusion::WindowVisibility::Hidden
-                && details_raw == occlusion::WindowVisibility::Hidden;
-            (main_vis, main_vis || details_vis, both_hidden)
-        };
+        let (main_visible, details_visible, any_visible, both_hidden) =
+            self.observe_samples(main_raw, details_raw);
         desktop_data::set_window_visibility(app, main_visible, any_visible);
+        if let Some(window) = app.get_webview_window("main") {
+            if main_visible {
+                webview_power::set_suspended(&window, false);
+                webview_power::set_memory_target_low(&window, false);
+            } else {
+                webview_power::set_memory_target_low(&window, true);
+                if main_raw == occlusion::WindowVisibility::Hidden {
+                    webview_power::set_suspended(&window, true);
+                }
+            }
+        }
+        if let Some(window) = app.get_webview_window("usage-details") {
+            webview_power::set_memory_target_low(&window, !details_visible);
+        }
         both_hidden
     }
 }
 
 fn start_visibility_monitor(app: AppHandle) {
     let coordinator = app.state::<Arc<VisibilityCoordinator>>().inner().clone();
-    std::thread::spawn(move || {
-        loop {
-            let both_hidden = coordinator.sample_and_apply(&app);
-            // 全部隐藏到托盘时每 1.5s 保底检查；显示中每 750ms 检查遮挡，显隐/焦点事件立即唤醒。
-            let wait = if both_hidden {
-                Duration::from_millis(1500)
-            } else {
-                Duration::from_millis(750)
-            };
-            let mut state = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.stop {
-                break;
-            }
-            let start_seq = state.seq;
-            let (next, _) = coordinator
-                .wake
-                .wait_timeout_while(state, wait, |s| !s.stop && s.seq == start_seq)
-                .unwrap_or_else(|e| e.into_inner());
-            state = next;
-            if state.stop {
-                break;
-            }
+    std::thread::spawn(move || loop {
+        let start_seq = coordinator.current_seq();
+        let both_hidden = coordinator.sample_and_apply(&app);
+        if !coordinator.wait_next_cycle(start_seq, both_hidden, Duration::from_millis(750)) {
+            break;
         }
     });
 }
@@ -229,6 +262,7 @@ pub fn run() {
             desktop_data::save_connection,
             desktop_data::forget_connection,
             query_date_stats,
+            query_recent_days,
             query_month_usage,
             open_usage_details,
             usage_details_context,
@@ -278,14 +312,19 @@ fn setup_window(app: &AppHandle) -> tauri::Result<()> {
                 if window.is_minimized().unwrap_or(false) {
                     let _ = window.hide();
                     let _ = window.unminimize();
+                    webview_power::set_memory_target_low(&window, true);
+                    webview_power::set_suspended(&window, true);
                     wake_visibility(&handle);
-                } else if let Some(placement) = stable_outer_placement(&window) {
-                    let state = handle.state::<Arc<Mutex<Runtime>>>();
-                    state
-                        .lock()
-                        .expect("状态锁损坏")
-                        .window_save
-                        .remember(placement);
+                } else {
+                    if let Some(placement) = stable_outer_placement(&window) {
+                        let state = handle.state::<Arc<Mutex<Runtime>>>();
+                        state
+                            .lock()
+                            .expect("状态锁损坏")
+                            .window_save
+                            .remember(placement);
+                    }
+                    wake_visibility(&handle);
                 }
             }
             schedule_window_save(&handle);
@@ -391,7 +430,7 @@ fn startup_state(app: AppHandle) -> StartupState {
         let state = app.state::<Arc<Mutex<Runtime>>>();
         let runtime = state.lock().expect("状态锁损坏");
         (
-            runtime.snapshot.clone(),
+            (*runtime.snapshot).clone(),
             runtime.main_visible,
             runtime.timezone.clone(),
             runtime.server_clock_offset_ms,
@@ -425,6 +464,7 @@ async fn open_usage_details(app: AppHandle, context: details::DetailContext) -> 
         .lock()
         .map_err(|_| "详情状态锁损坏")? = context.clone();
     if let Some(window) = app.get_webview_window("usage-details") {
+        webview_power::set_memory_target_low(&window, false);
         window
             .emit("usage-details-context", &context)
             .map_err(|e| e.to_string())?;
@@ -488,6 +528,7 @@ async fn open_usage_details(app: AppHandle, context: details::DetailContext) -> 
                             .remember(rect);
                     }
                 }
+                wake_visibility(&handle);
                 schedule_details_save(&handle);
             }
             tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Focused(false) => {
@@ -496,6 +537,7 @@ async fn open_usage_details(app: AppHandle, context: details::DetailContext) -> 
             }
             tauri::WindowEvent::Focused(true) => wake_visibility(&handle),
             tauri::WindowEvent::Destroyed => {
+                webview_power::reset_window_state("usage-details");
                 desktop_data::clear_local_detail_cache(&handle);
                 handle
                     .state::<Arc<VisibilityCoordinator>>()
@@ -582,6 +624,20 @@ async fn query_route_history(
 #[tauri::command]
 async fn query_date_stats(app: AppHandle, date: String) -> Result<Value, String> {
     desktop_data::query(app, "query_date_stats", json!({"date":date})).await
+}
+
+#[tauri::command]
+async fn query_recent_days(
+    app: AppHandle,
+    date: String,
+    days: Option<u32>,
+) -> Result<Value, String> {
+    desktop_data::query(
+        app,
+        "query_recent_days",
+        json!({ "date": date, "days": days }),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -676,6 +732,8 @@ fn open_config_dir() -> Result<(), String> {
 #[tauri::command]
 fn reset_window_position(app: AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("窗口不存在")?;
+    webview_power::set_suspended(&window, false);
+    webview_power::set_memory_target_low(&window, false);
     window.unminimize().map_err(|error| error.to_string())?;
     window.unmaximize().map_err(|error| error.to_string())?;
     window.show().map_err(|error| error.to_string())?;
@@ -711,6 +769,7 @@ fn reset_window_position(app: AppHandle) -> Result<(), String> {
 
 fn reset_details_position(app: &AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("usage-details") {
+        webview_power::set_memory_target_low(&window, false);
         window.unminimize().map_err(|e| e.to_string())?;
         window.unmaximize().map_err(|e| e.to_string())?;
         window
@@ -720,6 +779,7 @@ fn reset_details_position(app: &AppHandle) -> Result<(), String> {
         constrain_current(&window).map_err(|e| e.to_string())?;
         window.show().map_err(|e| e.to_string())?;
         remember_details(app)?;
+        wake_visibility(app);
         window.set_focus().map_err(|e| e.to_string())
     } else {
         let state = app.state::<Arc<Mutex<Runtime>>>();
@@ -827,6 +887,8 @@ fn show_main_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
+    webview_power::set_suspended(&window, false);
+    webview_power::set_memory_target_low(&window, false);
     let _ = window.unminimize();
     let _ = constrain_current(&window);
     let _ = window.show();
@@ -838,6 +900,8 @@ fn hide_main_window(app: &AppHandle) {
     let _ = remember_window(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
+        webview_power::set_memory_target_low(&window, true);
+        webview_power::set_suspended(&window, true);
     }
     wake_visibility(app);
 }
@@ -1093,5 +1157,66 @@ mod tests {
             leap_ok,
             chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()
         );
+    }
+
+    #[test]
+    fn visibility_coordinator_tracks_both_hidden_and_wakes_zero_poll_wait() {
+        use occlusion::WindowVisibility;
+
+        let coordinator = Arc::new(VisibilityCoordinator::new());
+
+        // 两个窗口都隐藏时立即进入 both_hidden
+        let (main_vis, details_vis, any_vis, both_hidden) =
+            coordinator.observe_samples(WindowVisibility::Hidden, WindowVisibility::Hidden);
+        assert!(!main_vis);
+        assert!(!details_vis);
+        assert!(!any_vis);
+        assert!(both_hidden);
+
+        // 仅主窗遮挡（非隐藏）时 both_hidden 为 false，且需二次确认防抖
+        let (main_vis, details_vis, any_vis, both_hidden) =
+            coordinator.observe_samples(WindowVisibility::Visible, WindowVisibility::Hidden);
+        assert!(main_vis);
+        assert!(!details_vis);
+        assert!(any_vis);
+        assert!(!both_hidden);
+
+        let (main_vis, _, _, both_hidden) =
+            coordinator.observe_samples(WindowVisibility::Occluded, WindowVisibility::Hidden);
+        assert!(main_vis);
+        assert!(!both_hidden);
+        let (main_vis, _, any_vis, both_hidden) =
+            coordinator.observe_samples(WindowVisibility::Occluded, WindowVisibility::Hidden);
+        assert!(!main_vis);
+        assert!(!any_vis);
+        assert!(!both_hidden);
+
+        // 若采样期间（current_seq 之后）发生 notify，wait_next_cycle 必须立即返回不丢唤醒
+        let start_seq = coordinator.current_seq();
+        coordinator.notify();
+        assert!(coordinator.wait_next_cycle(start_seq, true, Duration::from_secs(60)));
+
+        // both_hidden=true 时无限等待，直到 notify 唤醒
+        let start_seq = coordinator.current_seq();
+        let bg = Arc::clone(&coordinator);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let cont = bg.wait_next_cycle(start_seq, true, Duration::from_secs(60));
+            let _ = tx.send(cont);
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(60)).is_err());
+        coordinator.notify();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        handle.join().unwrap();
+
+        // stop 立即唤醒并返回 false 退出循环
+        let start_seq = coordinator.current_seq();
+        let bg = Arc::clone(&coordinator);
+        let handle = std::thread::spawn(move || {
+            bg.wait_next_cycle(start_seq, true, Duration::from_secs(60))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        coordinator.stop();
+        assert!(!handle.join().unwrap());
     }
 }

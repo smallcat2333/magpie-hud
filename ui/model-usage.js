@@ -34,10 +34,26 @@
       else window.localStorage?.removeItem(PIN_STORAGE_KEY);
     } catch {}
   };
+  const EMPTY_MODEL_PRICES = Object.freeze({});
   let rows = [], scope = '', pinnedMode = readPinned(), mode = pinnedMode || 'tokens';
   let selected = null, hideTimer = 0, carouselTimer = 0, interacting = false, layoutFrame = 0, lastRender = '', currentRanges = null;
-  let context = { date: '', session: null, sourceKey: null, revision: 0, historical: false, modelPrices: {} };
+  let context = { date: '', session: null, sourceKey: null, revision: 0, historical: false, modelPrices: EMPTY_MODEL_PRICES };
   let costState = { key: '', status: 'idle', hasData: false, rows: [], warnings: [] };
+  let updateInitialized = false, lastRowsLength = -1, lastRenderSig = null;
+  const isEmptyPlainObject = obj => {
+    if (!obj || typeof obj !== 'object') return true;
+    for (const _ in obj) return false;
+    return true;
+  };
+  const sameModelPrices = (a, b) => a === b || (isEmptyPlainObject(a) && isEmptyPlainObject(b));
+  const sameContext = (a, b) => (
+    a.date === b.date
+    && a.session === b.session
+    && a.sourceKey === b.sourceKey
+    && a.revision === b.revision
+    && a.historical === b.historical
+    && sameModelPrices(a.modelPrices, b.modelPrices)
+  );
   const node = (tag, className, text) => {
     const element = document.createElement(tag);
     if (className) element.className = className;
@@ -52,16 +68,20 @@
     const hi = Math.ceil(pos);
     return lo === hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
   };
-  const iqrStats = (values, paired = null) => {
+  const iqrStats = (values, paired = null, allowZero = false, pairedSecond = null) => {
     const pairs = [];
     for (let i = 0; i < values.length; i++) {
       const v = Number(values[i]);
-      if (!Number.isFinite(v) || v <= 0) continue;
+      if (!Number.isFinite(v) || (allowZero ? v < 0 : v <= 0)) continue;
       const rawPaired = paired && i < paired.length ? paired[i] : null;
       const p = rawPaired !== null && rawPaired !== undefined && Number.isFinite(Number(rawPaired))
         ? Math.max(0, Number(rawPaired))
         : null;
-      pairs.push([v, p]);
+      const rawSecond = pairedSecond && i < pairedSecond.length ? pairedSecond[i] : null;
+      const p2 = rawSecond !== null && rawSecond !== undefined && Number.isFinite(Number(rawSecond))
+        ? Math.max(0, Number(rawSecond))
+        : null;
+      pairs.push([v, p, p2]);
     }
     if (!pairs.length) return null;
     pairs.sort((a, b) => a[0] - b[0]);
@@ -78,7 +98,14 @@
         pairedMean = validPaired.reduce((sum, [, p]) => sum + p, 0) / validPaired.length;
       }
     }
-    return { mean, pairedMean, q1, q3, kept: kept.length, total: pairs.length };
+    let pairedSecondMean = null;
+    if (pairedSecond) {
+      const validSecond = kept.filter(([, , p2]) => p2 !== null);
+      if (validSecond.length) {
+        pairedSecondMean = validSecond.reduce((sum, [, , p2]) => sum + p2, 0) / validSecond.length;
+      }
+    }
+    return { mean, pairedMean, pairedSecondMean, q1, q3, kept: kept.length, total: pairs.length };
   };
   const speedStats = item => {
     if (item._speedStats !== undefined) return item._speedStats;
@@ -97,15 +124,30 @@
     item._speedStats = result;
     return result;
   };
+  const ttftStats = item => {
+    if (item._ttftStats !== undefined) return item._ttftStats;
+    let result = null;
+    if (item.ttftMsSamples?.length) {
+      result = iqrStats(item.ttftMsSamples, null, true);
+    } else if (item.ttftSamples > 0) {
+      result = {
+        mean: item.ttftTotalMs / item.ttftSamples,
+        q1: null, q3: null, kept: item.ttftSamples, total: item.ttftSamples,
+      };
+    }
+    item._ttftStats = result;
+    return result;
+  };
   const taskDurationStats = item => {
     if (item._taskDurationStats !== undefined) return item._taskDurationStats;
     let result = null;
     if (item.taskDurations?.length) {
-      result = iqrStats(item.taskDurations, item.taskModelDurations);
+      result = iqrStats(item.taskDurations, item.taskModelDurations, false, item.taskModelRawDurations);
     } else if (item.taskDurationSamples > 0) {
       result = {
         mean: item.taskDurationMs / item.taskDurationSamples,
-        pairedMean: item.taskModelMs / item.taskDurationSamples,
+        pairedMean: item.taskModelMs > 0 ? item.taskModelMs / item.taskDurationSamples : null,
+        pairedSecondMean: item.taskModelRawMs > 0 ? item.taskModelRawMs / item.taskDurationSamples : null,
         q1: null, q3: null, kept: item.taskDurationSamples, total: item.taskDurationSamples,
       };
     }
@@ -114,8 +156,24 @@
   };
   const meetsStatThreshold = item => item.taskCount >= MIN_STAT_TASKS;
   const speed = item => speedStats(item)?.mean ?? null;
+  const ttft = item => ttftStats(item)?.mean ?? null;
   const avgTaskDuration = item => taskDurationStats(item)?.mean ?? null;
   const avgTaskModelDuration = item => taskDurationStats(item)?.pairedMean ?? null;
+  const avgTaskModelRawDuration = item => taskDurationStats(item)?.pairedSecondMean ?? null;
+  const taskConcurrency = item => {
+    const net = avgTaskModelDuration(item);
+    const raw = avgTaskModelRawDuration(item);
+    if (net !== null && raw !== null && net > 0 && raw > net) {
+      const ratio = raw / net;
+      return ratio >= 1.05 ? ratio : null;
+    }
+    if (item.taskModelMs > 0 && item.taskModelRawMs > item.taskModelMs) {
+      const ratio = item.taskModelRawMs / item.taskModelMs;
+      return ratio >= 1.05 ? ratio : null;
+    }
+    return null;
+  };
+  const avgTaskTurns = item => item.taskCount > 0 && item.requests > 0 ? item.requests / item.taskCount : null;
   const avgTaskTokens = item => item.taskCount > 0 ? item.tokens / item.taskCount : null;
   const avgTaskCost = item => item.taskCount > 0 && item.priced > 0 ? item.cost / item.taskCount : null;
   const isBarMode = () => mode === 'speed' || mode === 'taskTime';
@@ -143,6 +201,7 @@
     return `${Math.floor(totalMin / 60)}h${String(totalMin % 60).padStart(2, '0')}m`;
   };
   const speedText = item => speed(item) === null ? 'TPS 未记录' : `${speed(item).toFixed(1)} TPS`;
+  const ttftText = item => ttft(item) === null ? '—' : formatDuration(ttft(item));
   const taskTimeText = item => avgTaskDuration(item) === null ? '耗时未记录' : `均 ${formatDuration(avgTaskDuration(item))}`;
   const cacheRate = item => item.cacheDenominatorTokens > 0 ? item.cacheReadTokens / item.cacheDenominatorTokens : null;
   const cacheText = item => cacheRate(item) === null ? '—' : `${(cacheRate(item) * 100).toFixed(1)}%`;
@@ -168,26 +227,33 @@
     return effortOrder.includes(canonical) ? canonical === 'none' ? 'None' : canonical[0].toUpperCase() + canonical.slice(1) : value;
   };
   const makeEmpty = name => ({ name, requests: 0, tokens: 0, outputTokens: 0, generationMs: 0, speedSamples: 0,
+    ttftTotalMs: 0, ttftSamples: 0,
     unknownTokenRequests: 0, cacheReadTokens: 0, cacheDenominatorTokens: 0,
-    taskCount: 0, taskDurationMs: 0, taskDurationSamples: 0, taskModelMs: 0,
-    speedTpsX10: [], taskDurations: [], taskModelDurations: [],
+    taskCount: 0, taskDurationMs: 0, taskDurationSamples: 0, taskModelMs: 0, taskModelRawMs: 0,
+    speedTpsX10: [], ttftMsSamples: [], taskDurations: [], taskModelDurations: [], taskModelRawDurations: [],
     cost: 0, priced: 0, unpriced: 0, unmatched: 0, outcomes: {}, efforts: new Map(), members: [] });
   const addAmounts = (target, row) => {
-    for (const key of ['requests', 'tokens', 'outputTokens', 'generationMs', 'speedSamples', 'unknownTokenRequests', 'cacheReadTokens', 'cacheDenominatorTokens', 'taskCount', 'taskDurationMs', 'taskDurationSamples', 'taskModelMs', 'priced', 'unpriced', 'unmatched']) {
+    for (const key of ['requests', 'tokens', 'outputTokens', 'generationMs', 'speedSamples', 'ttftTotalMs', 'ttftSamples', 'unknownTokenRequests', 'cacheReadTokens', 'cacheDenominatorTokens', 'taskCount', 'taskDurationMs', 'taskDurationSamples', 'taskModelMs', 'taskModelRawMs', 'priced', 'unpriced', 'unmatched']) {
       target[key] += Math.max(0, Number(row[key]) || 0);
     }
     if (Number.isFinite(row.cost) && row.cost >= 0) target.cost += row.cost;
     if (Array.isArray(row.speedTpsX10) && row.speedTpsX10.length) {
       for (const sample of row.speedTpsX10) target.speedTpsX10.push(sample);
     }
+    if (Array.isArray(row.ttftMsSamples) && row.ttftMsSamples.length) {
+      for (const sample of row.ttftMsSamples) target.ttftMsSamples.push(sample);
+    }
     if (Array.isArray(row.taskDurations) && row.taskDurations.length) {
       const hasModel = Array.isArray(row.taskModelDurations) && row.taskModelDurations.length === row.taskDurations.length;
+      const hasRaw = Array.isArray(row.taskModelRawDurations) && row.taskModelRawDurations.length === row.taskDurations.length;
       for (let i = 0; i < row.taskDurations.length; i++) {
         target.taskDurations.push(row.taskDurations[i]);
         target.taskModelDurations.push(hasModel ? row.taskModelDurations[i] : null);
+        target.taskModelRawDurations.push(hasRaw ? row.taskModelRawDurations[i] : null);
       }
     }
     target._speedStats = undefined;
+    target._ttftStats = undefined;
     target._taskDurationStats = undefined;
   };
   const getEffort = (model, name) => {
@@ -298,10 +364,9 @@
       combined.push(smallest.item);
     }
   }
-  const BAR_ROW_HEIGHT = 27;
-  const BAR_ROW_GAP = 5;
+  const BAR_ROW_HEIGHT = 29;
+  const BAR_ROW_GAP = 4;
   const compareModels = (a, b) => (mode === 'taskTime' ? measure(a) - measure(b) : measure(b) - measure(a)) || a.name.localeCompare(b.name);
-  // 水平柱状图按容器高度自动决定 Top N，仅统计满 5 个任务的模型，超出项合并为「其他」并取 Q1–Q3 均值；耗时按越短越优升序排列。
   function layoutBars(models, height) {
     const ordered = models.filter(item => meetsStatThreshold(item) && measure(item) > 0)
       .sort(compareModels);
@@ -312,11 +377,29 @@
       ? [...ordered.slice(0, maxRows - 1), sumModels(ordered.slice(maxRows - 1))]
       : ordered;
     const maxVal = displayed.reduce((best, item) => Math.max(best, measure(item)), 0);
-    return displayed.map(item => ({
-      item,
-      value: measure(item),
-      percent: maxVal > 0 ? Math.max(4, Math.min(100, (measure(item) / maxVal) * 100)) : 0,
-    }));
+    const maxTtft = mode === 'speed'
+      ? Math.max(2000, displayed.reduce((best, item) => Math.max(best, ttft(item) ?? 0), 0))
+      : 0;
+    return displayed.map(item => {
+      const value = measure(item);
+      const ttftVal = mode === 'speed' ? ttft(item) : null;
+      const ttftPct = mode === 'speed' && ttftVal !== null && maxTtft > 0
+        ? Math.max(4, Math.min(100, (ttftVal / maxTtft) * 100))
+        : null;
+      const modelDur = mode === 'taskTime' ? avgTaskModelDuration(item) : null;
+      const modelRatio = mode === 'taskTime' && value > 0 && modelDur !== null
+        ? Math.max(0, Math.min(1, modelDur / value))
+        : null;
+      return {
+        item,
+        value,
+        percent: maxVal > 0 ? Math.max(4, Math.min(100, (value / maxVal) * 100)) : 0,
+        ttftVal,
+        ttftPct,
+        modelDur,
+        modelRatio,
+      };
+    });
   }
   function updateSpace() {
     layoutFrame = 0;
@@ -392,11 +475,15 @@
     const hasCosts = costAvailable();
     const qualified = models.filter(meetsStatThreshold);
     const durationPool = qualified.length ? qualified : models;
+    const ttftMaxRaw = maxOf(models.map(ttft).filter(v => v !== null && v >= 0));
+    const ttftCeiling = ttftMaxRaw && ttftMaxRaw.max > 5000 ? ttftMaxRaw.max : 5000;
     return {
       tokens: maxOf(models.filter(m => m.tokens > 0).map(m => m.tokens)),
       cost: hasCosts ? maxOf(models.filter(m => m.priced > 0).map(m => m.cost)) : null,
       speed: { min: 0, max: 300, fixed: true },
+      ttft: { min: 0, max: ttftCeiling, fixed: !(ttftMaxRaw && ttftMaxRaw.max > 5000) },
       cache: { min: 0, max: 1, fixed: true },
+      calls: maxOf(models.filter(m => m.requests > 0).map(m => m.requests)),
       taskDuration: maxOf(durationPool.map(avgTaskDuration).filter(v => v !== null && v > 0)),
       taskTokens: maxOf(models.map(avgTaskTokens).filter(v => v !== null && v > 0)),
       taskCost: hasCosts ? maxOf(models.map(avgTaskCost).filter(v => v !== null && v > 0)) : null,
@@ -431,7 +518,7 @@
     const descText = mode === 'taskTime'
       ? `${dayPrefix} 单任务 Q1–Q3 均耗时 ${formatDuration(avgTaskDuration(model))} · 共 ${number(model.taskCount)} 个任务`
       : mode === 'speed'
-      ? `${dayPrefix} ${metricText(model)}${model.speedSamples ? ` · Q1–Q3（${number(model.speedSamples)} 次样本）` : ''}`
+      ? `${dayPrefix} ${metricText(model)}${ttft(model) !== null ? ` · TTFT ${ttftText(model)}` : ''}${model.speedSamples ? ` · Q1–Q3（${number(model.speedSamples)} 次样本）` : ''}`
       : `${dayPrefix} ${metricText(model)} · 占当前范围 ${percent(value, total)}`;
     const desc = node('p', 'model-usage-tooltip-meta', descText);
     const summaryBox = node('div', 'model-usage-tooltip-summary');
@@ -449,6 +536,8 @@
     };
     const modelSpeedStats = speedStats(model);
     const modelSpeed = modelSpeedStats?.mean ?? null;
+    const modelTtftStats = ttftStats(model);
+    const modelTtft = modelTtftStats?.mean ?? null;
     const modelCache = cacheRate(model);
     const modelCost = costAvailable() && model.priced > 0 ? model.cost : null;
     const costHint = costAvailable() && (model.unpriced || model.unmatched)
@@ -459,20 +548,29 @@
       : modelSpeedStats?.q1 !== null
         ? `${modelSpeed.toFixed(1)} token/s · Q1–Q3：${modelSpeedStats.q1.toFixed(1)} – ${modelSpeedStats.q3.toFixed(1)}（保留 ${modelSpeedStats.kept}/${modelSpeedStats.total}）`
         : `${modelSpeed.toFixed(1)} token/s`;
+    const ttftHint = modelTtft === null
+      ? '暂无带首响时间戳的样本'
+      : modelTtftStats?.q1 !== null
+        ? `首响 ${formatDuration(modelTtft)} · Q1–Q3：${formatDuration(modelTtftStats.q1)} – ${formatDuration(modelTtftStats.q3)}（保留 ${modelTtftStats.kept}/${modelTtftStats.total}）`
+        : `首响 ${formatDuration(modelTtft)}`;
     const cacheHint = model.cacheDenominatorTokens > 0
       ? `缓存读取 ${compact(model.cacheReadTokens)} / ${compact(model.cacheDenominatorTokens)}`
       : '';
     addMetric('Token', compact(model.tokens), `${number(model.tokens)} Token`, model.tokens > 0 ? model.tokens : null, ranges?.tokens, compact, 'tokens');
     addMetric('费用', costSummaryText(model), costHint, modelCost, ranges?.cost, dollars, 'cost');
     addMetric('TPS', modelSpeed === null ? '—' : modelSpeed.toFixed(1), speedHint, modelSpeed, ranges?.speed, v => v.toFixed(1), 'speed');
+    addMetric('TTFT', ttftText(model), ttftHint, modelTtft, ranges?.ttft, formatDuration, 'ttft');
     addMetric('缓存', cacheText(model), cacheHint, modelCache, ranges?.cache, v => `${(v * 100).toFixed(1)}%`, 'cache');
+    addMetric('调用', number(model.requests), `${number(model.requests)} 次请求`, model.requests > 0 ? model.requests : null, ranges?.calls, number, 'calls');
     summaryBox.append(metrics);
     if (model.taskCount > 0) {
       const taskBox = node('div', 'model-usage-tooltip-pricing');
       const taskHead = node('div', 'model-usage-pricing-head');
+      const turnsAvg = avgTaskTurns(model);
+      const turnsPart = turnsAvg !== null ? ` · 均 ${turnsAvg.toFixed(1)} 轮` : '';
       const taskCountLabel = model.taskCount < MIN_STAT_TASKS
-        ? `${number(model.taskCount)} 个任务 · 满 ${MIN_STAT_TASKS} 个入排行`
-        : `${number(model.taskCount)} 个任务`;
+        ? `${number(model.taskCount)} 个任务${turnsPart} · 满 ${MIN_STAT_TASKS} 个入排行`
+        : `${number(model.taskCount)} 个任务${turnsPart}`;
       taskHead.append(
         node('span', 'model-usage-pricing-label', '单任务均值'),
         node('span', 'model-usage-pricing-value is-muted', taskCountLabel),
@@ -482,11 +580,12 @@
       const durStats = taskDurationStats(model);
       const durAvg = durStats?.mean ?? null;
       const modelDurAvg = durStats?.pairedMean ?? null;
+      const concurrency = taskConcurrency(model);
       const tokAvg = avgTaskTokens(model);
       const costAvg = costAvailable() ? avgTaskCost(model) : null;
       const durHintParts = [];
       if (durAvg !== null && modelDurAvg !== null) {
-        durHintParts.push(`纯模型均耗时 ${formatDuration(modelDurAvg)} · 工具/等待 ${formatDuration(Math.max(0, durAvg - modelDurAvg))}`);
+        durHintParts.push(`纯模型净耗时 ${formatDuration(modelDurAvg)} · 工具/等待 ${formatDuration(Math.max(0, durAvg - modelDurAvg))}${concurrency ? ` · 并发 ${concurrency.toFixed(1)}x` : ''}`);
       }
       if (durStats?.q1 !== null && durStats?.q3 !== null && durStats) {
         durHintParts.push(`Q1–Q3：${formatDuration(durStats.q1)} – ${formatDuration(durStats.q3)}（保留 ${durStats.kept}/${durStats.total}）`);
@@ -508,6 +607,33 @@
         taskGrid.append(item);
       }
       taskBox.append(taskGrid);
+      if (durAvg !== null && durAvg > 0 && modelDurAvg !== null) {
+        const modelShare = Math.max(0, Math.min(1, modelDurAvg / durAvg));
+        const waitDur = Math.max(0, durAvg - modelDurAvg);
+        const modelPct = modelShare * 100;
+        const waitPct = 100 - modelPct;
+        const split = node('div', 'model-usage-task-split');
+        const bar = node('div', 'model-usage-task-split-bar');
+        bar.setAttribute('aria-hidden', 'true');
+        const segModel = node('span', 'model-usage-task-split-seg');
+        segModel.dataset.seg = 'model';
+        segModel.style.width = `${modelPct.toFixed(1)}%`;
+        const segWait = node('span', 'model-usage-task-split-seg');
+        segWait.dataset.seg = 'wait';
+        segWait.style.width = `${waitPct.toFixed(1)}%`;
+        bar.append(segModel, segWait);
+        const legend = node('div', 'model-usage-task-split-legend');
+        const modelItem = node('span', 'model-usage-task-split-item');
+        modelItem.dataset.seg = 'model';
+        modelItem.append(node('i'), node('span', '', `模型 ${formatDuration(modelDurAvg)} (${Math.round(modelPct)}%)`));
+        if (concurrency) modelItem.append(node('span', 'model-usage-concurrency', `并发 ${concurrency.toFixed(1)}x`));
+        const waitItem = node('span', 'model-usage-task-split-item');
+        waitItem.dataset.seg = 'wait';
+        waitItem.append(node('i'), node('span', '', `工具/等待 ${formatDuration(waitDur)} (${Math.round(waitPct)}%)`));
+        legend.append(modelItem, waitItem);
+        split.append(bar, legend);
+        taskBox.append(split);
+      }
       summaryBox.append(taskBox);
     }
     if (!model.members.length) {
@@ -601,11 +727,11 @@
       content.push(node('p', 'model-usage-tooltip-meta', explanation), breakdown);
     }
     if (mode === 'speed') content.push(node('p', 'model-usage-outcomes', model.name === '其他'
-      ? `「其他」TPS = 其余满 ${MIN_STAT_TASKS} 个任务模型在箱线图 Q1–Q3 区间内的均值（去除异常点）。生成窗口不足 1 秒且超过 2000 token/s 的样本已排除。`
-      : `TPS = 有效成功请求速度在箱线图 Q1–Q3 区间内的均值（去除异常点）；满 ${MIN_STAT_TASKS} 个任务后进入统计。生成窗口不足 1 秒且超过 2000 token/s 的样本已排除。`));
+      ? `「其他」TPS 与 TTFT = 其余满 ${MIN_STAT_TASKS} 个任务模型在箱线图 Q1–Q3 区间内的均值（去除异常点）。上条为 TPS（越高越快），下条为 TTFT 首响（越短越快）。`
+      : `双条展示：上条为有效成功请求 TPS（Q1–Q3 均值，越高越快），下条为 TTFT 首响延迟（Q1–Q3 均值，越短越快）；满 ${MIN_STAT_TASKS} 个任务后进入统计。`));
     if (mode === 'taskTime') content.push(node('p', 'model-usage-outcomes', model.name === '其他'
-      ? `「其他」为其余满 ${MIN_STAT_TASKS} 个任务模型的单轮墙钟耗时 Q1–Q3 均值（去除异常点，含工具执行与等待）。`
-      : `单任务耗时 = 单轮首末墙钟跨度在箱线图 Q1–Q3 区间内的均值（去除异常点，含工具执行与等待）；满 ${MIN_STAT_TASKS} 个任务后进入统计。`));
+      ? `「其他」为其余满 ${MIN_STAT_TASKS} 个任务模型的单轮墙钟耗时 Q1–Q3 均值（双色拆分为模型净耗时与工具/等待耗时）。`
+      : `单任务耗时 = 单轮首末墙钟跨度 Q1–Q3 均值；双色条按合并去重后的模型净耗时与工具/等待耗时拆分，满 ${MIN_STAT_TASKS} 个任务后进入统计。`));
     tooltip.replaceChildren(...content);
   }
   function openTooltip(cell, model, total) {
@@ -619,21 +745,46 @@
     if (!costAvailable() && costState.status !== 'loading') loadCosts(costState.status === 'error');
   }
   function render(force = false) {
+    const clientHeight = plot.clientHeight;
+    const hidden = Boolean(section.hidden);
+    if (!force && lastRenderSig
+        && lastRenderSig.mode === mode
+        && lastRenderSig.scope === scope
+        && lastRenderSig.date === context.date
+        && lastRenderSig.historical === context.historical
+        && lastRenderSig.clientHeight === clientHeight
+        && lastRenderSig.hidden === hidden
+        && lastRenderSig.rows === rows
+        && lastRenderSig.rowsLength === rows.length
+        && lastRenderSig.costState === costState
+        && sameModelPrices(lastRenderSig.modelPrices, context.modelPrices)) {
+      return;
+    }
+    const key = JSON.stringify([mode, scope, context.date, context.historical, context.modelPrices, clientHeight, rows, costState]);
+    if (!force && key === lastRender && lastRenderSig?.hidden === hidden) {
+      lastRenderSig = {
+        mode, scope, date: context.date, historical: context.historical,
+        modelPrices: context.modelPrices, clientHeight, hidden, rows, rowsLength: rows.length, costState,
+      };
+      return;
+    }
+    lastRender = key;
+    lastRenderSig = {
+      mode, scope, date: context.date, historical: context.historical,
+      modelPrices: context.modelPrices, clientHeight, hidden, rows, rowsLength: rows.length, costState,
+    };
     const models = collect(rows);
     const total = models.reduce((sum, item) => sum + measure(item), 0);
-    const key = JSON.stringify([mode, scope, context.date, context.historical, context.modelPrices, plot.clientHeight, rows, costState]);
-    if (!force && key === lastRender) return;
-    lastRender = key;
     currentRanges = computeRanges(models);
     const hasScopeCosts = costAvailable();
     table.replaceChildren(...models.map(item => {
       const tr = node('tr');
-      for (const text of [item.name, number(item.tokens), hasScopeCosts ? dollars(item.priced ? item.cost : null) : '未加载', speed(item) === null ? '—' : `${speed(item).toFixed(1)} TPS`, formatDuration(avgTaskDuration(item))]) tr.append(node('td', '', text));
+      for (const text of [item.name, number(item.tokens), hasScopeCosts ? dollars(item.priced ? item.cost : null) : '未加载', speed(item) === null ? '—' : `${speed(item).toFixed(1)} TPS`, ttftText(item), formatDuration(avgTaskDuration(item))]) tr.append(node('td', '', text));
       return tr;
     }));
     const unknownTokens = models.some(item => item.unknownTokenRequests > 0);
-    summary.title = mode === 'speed' ? `水平柱条按箱线图 Q1–Q3 TPS 对比（至少 ${MIN_STAT_TASKS} 个任务入榜），超出高度自动合并为「其他」`
-      : mode === 'taskTime' ? `水平柱条按单任务 Q1–Q3 耗时对比（至少 ${MIN_STAT_TASKS} 个任务入榜），超出高度自动合并为「其他」`
+    summary.title = mode === 'speed' ? `双条按箱线图 Q1–Q3 对比 TPS（上）与 TTFT 首响（下）（至少 ${MIN_STAT_TASKS} 个任务入榜），超出高度自动合并为「其他」`
+      : mode === 'taskTime' ? `双色堆叠条按单任务 Q1–Q3 耗时对比模型净耗时与工具/等待（至少 ${MIN_STAT_TASKS} 个任务入榜），超出高度自动合并为「其他」`
       : mode === 'cost' ? (costState.warnings || []).join('；')
       : unknownTokens ? '部分请求未记录 Token，仅展示已知用量' : '';
     summary.textContent = mode === 'cost' ? costState.status === 'loading' && !costState.hasData ? '正在匹配费用…' : costState.status === 'error' && !costState.hasData ? '费用读取失败，点击费用重试' : `已知费用 ${dollars(models.some(item => item.priced) ? total : null)}${models.some(item => item.unmatched || item.unpriced) ? ' · 部分未定价' : ''}`
@@ -675,27 +826,71 @@
       plot.dataset.chart = 'bars';
       const bars = layoutBars(sorted, plot.clientHeight);
       const rendered = [];
-      for (const { item, value, percent: barPct } of bars) {
+      for (const { item, value, percent: barPct, ttftVal, ttftPct, modelDur, modelRatio } of bars) {
         const row = node('button', 'model-usage-bar-row');
         row.type = 'button';
         row.dataset.model = item.name;
+        row.dataset.dual = mode;
         row._model = item;
         row._total = total;
         const head = node('div', 'model-usage-bar-head');
         const icon = createModelIcon(item.name);
         if (icon) head.append(icon);
-        head.append(
-          node('strong', 'model-usage-bar-name', item.name),
-          node('span', 'model-usage-bar-val', mode === 'speed' ? value.toFixed(1) : formatDuration(value)),
-        );
-        head.lastElementChild.dataset.tone = mode === 'speed' ? 'speed' : 'taskTime';
-        const track = node('div', 'model-usage-bar-track');
-        const meter = node('span', 'model-usage-bar-meter');
-        meter.style.width = `${barPct.toFixed(1)}%`;
-        meter.style.backgroundColor = colorFor(item.name);
-        track.append(meter);
-        row.append(head, track);
-        row.setAttribute('aria-label', `${item.name}，${metricText(item)}`);
+        head.append(node('strong', 'model-usage-bar-name', item.name));
+        if (mode === 'speed') {
+          const vals = node('span', 'model-usage-bar-vals');
+          const speedValNode = node('span', 'model-usage-bar-val', value.toFixed(1));
+          speedValNode.dataset.tone = 'speed';
+          const sep = node('span', 'model-usage-bar-sep', '/');
+          sep.setAttribute('aria-hidden', 'true');
+          const ttftValNode = node('span', ttftVal === null ? 'model-usage-bar-val is-muted' : 'model-usage-bar-val', ttftVal === null ? '—' : formatDuration(ttftVal));
+          ttftValNode.dataset.tone = 'ttft';
+          vals.append(speedValNode, sep, ttftValNode);
+          head.append(vals);
+          const tracks = node('div', 'model-usage-bar-tracks');
+          const tpsTrack = node('div', 'model-usage-bar-track');
+          tpsTrack.dataset.metric = 'tps';
+          const tpsMeter = node('span', 'model-usage-bar-meter');
+          tpsMeter.dataset.tone = 'speed';
+          tpsMeter.style.width = `${barPct.toFixed(1)}%`;
+          tpsTrack.append(tpsMeter);
+          const ttftTrack = node('div', 'model-usage-bar-track');
+          ttftTrack.dataset.metric = 'ttft';
+          const ttftMeter = node('span', 'model-usage-bar-meter');
+          ttftMeter.dataset.tone = 'ttft';
+          ttftMeter.style.width = ttftPct === null ? '0.0%' : `${ttftPct.toFixed(1)}%`;
+          ttftTrack.append(ttftMeter);
+          tracks.append(tpsTrack, ttftTrack);
+          row.append(head, tracks);
+          row.setAttribute('aria-label', `${item.name}，${speedText(item)}，TTFT ${ttftVal === null ? '未记录' : formatDuration(ttftVal)}`);
+        } else {
+          const durValNode = node('span', 'model-usage-bar-val', formatDuration(value));
+          durValNode.dataset.tone = 'taskTime';
+          head.append(durValNode);
+          const track = node('div', 'model-usage-bar-track');
+          track.dataset.stacked = 'true';
+          const stack = node('span', 'model-usage-bar-stack');
+          stack.style.width = `${barPct.toFixed(1)}%`;
+          const ratio = modelRatio === null ? 1 : modelRatio;
+          const modelPct = ratio * 100;
+          const waitPct = Math.max(0, 100 - modelPct);
+          const segModel = node('span', 'model-usage-bar-seg');
+          segModel.dataset.seg = 'model';
+          segModel.style.width = `${modelPct.toFixed(1)}%`;
+          stack.append(segModel);
+          if (waitPct > 0.1) {
+            const segWait = node('span', 'model-usage-bar-seg');
+            segWait.dataset.seg = 'wait';
+            segWait.style.width = `${waitPct.toFixed(1)}%`;
+            stack.append(segWait);
+          }
+          track.append(stack);
+          row.append(head, track);
+          const splitNote = modelDur !== null
+            ? `（模型 ${formatDuration(modelDur)} ${Math.round(modelPct)}% · 工具/等待 ${formatDuration(Math.max(0, value - modelDur))} ${Math.round(waitPct)}%）`
+            : '';
+          row.setAttribute('aria-label', `${item.name}，${metricText(item)}${splitNote}`);
+        }
         row.addEventListener('pointerenter', () => openTooltip(row, row._model, row._total));
         row.addEventListener('focus', () => openTooltip(row, row._model, row._total));
         row.addEventListener('pointerleave', scheduleClose);
@@ -865,14 +1060,31 @@
   scheduleCarousel();
   window.addEventListener('resize', () => { scheduleSpace(); render(true); });
   window.addEventListener('blur', closeTooltip);
+  window.addEventListener('hud-close-tooltips', event => { if (event?.detail?.except !== 'model') closeTooltip(); });
   document.addEventListener('keydown', event => { if (event.key === 'Escape') closeTooltip(); });
   const observer = new ResizeObserver(scheduleSpace); observer.observe(sidebar); observer.observe(quota);
   const plotObserver = new ResizeObserver(() => render(true)); plotObserver.observe(plot);
   window.hudModelUsage = {
     update(data, currentScope, nextContext) {
-      rows = Array.isArray(data) ? data : [];
-      scope = currentScope || '全部会话';
-      context = { date: '', session: null, sourceKey: null, revision: 0, historical: false, modelPrices: {}, ...nextContext };
+      const nextRows = Array.isArray(data) ? data : [];
+      const nextScope = currentScope || '全部会话';
+      const normalized = {
+        date: '', session: null, sourceKey: null, revision: 0, historical: false, modelPrices: EMPTY_MODEL_PRICES,
+        ...nextContext,
+      };
+      if (!normalized.modelPrices) normalized.modelPrices = EMPTY_MODEL_PRICES;
+      if (updateInitialized
+          && rows === nextRows
+          && lastRowsLength === nextRows.length
+          && scope === nextScope
+          && sameContext(context, normalized)) {
+        return;
+      }
+      updateInitialized = true;
+      rows = nextRows;
+      lastRowsLength = nextRows.length;
+      scope = nextScope;
+      context = normalized;
       const dayLabel = context.historical ? context.date : '今日';
       plot.setAttribute('aria-label', `${dayLabel}模型使用比例`);
       document.querySelector('.model-usage-table caption').textContent = `${dayLabel}模型使用明细`;
@@ -883,6 +1095,9 @@
     },
   };
   window.HudData.listen('source-change', () => {
+    updateInitialized = false;
+    lastRowsLength = -1;
+    lastRenderSig = null;
     costReader.reset();
     costState = { key: '', status: 'idle', hasData: false, rows: [], warnings: [] };
     render(true);

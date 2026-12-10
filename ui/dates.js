@@ -85,6 +85,7 @@
     if (historical && !shown) {
       const modelTooltip = byId('model-usage-tooltip');
       if (modelTooltip) modelTooltip.hidden = true;
+      window.hudMetricTooltip?.hide();
     }
     let view;
     if (!historical) {

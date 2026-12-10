@@ -1,6 +1,6 @@
 use crate::usage::UsageLedger;
 use chrono::{DateTime, Local, NaiveDate};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
@@ -14,6 +14,24 @@ const ANCHOR_SIZE: u64 = 256;
 
 const INDEX_FAST_PATH_BYTES: u64 = 1024 * 1024;
 const MAX_INDEXED_FILES: usize = 8;
+const DAY_INDEX_CACHE_FILE: &str = "day-index-v1.json";
+const DAY_INDEX_CACHE_VERSION: u32 = 1;
+const DAY_INDEX_PERSIST_MIN_DELTA: u64 = 65_536;
+
+static DAY_INDEX_CACHE_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+pub fn set_day_index_cache_dir(dir: PathBuf) {
+    let dir = (!dir.as_os_str().is_empty()).then_some(dir);
+    let lock = DAY_INDEX_CACHE_DIR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = dir;
+    }
+}
+
+fn day_index_cache_dir() -> Option<PathBuf> {
+    let lock = DAY_INDEX_CACHE_DIR.get()?;
+    lock.lock().ok().and_then(|guard| guard.clone())
+}
 
 #[derive(Deserialize)]
 struct IndexProbe<'a> {
@@ -32,11 +50,28 @@ struct IndexProbe<'a> {
 #[derive(Default)]
 struct FileDayIndex {
     indexed_offset: u64,
+    persisted_offset: u64,
     anchor: Vec<u8>,
     created: Option<SystemTime>,
     earliest_associated: Option<NaiveDate>,
     earliest_all: Option<NaiveDate>,
 
+    day_ranges: BTreeMap<NaiveDate, (u64, u64)>,
+    caller_key_names: HashMap<String, (i64, String)>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct PersistedDayIndexFile {
+    version: u32,
+    files: HashMap<String, PersistedFileDayIndex>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedFileDayIndex {
+    indexed_offset: u64,
+    anchor: Vec<u8>,
+    earliest_associated: Option<NaiveDate>,
+    earliest_all: Option<NaiveDate>,
     day_ranges: BTreeMap<NaiveDate, (u64, u64)>,
     caller_key_names: HashMap<String, (i64, String)>,
 }
@@ -48,8 +83,33 @@ struct DayIndexSnapshot {
 }
 
 impl FileDayIndex {
+    fn from_persisted(persisted: PersistedFileDayIndex) -> Self {
+        Self {
+            indexed_offset: persisted.indexed_offset,
+            persisted_offset: persisted.indexed_offset,
+            anchor: persisted.anchor,
+            created: None,
+            earliest_associated: persisted.earliest_associated,
+            earliest_all: persisted.earliest_all,
+            day_ranges: persisted.day_ranges,
+            caller_key_names: persisted.caller_key_names,
+        }
+    }
+
+    fn to_persisted(&self) -> PersistedFileDayIndex {
+        PersistedFileDayIndex {
+            indexed_offset: self.indexed_offset,
+            anchor: self.anchor.clone(),
+            earliest_associated: self.earliest_associated,
+            earliest_all: self.earliest_all,
+            day_ranges: self.day_ranges.clone(),
+            caller_key_names: self.caller_key_names.clone(),
+        }
+    }
+
     fn reset(&mut self) {
         self.indexed_offset = 0;
+        self.persisted_offset = 0;
         self.anchor.clear();
         self.created = None;
         self.earliest_associated = None;
@@ -63,16 +123,19 @@ impl FileDayIndex {
         file: &mut File,
         length: u64,
         created: Option<SystemTime>,
-    ) -> Result<(), String> {
-        let mut replaced =
-            self.indexed_offset > length || (self.indexed_offset > 0 && self.created != created);
-        if self.indexed_offset > 0 && !replaced && !self.anchor.is_empty() {
-            file.seek(SeekFrom::Start(
-                self.indexed_offset - self.anchor.len() as u64,
-            ))
-            .map_err(|e| e.to_string())?;
-            let mut anchor = vec![0u8; self.anchor.len()];
-            replaced = file.read_exact(&mut anchor).is_err() || anchor != self.anchor;
+    ) -> Result<bool, String> {
+        let mut replaced = self.indexed_offset > length
+            || (self.indexed_offset > 0 && self.created.is_some() && self.created != created);
+        if self.indexed_offset > 0 && !replaced {
+            let anchor_len = self.anchor.len() as u64;
+            if anchor_len == 0 || anchor_len > self.indexed_offset {
+                replaced = true;
+            } else {
+                file.seek(SeekFrom::Start(self.indexed_offset - anchor_len))
+                    .map_err(|e| e.to_string())?;
+                let mut anchor = vec![0u8; self.anchor.len()];
+                replaced = file.read_exact(&mut anchor).is_err() || anchor != self.anchor;
+            }
         }
         if replaced {
             self.reset();
@@ -137,7 +200,7 @@ impl FileDayIndex {
             }
         }
         self.created = created;
-        Ok(())
+        Ok(replaced)
     }
 
     fn index_line(&mut self, line: &[u8], start: u64, end: u64) {
@@ -213,24 +276,70 @@ impl FileDayIndex {
     }
 }
 
+fn load_persisted_day_index(dir: &Path) -> Option<PersistedDayIndexFile> {
+    let bytes = std::fs::read(dir.join(DAY_INDEX_CACHE_FILE)).ok()?;
+    let parsed: PersistedDayIndexFile = serde_json::from_slice(&bytes).ok()?;
+    (parsed.version == DAY_INDEX_CACHE_VERSION).then_some(parsed)
+}
+
+fn save_persisted_day_index(dir: &Path, files: &HashMap<PathBuf, FileDayIndex>) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let mut persisted = load_persisted_day_index(dir).unwrap_or(PersistedDayIndexFile {
+        version: DAY_INDEX_CACHE_VERSION,
+        files: HashMap::new(),
+    });
+    persisted.version = DAY_INDEX_CACHE_VERSION;
+    for (path, index) in files {
+        let key = path.to_string_lossy().into_owned();
+        if index.indexed_offset > 0 {
+            persisted.files.insert(key, index.to_persisted());
+        } else {
+            persisted.files.remove(&key);
+        }
+    }
+    let Ok(json) = serde_json::to_vec(&persisted) else {
+        return;
+    };
+    let target = dir.join(DAY_INDEX_CACHE_FILE);
+    let tmp = dir.join(format!("{DAY_INDEX_CACHE_FILE}.tmp"));
+    if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 #[derive(Default)]
 struct DayIndexCache {
     order: VecDeque<PathBuf>,
     files: HashMap<PathBuf, FileDayIndex>,
 }
 
+struct IndexQuery<'a> {
+    path: &'a Path,
+    length: u64,
+    created: Option<SystemTime>,
+    range: (NaiveDate, NaiveDate),
+    include_unassociated: bool,
+    cache_dir: Option<&'a Path>,
+}
+
 impl DayIndexCache {
     fn sync_and_query(
         &mut self,
-        path: &Path,
         file: &mut File,
-        length: u64,
-        created: Option<SystemTime>,
-        range: (NaiveDate, NaiveDate),
-        include_unassociated: bool,
+        query: IndexQuery<'_>,
     ) -> Result<DayIndexSnapshot, String> {
-        let (start, end) = range;
+        let IndexQuery {
+            path,
+            length,
+            created,
+            range: (start, end),
+            include_unassociated,
+            cache_dir,
+        } = query;
         let key = path.to_path_buf();
+        let mut newly_indexed = false;
         if !self.files.contains_key(&key) {
             while self.files.len() >= MAX_INDEXED_FILES {
                 if let Some(evicted) = self.order.pop_front() {
@@ -239,15 +348,46 @@ impl DayIndexCache {
                     break;
                 }
             }
+            let restored =
+                cache_dir
+                    .and_then(load_persisted_day_index)
+                    .and_then(|mut persisted| {
+                        persisted
+                            .files
+                            .remove(&key.to_string_lossy().into_owned())
+                            .map(FileDayIndex::from_persisted)
+                    });
+            newly_indexed = restored.is_none();
             self.order.push_back(key.clone());
-            self.files.insert(key.clone(), FileDayIndex::default());
+            self.files.insert(key.clone(), restored.unwrap_or_default());
         } else if let Some(pos) = self.order.iter().position(|entry| entry == &key) {
             self.order.remove(pos);
             self.order.push_back(key.clone());
         }
-        let index = self.files.get_mut(&key).expect("刚插入的索引条目丢失");
-        index.sync(file, length, created)?;
-        Ok(index.snapshot_for(start, end, include_unassociated))
+        let (replaced, should_save, snapshot) = {
+            let index = self.files.get_mut(&key).expect("刚插入的索引条目丢失");
+            let replaced = index.sync(file, length, created)?;
+            let should_save = index.indexed_offset > 0
+                && (newly_indexed
+                    || replaced
+                    || index.indexed_offset.saturating_sub(index.persisted_offset)
+                        >= DAY_INDEX_PERSIST_MIN_DELTA);
+            if should_save && cache_dir.is_some() {
+                index.persisted_offset = index.indexed_offset;
+            }
+            (
+                replaced,
+                should_save,
+                index.snapshot_for(start, end, include_unassociated),
+            )
+        };
+        let _ = replaced;
+        if should_save {
+            if let Some(dir) = cache_dir {
+                save_persisted_day_index(dir, &self.files);
+            }
+        }
+        Ok(snapshot)
     }
 }
 
@@ -260,11 +400,22 @@ fn query_day_index(
     include_unassociated: bool,
 ) -> Result<DayIndexSnapshot, String> {
     static CACHE: OnceLock<Mutex<DayIndexCache>> = OnceLock::new();
+    let cache_dir = day_index_cache_dir();
     CACHE
         .get_or_init(|| Mutex::new(DayIndexCache::default()))
         .lock()
         .map_err(|_| "日志日期索引锁损坏".to_string())?
-        .sync_and_query(path, file, length, created, range, include_unassociated)
+        .sync_and_query(
+            file,
+            IndexQuery {
+                path,
+                length,
+                created,
+                range,
+                include_unassociated,
+                cache_dir: cache_dir.as_deref(),
+            },
+        )
 }
 
 pub fn scan_range_into(
@@ -595,6 +746,133 @@ mod tests {
         let (daily_after, _, earliest_after) = crate::usage::scan_day_stats(&path, d3).unwrap();
         assert_eq!(daily_after.tokens, 60);
         assert_eq!(earliest_after, Some(d3));
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn day_index_checkpoint_persists_validates_anchor_and_falls_back_on_corruption() {
+        let directory = std::env::temp_dir().join(format!(
+            "magpie-hud-day-index-ckpt-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cache_dir = directory.join("cache");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("usage.jsonl");
+        let tz = Local::now().format("%:z").to_string();
+        let d1 = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 10, 2).unwrap();
+        let row = |id: u64, day: NaiveDate, key_name: &str| {
+            json!({
+                "route_id": id,
+                "t": format!("{day}T12:00:00{tz}"),
+                "session": "s1",
+                "agent": "codex",
+                "callerKeyId": "k1",
+                "callerKeyName": key_name,
+                "status": 200,
+                "in": 100,
+                "out": 10
+            })
+            .to_string()
+        };
+        let initial = format!("{}\n{}\n", row(1, d1, "名A"), row(2, d2, "名B"));
+        std::fs::write(&path, &initial).unwrap();
+
+        // 1) 首次扫描并落盘检查点
+        let mut cache1 = DayIndexCache::default();
+        let mut file = File::open(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        let snap1 = cache1
+            .sync_and_query(
+                &mut file,
+                IndexQuery {
+                    path: &path,
+                    length: meta.len(),
+                    created: meta.created().ok(),
+                    range: (d2, d2),
+                    include_unassociated: false,
+                    cache_dir: Some(&cache_dir),
+                },
+            )
+            .unwrap();
+        assert_eq!(snap1.earliest, Some(d1));
+        assert!(snap1.byte_span.is_some());
+        assert!(cache_dir.join(DAY_INDEX_CACHE_FILE).exists());
+
+        // 2) 全新缓存实例（冷启动）直接加载检查点，验证 anchor 通过且结果一致
+        let mut cache2 = DayIndexCache::default();
+        let mut file = File::open(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        let snap2 = cache2
+            .sync_and_query(
+                &mut file,
+                IndexQuery {
+                    path: &path,
+                    length: meta.len(),
+                    created: meta.created().ok(),
+                    range: (d2, d2),
+                    include_unassociated: false,
+                    cache_dir: Some(&cache_dir),
+                },
+            )
+            .unwrap();
+        assert_eq!(snap2.earliest, snap1.earliest);
+        assert_eq!(snap2.byte_span, snap1.byte_span);
+        assert_eq!(
+            snap2.caller_key_names.get("k1").map(|(_, n)| n.as_str()),
+            Some("名B")
+        );
+        // 检查恢复后索引偏移准确等于文件长度（无需全量重扫）
+        assert_eq!(cache2.files[&path].indexed_offset, meta.len());
+
+        // 3) 相同长度但内容被替换 -> 256 字节 anchor 校验失败并回退全量重扫
+        let replacement = format!("{}\n{}\n", row(3, d2, "名X"), row(4, d2, "名Y"));
+        assert_eq!(replacement.len(), initial.len());
+        std::fs::write(&path, &replacement).unwrap();
+        let mut cache3 = DayIndexCache::default();
+        let mut file = File::open(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        let snap3 = cache3
+            .sync_and_query(
+                &mut file,
+                IndexQuery {
+                    path: &path,
+                    length: meta.len(),
+                    created: meta.created().ok(),
+                    range: (d2, d2),
+                    include_unassociated: false,
+                    cache_dir: Some(&cache_dir),
+                },
+            )
+            .unwrap();
+        assert_eq!(snap3.earliest, Some(d2));
+        assert_eq!(
+            snap3.caller_key_names.get("k1").map(|(_, n)| n.as_str()),
+            Some("名Y")
+        );
+
+        // 4) 缓存文件损坏时静默回退全量扫描并自动修复缓存
+        std::fs::write(cache_dir.join(DAY_INDEX_CACHE_FILE), b"{corrupt json").unwrap();
+        let mut cache4 = DayIndexCache::default();
+        let mut file = File::open(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        let snap4 = cache4
+            .sync_and_query(
+                &mut file,
+                IndexQuery {
+                    path: &path,
+                    length: meta.len(),
+                    created: meta.created().ok(),
+                    range: (d2, d2),
+                    include_unassociated: false,
+                    cache_dir: Some(&cache_dir),
+                },
+            )
+            .unwrap();
+        assert_eq!(snap4.earliest, Some(d2));
+        assert!(load_persisted_day_index(&cache_dir).is_some());
 
         std::fs::remove_dir_all(directory).unwrap();
     }

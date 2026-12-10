@@ -143,7 +143,9 @@ python scripts/verify_routing_window.py
 
 ## 变更记录
 
-当前程序版本是 `1.0.43`，标题显示为 `Magpie HUD V.1.0.43`。上方截图来自 v0.0.32，保留为实际运行示例。
+当前程序版本是 `1.0.44`，标题显示为 `Magpie HUD V.1.0.44`。上方截图来自 v0.0.32，保留为实际运行示例。
+
+2026-12-10 | 1.0.44 | 左侧统计区扩展为 8 项紧凑居中指标（新增 TTFT 首字延迟与单任务耗时，宽窗 2×4 居中压缩行高、窄/矮窗 4×2 对称排布），并为 8 项指标新增定制悬浮卡（指标专属构成/Q1–Q3 箱线分布/Top 3 模型对比 + 近 7 日迷你趋势图与较前 6 日涨跌徽章，新增带缓存的 `query_recent_days` 7 日摘要接口与 `inputTokens` 精准拆解）；升级模型统计「TPS」页签为 TPS + TTFT 双条对比（并排显示数值与独立双轨，悬浮卡补充 TTFT 与调用次数）；升级「耗时」页签与悬浮卡为模型净耗时（合并重叠请求区间）与工具/等待双色堆叠条，并展示单任务均轮次与并发倍率。同步完成 5 项深度性能优化：活跃流动连线迁移至 GPU 加速 `<canvas>`（`Path2D` 缓存 + 30fps 共享节拍，空闲零唤醒）；`RouteSnapshot` 按账本指纹增量省略低频大字段、收敛 `ModelUsage` 样本上限、桌面锁外 IPC 推送与服务端 SSE 预序列化广播，前端缓存复用与 `hudModelUsage` 记忆化短路；按日字节索引 `FileDayIndex` 与 Agy 采集游标持久化落盘、SQLite 长连接增量查询及 `load_seen` 零拷贝解析；Windows WebView2 托盘/遮挡原生低内存目标与托盘挂起、全隐藏零唤醒及远端 SSE 后台退避；`hud-server` 静态资源强缓存/ETag 304/缓存 Gzip 压缩与 `agy-sqlite` 可选 Cargo feature 解耦。
 
 2026-12-05 | 1.0.35-perf（本地合并） | 极致减法与性能治理（功能、逻辑与视效零回归）：新增工作区 `[profile.release]` 分层压缩配置（`opt-level="z"`、`lto="fat"`、`codegen-units=1`、`strip=true`、`panic="abort"`，核心库 `magpie-hud-core` 保持 `opt-level=3`），移除桌面无用 `staticlib`/`cdylib` 输出，并将远端客户端 `remote.rs` 统一迁移到 `ureq + rustls` 剔除重复 `reqwest`/`hyper`/`tower` 依赖树，Windows Release `magpie-hud.exe` 由 16,070.5 KB 缩减至 5,643.0 KB（减小 64.9%）；后台采集与发布链路改用 `Condvar` 事件驱动唤醒与脏检查短路，消除 100ms–250ms 空转轮询与无变化全量快照深拷贝，日志/履历/Codex 索引改用零拷贝借用反序列化、切片直读与 DST 安全本地日期偏移缓存，`hourly.rs` 消除每 5 秒两次全量 JSON 序列化比对，`telemetry.rs` 会话费用匹配由 O(S×U) 降为 O(S+U)；前端提升 `.request-spinner` 为独立合成层、隐藏态暂停全部持续动画与定时轮询并延后 DOM 渲染、消除连线绘制读写交错布局抖动；使用词法解析清空全部源码/测试/脚本注释（`docs/` 与许可文件完整保留）。
 

@@ -2,9 +2,11 @@
 //! 只读取 `transcript.jsonl` 中的元数据和 Token 计数，不读取或保存聊天正文。
 
 use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
+#[cfg(feature = "agy-sqlite")]
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -21,6 +23,10 @@ const MIN_DURATION_MS: i64 = 1_000;
 const RUNNING_STALE_SECS: i64 = 30 * 60;
 const ACTIVE_SCAN_WINDOW_SECS: i64 = 10 * 60;
 const FULL_SWEEP_INTERVAL_SECS: u64 = 60;
+const CURSOR_CACHE_VERSION: u32 = 1;
+#[cfg(feature = "agy-sqlite")]
+const DB_FULL_SYNC_INTERVAL_SECS: u64 = 5 * 60;
+#[cfg(feature = "agy-sqlite")]
 const CLI_SOURCE_TAG: &str = "CORTEX_TRAJECTORY_SOURCE_CLI";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -722,10 +728,27 @@ impl FileStamp {
     }
 }
 
+fn system_time_to_unix(t: SystemTime) -> Option<(u64, u32)> {
+    let d = t.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    Some((d.as_secs(), d.subsec_nanos()))
+}
+
+fn unix_to_system_time(secs: u64, nanos: u32) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::new(secs, nanos)
+}
+
 #[derive(Default)]
 struct DbSnapshot {
+    #[cfg(feature = "agy-sqlite")]
     db_stamp: Option<FileStamp>,
+    #[cfg(feature = "agy-sqlite")]
     wal_stamp: Option<FileStamp>,
+    #[cfg(feature = "agy-sqlite")]
+    conn: Option<(PathBuf, Connection)>,
+    #[cfg(feature = "agy-sqlite")]
+    last_modified_watermark: Option<String>,
+    #[cfg(feature = "agy-sqlite")]
+    last_full_sync: Option<std::time::Instant>,
     titles: HashMap<String, String>,
     parents: HashMap<String, String>,
     child_labels: HashMap<String, String>,
@@ -744,7 +767,163 @@ struct RawRunning {
     updated_ms: i64,
 }
 
+#[cfg(feature = "agy-sqlite")]
 impl DbSnapshot {
+    fn open_conn(db_path: &Path) -> Option<Connection> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let _ = conn.busy_timeout(Duration::from_millis(200));
+        let _ = conn.pragma_update(None, "query_only", true);
+        Some(conn)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_with_conn(
+        conn: &Connection,
+        is_desktop: bool,
+        watermark: Option<&str>,
+        titles: &mut HashMap<String, String>,
+        parents: &mut HashMap<String, String>,
+        child_labels: &mut HashMap<String, String>,
+        recent_cids: &mut HashMap<String, i64>,
+        running: &mut Vec<RawRunning>,
+        max_modified: &mut Option<String>,
+    ) -> Result<(), rusqlite::Error> {
+        let mut touched_without_parent = Vec::new();
+        let mut handle_row = |row: (
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            String,
+            String,
+            String,
+        )| {
+            let (cid, title, status, source, parent_id, killed, modified, user_input, agent_name) =
+                row;
+            if cid.is_empty() {
+                return;
+            }
+            if !modified.is_empty()
+                && max_modified
+                    .as_deref()
+                    .is_none_or(|prev| modified.as_str() > prev)
+            {
+                *max_modified = Some(modified.clone());
+            }
+            let title = title.trim().to_string();
+            let parent_id = parent_id.trim().to_string();
+            let agent_name = agent_name.trim().to_string();
+            if !title.is_empty() {
+                titles.insert(cid.clone(), title.clone());
+            }
+            if !parent_id.is_empty() && parent_id != cid {
+                parents.insert(cid.clone(), parent_id);
+            } else if watermark.is_some() && !parents.contains_key(&cid) {
+                touched_without_parent.push(cid.clone());
+            }
+            if !agent_name.is_empty() {
+                child_labels.insert(cid.clone(), agent_name.clone());
+            } else if !title.is_empty() {
+                child_labels.insert(cid.clone(), title.clone());
+            }
+            // Desktop DB 会同步 CLI 的摘要行；过滤掉 CLI source 避免双份运行中卡片。
+            if is_desktop && source == CLI_SOURCE_TAG {
+                return;
+            }
+            let mod_dt = parse_agy_timestamp(&modified);
+            if let Some(dt) = mod_dt {
+                recent_cids.insert(cid.clone(), dt.timestamp_millis());
+            }
+            if status == "CASCADE_RUN_STATUS_RUNNING" && killed == 0 {
+                let start_dt = parse_agy_timestamp(&user_input).or(mod_dt);
+                if let (Some(mod_dt), Some(start_dt)) = (mod_dt, start_dt) {
+                    running.push(RawRunning {
+                        conversation_id: cid,
+                        title,
+                        agent_name,
+                        started_at: start_dt.to_rfc3339(),
+                        started_ms: start_dt.timestamp_millis(),
+                        updated_at: mod_dt.to_rfc3339(),
+                        updated_ms: mod_dt.timestamp_millis(),
+                    });
+                }
+            }
+        };
+
+        let map_row = |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, String>(0).unwrap_or_default(),
+                row.get::<_, String>(1).unwrap_or_default(),
+                row.get::<_, String>(2).unwrap_or_default(),
+                row.get::<_, String>(3).unwrap_or_default(),
+                row.get::<_, String>(4).unwrap_or_default(),
+                row.get::<_, i64>(5).unwrap_or(0),
+                row.get::<_, String>(6).unwrap_or_default(),
+                row.get::<_, String>(7).unwrap_or_default(),
+                row.get::<_, String>(8).unwrap_or_default(),
+            ))
+        };
+
+        if let Some(wm) = watermark {
+            let mut stmt = conn.prepare(
+                "SELECT conversation_id, title, status, source, parent_conversation_id, \
+                 killed, last_modified_time, last_user_input_time, agent_name \
+                 FROM conversation_summaries \
+                 WHERE last_modified_time >= ?1 OR status = 'CASCADE_RUN_STATUS_RUNNING'",
+            )?;
+            let rows = stmt.query_map([wm], map_row)?;
+            for row in rows.flatten() {
+                handle_row(row);
+            }
+            if !touched_without_parent.is_empty() {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT parent_id FROM conversation_parents WHERE conversation_id = ?1",
+                ) {
+                    for cid in touched_without_parent {
+                        if let Ok(pid) = stmt.query_row([&cid], |row| row.get::<_, String>(0)) {
+                            if !pid.is_empty() && cid != pid {
+                                parents.entry(cid).or_insert(pid);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT conversation_id, title, status, source, parent_conversation_id, \
+                 killed, last_modified_time, last_user_input_time, agent_name \
+                 FROM conversation_summaries",
+            )?;
+            let rows = stmt.query_map([], map_row)?;
+            for row in rows.flatten() {
+                handle_row(row);
+            }
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT conversation_id, parent_id FROM conversation_parents")
+            {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0).unwrap_or_default(),
+                        row.get::<_, String>(1).unwrap_or_default(),
+                    ))
+                }) {
+                    for (cid, pid) in rows.flatten() {
+                        if !cid.is_empty() && !pid.is_empty() && cid != pid {
+                            parents.entry(cid).or_insert(pid);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn refresh(&mut self, db_path: &Path, is_desktop: bool) -> bool {
         let db_stamp = FileStamp::read(db_path);
         let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
@@ -758,119 +937,108 @@ impl DbSnapshot {
         if db_stamp == self.db_stamp && wal_stamp == self.wal_stamp {
             return false;
         }
-        let Ok(conn) = Connection::open_with_flags(
-            db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) else {
-            return false;
-        };
-        let _ = conn.busy_timeout(Duration::from_millis(200));
-        let _ = conn.pragma_update(None, "query_only", true);
 
-        let mut titles = HashMap::new();
-        let mut parents = HashMap::new();
-        let mut child_labels = HashMap::new();
-        let mut recent_cids = HashMap::new();
-        let mut running = Vec::new();
+        let db_shrank = self
+            .db_stamp
+            .zip(db_stamp)
+            .is_some_and(|(prev, cur)| cur.len < prev.len);
+        let path_changed = self.conn.as_ref().is_some_and(|(p, _)| p != db_path);
+        let full_sync_due = self
+            .last_full_sync
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(DB_FULL_SYNC_INTERVAL_SECS));
 
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT conversation_id, title, status, source, parent_conversation_id, \
-             killed, last_modified_time, last_user_input_time, agent_name \
-             FROM conversation_summaries",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0).unwrap_or_default(),
-                    row.get::<_, String>(1).unwrap_or_default(),
-                    row.get::<_, String>(2).unwrap_or_default(),
-                    row.get::<_, String>(3).unwrap_or_default(),
-                    row.get::<_, String>(4).unwrap_or_default(),
-                    row.get::<_, i64>(5).unwrap_or(0),
-                    row.get::<_, String>(6).unwrap_or_default(),
-                    row.get::<_, String>(7).unwrap_or_default(),
-                    row.get::<_, String>(8).unwrap_or_default(),
-                ))
-            }) {
-                for row in rows.flatten() {
-                    let (
-                        cid,
-                        title,
-                        status,
-                        source,
-                        parent_id,
-                        killed,
-                        modified,
-                        user_input,
-                        agent_name,
-                    ) = row;
-                    if cid.is_empty() {
-                        continue;
-                    }
-                    let title = title.trim().to_string();
-                    let parent_id = parent_id.trim().to_string();
-                    let agent_name = agent_name.trim().to_string();
-                    if !title.is_empty() {
-                        titles.insert(cid.clone(), title.clone());
-                    }
-                    if !parent_id.is_empty() && parent_id != cid {
-                        parents.insert(cid.clone(), parent_id);
-                    }
-                    if !agent_name.is_empty() {
-                        child_labels.insert(cid.clone(), agent_name.clone());
-                    } else if !title.is_empty() {
-                        child_labels.insert(cid.clone(), title.clone());
-                    }
-                    // Desktop DB 会同步 CLI 的摘要行；过滤掉 CLI source 避免双份运行中卡片。
-                    if is_desktop && source == CLI_SOURCE_TAG {
-                        continue;
-                    }
-                    let mod_dt = parse_agy_timestamp(&modified);
-                    if let Some(dt) = mod_dt {
-                        recent_cids.insert(cid.clone(), dt.timestamp_millis());
-                    }
-                    if status == "CASCADE_RUN_STATUS_RUNNING" && killed == 0 {
-                        let start_dt = parse_agy_timestamp(&user_input).or(mod_dt);
-                        if let (Some(mod_dt), Some(start_dt)) = (mod_dt, start_dt) {
-                            running.push(RawRunning {
-                                conversation_id: cid,
-                                title,
-                                agent_name,
-                                started_at: start_dt.to_rfc3339(),
-                                started_ms: start_dt.timestamp_millis(),
-                                updated_at: mod_dt.to_rfc3339(),
-                                updated_ms: mod_dt.timestamp_millis(),
-                            });
-                        }
-                    }
+        if db_shrank || path_changed {
+            self.conn = None;
+        }
+        if self.conn.is_none() {
+            let Some(conn) = Self::open_conn(db_path) else {
+                return false;
+            };
+            self.conn = Some((db_path.to_path_buf(), conn));
+        }
+
+        let want_incremental =
+            !db_shrank && !path_changed && !full_sync_due && self.last_modified_watermark.is_some();
+
+        if want_incremental {
+            let wm = self.last_modified_watermark.clone();
+            let mut running = Vec::new();
+            let mut max_modified = wm.clone();
+            let res = {
+                let (_, conn) = self.conn.as_ref().expect("conn initialized");
+                Self::sync_with_conn(
+                    conn,
+                    is_desktop,
+                    wm.as_deref(),
+                    &mut self.titles,
+                    &mut self.parents,
+                    &mut self.child_labels,
+                    &mut self.recent_cids,
+                    &mut running,
+                    &mut max_modified,
+                )
+            };
+            if res.is_ok() {
+                self.db_stamp = db_stamp;
+                self.wal_stamp = wal_stamp;
+                self.running = running;
+                self.last_modified_watermark = max_modified;
+                return true;
+            }
+            self.conn = Self::open_conn(db_path).map(|c| (db_path.to_path_buf(), c));
+        }
+
+        let mut attempt = 0;
+        loop {
+            let Some((_, conn)) = self.conn.as_ref() else {
+                return false;
+            };
+            let mut titles = HashMap::new();
+            let mut parents = HashMap::new();
+            let mut child_labels = HashMap::new();
+            let mut recent_cids = HashMap::new();
+            let mut running = Vec::new();
+            let mut max_modified = None;
+            match Self::sync_with_conn(
+                conn,
+                is_desktop,
+                None,
+                &mut titles,
+                &mut parents,
+                &mut child_labels,
+                &mut recent_cids,
+                &mut running,
+                &mut max_modified,
+            ) {
+                Ok(()) => {
+                    self.db_stamp = db_stamp;
+                    self.wal_stamp = wal_stamp;
+                    self.titles = titles;
+                    self.parents = parents;
+                    self.child_labels = child_labels;
+                    self.recent_cids = recent_cids;
+                    self.running = running;
+                    self.last_modified_watermark = max_modified;
+                    self.last_full_sync = Some(std::time::Instant::now());
+                    return true;
+                }
+                Err(_) if attempt == 0 => {
+                    attempt += 1;
+                    self.conn = Self::open_conn(db_path).map(|c| (db_path.to_path_buf(), c));
+                }
+                Err(_) => {
+                    self.conn = None;
+                    return false;
                 }
             }
         }
+    }
+}
 
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT conversation_id, parent_id FROM conversation_parents")
-        {
-            if let Ok(rows) = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0).unwrap_or_default(),
-                    row.get::<_, String>(1).unwrap_or_default(),
-                ))
-            }) {
-                for (cid, pid) in rows.flatten() {
-                    if !cid.is_empty() && !pid.is_empty() && cid != pid {
-                        parents.entry(cid).or_insert(pid);
-                    }
-                }
-            }
-        }
-
-        self.db_stamp = db_stamp;
-        self.wal_stamp = wal_stamp;
-        self.titles = titles;
-        self.parents = parents;
-        self.child_labels = child_labels;
-        self.recent_cids = recent_cids;
-        self.running = running;
-        true
+#[cfg(not(feature = "agy-sqlite"))]
+impl DbSnapshot {
+    fn refresh(&mut self, _db_path: &Path, _is_desktop: bool) -> bool {
+        false
     }
 }
 
@@ -947,6 +1115,42 @@ struct PlannerRecord {
     error: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct SeenRow<'a> {
+    #[serde(borrow, default)]
+    rid: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    session: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    subagent: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    model: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    effort: Option<Cow<'a, str>>,
+    #[serde(default)]
+    ttft_exact: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedCursorFile {
+    version: u32,
+    cursors: HashMap<String, PersistedTranscriptCursor>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedTranscriptCursor {
+    modified_secs: Option<u64>,
+    modified_nanos: Option<u32>,
+    len: u64,
+    offset: u64,
+    #[serde(default)]
+    last_model: Option<(String, String)>,
+    #[serde(default)]
+    current_turn: i64,
+    #[serde(default)]
+    current_turn_start_ms: Option<i64>,
+}
+
 #[derive(Default)]
 struct TranscriptCursor {
     stamp: FileStamp,
@@ -962,6 +1166,7 @@ struct TranscriptCursor {
 pub struct AgyCollector {
     config: AgyConfig,
     ledger_path: PathBuf,
+    cursor_cache_path: Option<PathBuf>,
     desktop_db: DbSnapshot,
     cli_db: DbSnapshot,
     merged_parents: HashMap<String, String>,
@@ -973,6 +1178,7 @@ pub struct AgyCollector {
     seen: HashSet<String>,
     latest_models: HashMap<String, (String, String)>,
     seen_loaded: bool,
+    cursors_loaded: bool,
 }
 
 impl AgyCollector {
@@ -980,6 +1186,7 @@ impl AgyCollector {
         Self {
             config,
             ledger_path,
+            cursor_cache_path: None,
             desktop_db: DbSnapshot::default(),
             cli_db: DbSnapshot::default(),
             merged_parents: HashMap::new(),
@@ -991,46 +1198,236 @@ impl AgyCollector {
             seen: HashSet::new(),
             latest_models: HashMap::new(),
             seen_loaded: false,
+            cursors_loaded: false,
         }
+    }
+
+    pub fn with_cursor_cache(mut self, path: PathBuf) -> Self {
+        self.cursor_cache_path = Some(path);
+        self
     }
 
     pub fn ledger_path(&self) -> &Path {
         &self.ledger_path
     }
 
-    fn load_seen(&mut self) {
+    fn load_seen(&mut self) -> bool {
         if self.seen_loaded {
-            return;
+            return false;
         }
         self.seen_loaded = true;
         let Ok(file) = File::open(&self.ledger_path) else {
-            return;
+            return false;
         };
-        let reader = BufReader::new(file);
-        for line in reader.lines().map_while(Result::ok) {
-            if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                if let Some(rid) = value.get("rid").and_then(Value::as_str) {
-                    if !rid.is_empty() {
-                        self.seen.insert(rid.to_string());
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut backfill_ranges: HashMap<String, (i64, i64)> = HashMap::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Ok(row) = serde_json::from_str::<SeenRow<'_>>(&line) {
+                if let Some(rid) = row.rid.as_deref().filter(|s| !s.is_empty()) {
+                    self.seen.insert(rid.to_owned());
+                    if row.ttft_exact != Some(true) {
+                        if let Some((cid, step_idx)) = parse_agy_rid(rid) {
+                            backfill_ranges
+                                .entry(cid.to_owned())
+                                .and_modify(|(lo, hi)| {
+                                    *lo = (*lo).min(step_idx);
+                                    *hi = (*hi).max(step_idx);
+                                })
+                                .or_insert((step_idx, step_idx));
+                        }
                     }
                 }
-                if let (Some(session), Some(model)) = (
-                    value.get("session").and_then(Value::as_str),
-                    value.get("model").and_then(Value::as_str),
-                ) {
-                    let sub = value.get("subagent").and_then(Value::as_str).unwrap_or("");
+                if let (Some(session), Some(model)) = (row.session.as_deref(), row.model.as_deref())
+                {
+                    let sub = row.subagent.as_deref().unwrap_or("");
                     let cid = if !sub.is_empty() { sub } else { session };
-                    let effort = value
-                        .get("effort")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
+                    let effort = row.effort.as_deref().unwrap_or("");
                     if !cid.is_empty() && !model.is_empty() {
                         self.latest_models
-                            .insert(cid.to_string(), (model.to_string(), effort));
+                            .insert(cid.to_owned(), (model.to_owned(), effort.to_owned()));
                     }
                 }
             }
+            line.clear();
+        }
+        drop(reader);
+        if backfill_ranges.is_empty() {
+            return false;
+        }
+        self.backfill_db_timings(&backfill_ranges)
+    }
+
+    fn backfill_db_timings(&self, targets: &HashMap<String, (i64, i64)>) -> bool {
+        let mut roots = Vec::new();
+        if let Some(dir) = self.config.desktop_dir.as_deref() {
+            roots.push(dir);
+        }
+        if let Some(dir) = self.config.cli_dir.as_deref() {
+            roots.push(dir);
+        }
+        if roots.is_empty() {
+            return false;
+        }
+        let mut timing_map: HashMap<(String, i64), StepTiming> = HashMap::new();
+        for (cid, &(min_idx, max_idx)) in targets {
+            for root in &roots {
+                let db_path = root.join("conversations").join(format!("{cid}.db"));
+                if !db_path.is_file() {
+                    continue;
+                }
+                let timings = read_conversation_step_timings(&db_path, min_idx, max_idx);
+                if !timings.is_empty() {
+                    for (step_idx, timing) in timings {
+                        timing_map.insert((cid.clone(), step_idx), timing);
+                    }
+                    break;
+                }
+            }
+        }
+        if timing_map.is_empty() {
+            return false;
+        }
+        let Ok(file) = File::open(&self.ledger_path) else {
+            return false;
+        };
+        let mut reader = BufReader::new(file);
+        let mut out_lines = Vec::new();
+        let mut line = String::new();
+        let mut updated = false;
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if let Ok(mut val) = serde_json::from_str::<Value>(trimmed) {
+                let patch = val.as_object().and_then(|obj| {
+                    if obj.get("ttft_exact").and_then(Value::as_bool) == Some(true) {
+                        return None;
+                    }
+                    let rid = obj.get("rid").and_then(Value::as_str)?;
+                    let (cid, step_idx) = parse_agy_rid(rid)?;
+                    timing_map.get(&(cid.to_owned(), step_idx)).copied()
+                });
+                if let Some(timing) = patch {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("ms".into(), json!(round_tenths(timing.duration_ms)));
+                        obj.insert("ttft_ms".into(), json!(round_tenths(timing.ttft_ms)));
+                        obj.insert("ttft_exact".into(), json!(true));
+                        if let Ok(encoded) = serde_json::to_string(&val) {
+                            out_lines.push(encoded);
+                            updated = true;
+                            line.clear();
+                            continue;
+                        }
+                    }
+                }
+            }
+            out_lines.push(trimmed.to_owned());
+            line.clear();
+        }
+        drop(reader);
+        if !updated {
+            return false;
+        }
+        let tmp_path = self.ledger_path.with_extension("jsonl.tmp");
+        let Ok(mut tmp) = File::create(&tmp_path) else {
+            return false;
+        };
+        for l in &out_lines {
+            if writeln!(tmp, "{l}").is_err() {
+                let _ = fs::remove_file(&tmp_path);
+                return false;
+            }
+        }
+        if tmp.flush().is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return false;
+        }
+        drop(tmp);
+        if fs::rename(&tmp_path, &self.ledger_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return false;
+        }
+        true
+    }
+
+    fn load_cursors(&mut self) {
+        if self.cursors_loaded {
+            return;
+        }
+        self.cursors_loaded = true;
+        let Some(path) = self.cursor_cache_path.as_deref() else {
+            return;
+        };
+        let Ok(bytes) = fs::read(path) else {
+            return;
+        };
+        let Ok(parsed) = serde_json::from_slice::<PersistedCursorFile>(&bytes) else {
+            return;
+        };
+        if parsed.version != CURSOR_CACHE_VERSION {
+            return;
+        }
+        for (file_path, entry) in parsed.cursors {
+            let modified = entry
+                .modified_secs
+                .zip(entry.modified_nanos)
+                .map(|(s, n)| unix_to_system_time(s, n));
+            self.files.insert(
+                PathBuf::from(file_path),
+                TranscriptCursor {
+                    stamp: FileStamp {
+                        modified,
+                        len: entry.len,
+                    },
+                    offset: entry.offset,
+                    pending: Vec::new(),
+                    last_model: entry.last_model,
+                    current_turn: entry.current_turn,
+                    current_turn_start_ms: entry.current_turn_start_ms,
+                },
+            );
+        }
+    }
+
+    fn save_cursors(&self) {
+        let Some(path) = self.cursor_cache_path.as_deref() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && fs::create_dir_all(parent).is_err() {
+                return;
+            }
+        }
+        let mut cursors = HashMap::with_capacity(self.files.len());
+        for (file_path, cursor) in &self.files {
+            let safe_offset = cursor.offset.saturating_sub(cursor.pending.len() as u64);
+            let (modified_secs, modified_nanos) =
+                match cursor.stamp.modified.and_then(system_time_to_unix) {
+                    Some((s, n)) => (Some(s), Some(n)),
+                    None => (None, None),
+                };
+            cursors.insert(
+                file_path.to_string_lossy().into_owned(),
+                PersistedTranscriptCursor {
+                    modified_secs,
+                    modified_nanos,
+                    len: cursor.stamp.len,
+                    offset: safe_offset,
+                    last_model: cursor.last_model.clone(),
+                    current_turn: cursor.current_turn,
+                    current_turn_start_ms: cursor.current_turn_start_ms,
+                },
+            );
+        }
+        let payload = PersistedCursorFile {
+            version: CURSOR_CACHE_VERSION,
+            cursors,
+        };
+        let Ok(json) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, &json).is_ok() && fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
         }
     }
 
@@ -1042,7 +1439,8 @@ impl AgyCollector {
         if !self.config.has_sources() {
             return AgyLiveUpdate::default();
         }
-        self.load_seen();
+        let backfilled = self.load_seen();
+        self.load_cursors();
 
         let desktop_changed = self.config.desktop_dir.as_deref().is_some_and(|dir| {
             self.desktop_db
@@ -1085,8 +1483,9 @@ impl AgyCollector {
             Some(collect_active_cids(&self.cli_db, active_cutoff_ms))
         };
         let parents = self.merged_parents.clone();
+        let mut cursors_changed = false;
         if let Some(root) = self.config.desktop_dir.clone() {
-            self.scan_brain_dir(
+            cursors_changed |= self.scan_brain_dir(
                 &root.join("brain"),
                 AGENT_DESKTOP,
                 &parents,
@@ -1095,7 +1494,7 @@ impl AgyCollector {
             );
         }
         if let Some(root) = self.config.cli_dir.clone() {
-            self.scan_brain_dir(
+            cursors_changed |= self.scan_brain_dir(
                 &root.join("brain"),
                 AGENT_CLI,
                 &parents,
@@ -1107,11 +1506,15 @@ impl AgyCollector {
             self.last_full_sweep = Some(std::time::Instant::now());
         }
 
-        let ledger_updated = if !new_lines.is_empty() {
+        let ledger_write_ok = if !new_lines.is_empty() {
             append_lines(&self.ledger_path, &new_lines).is_ok()
         } else {
-            false
+            true
         };
+        let ledger_updated = backfilled || (!new_lines.is_empty() && ledger_write_ok);
+        if cursors_changed && ledger_write_ok {
+            self.save_cursors();
+        }
 
         let mut running = Vec::new();
         for (raw, agent) in self
@@ -1197,7 +1600,8 @@ impl AgyCollector {
         parents: &HashMap<String, String>,
         only_cids: Option<&[String]>,
         out: &mut Vec<String>,
-    ) {
+    ) -> bool {
+        let mut cursors_changed = false;
         let targets: Vec<(String, PathBuf)> = match only_cids {
             Some(cids) => cids
                 .iter()
@@ -1215,7 +1619,7 @@ impl AgyCollector {
                 .collect(),
             None => {
                 let Ok(entries) = fs::read_dir(brain_dir) else {
-                    return;
+                    return false;
                 };
                 entries
                     .flatten()
@@ -1260,6 +1664,7 @@ impl AgyCollector {
             }
             cursor.offset += chunk.len() as u64;
             cursor.stamp = stamp;
+            cursors_changed = true;
 
             let mut steps = Vec::new();
             for segment in chunk.split_inclusive(|b| *b == b'\n') {
@@ -1279,6 +1684,34 @@ impl AgyCollector {
                 .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as i64);
             let (root_session, subagent) = resolve_root(&cid, parents);
+            let mut min_unseen_step: Option<i64> = None;
+            let mut max_unseen_step: Option<i64> = None;
+            for step in &steps {
+                if let Some(planner) = &step.planner {
+                    let rid = format!("{RID_PREFIX}{cid}:{}", planner.step_index);
+                    if !self.seen.contains(&rid) {
+                        min_unseen_step = Some(
+                            min_unseen_step
+                                .map_or(planner.step_index, |v| v.min(planner.step_index)),
+                        );
+                        max_unseen_step = Some(
+                            max_unseen_step
+                                .map_or(planner.step_index, |v| v.max(planner.step_index)),
+                        );
+                    }
+                }
+            }
+            let db_timings = match (min_unseen_step, max_unseen_step, brain_dir.parent()) {
+                (Some(lo), Some(hi), Some(root)) => {
+                    let db_path = root.join("conversations").join(format!("{cid}.db"));
+                    if db_path.is_file() {
+                        read_conversation_step_timings(&db_path, lo, hi)
+                    } else {
+                        HashMap::new()
+                    }
+                }
+                _ => HashMap::new(),
+            };
 
             for (idx, step) in steps.iter().enumerate() {
                 if step.kind == "USER_INPUT" {
@@ -1353,7 +1786,11 @@ impl AgyCollector {
                 } else {
                     obj.insert("cache_read".into(), json!(0));
                 }
-                if let Some(ms) = duration_ms {
+                if let Some(timing) = db_timings.get(&planner.step_index) {
+                    obj.insert("ms".into(), json!(round_tenths(timing.duration_ms)));
+                    obj.insert("ttft_ms".into(), json!(round_tenths(timing.ttft_ms)));
+                    obj.insert("ttft_exact".into(), json!(true));
+                } else if let Some(ms) = duration_ms {
                     obj.insert("ms".into(), json!(ms));
                     obj.insert("ttft_ms".into(), json!(0.0));
                 }
@@ -1362,6 +1799,7 @@ impl AgyCollector {
                 }
             }
         }
+        cursors_changed
     }
 }
 
@@ -1402,6 +1840,199 @@ fn compute_step_duration(
         return None;
     }
     Some(raw_ms as f64)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StepTiming {
+    duration_ms: f64,
+    ttft_ms: f64,
+}
+
+fn round_tenths(ms: f64) -> f64 {
+    (ms * 10.0).round() / 10.0
+}
+
+fn parse_agy_rid(rid: &str) -> Option<(&str, i64)> {
+    let rest = rid.strip_prefix(RID_PREFIX)?;
+    let (cid, idx_str) = rest.rsplit_once(':')?;
+    if cid.is_empty() {
+        return None;
+    }
+    let idx = idx_str.parse::<i64>().ok()?;
+    Some((cid, idx))
+}
+
+#[cfg(feature = "agy-sqlite")]
+fn pb_read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0_u64;
+    let mut shift = 0_u32;
+    while *pos < buf.len() {
+        let byte = buf[*pos];
+        *pos += 1;
+        val |= u64::from(byte & 0x7f).checked_shl(shift)?;
+        if byte & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(feature = "agy-sqlite")]
+fn pb_parse_timestamp_ms(buf: &[u8]) -> Option<f64> {
+    let mut pos = 0;
+    let mut secs: Option<u64> = None;
+    let mut nanos: u64 = 0;
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, &mut pos)?;
+        let field = tag >> 3;
+        let wire = tag & 7;
+        match wire {
+            0 => {
+                let v = pb_read_varint(buf, &mut pos)?;
+                match field {
+                    1 => secs = Some(v),
+                    2 => nanos = v,
+                    _ => {}
+                }
+            }
+            1 => {
+                pos = pos.checked_add(8)?;
+                if pos > buf.len() {
+                    return None;
+                }
+            }
+            2 => {
+                let len = pb_read_varint(buf, &mut pos)? as usize;
+                pos = pos.checked_add(len)?;
+                if pos > buf.len() {
+                    return None;
+                }
+            }
+            5 => {
+                pos = pos.checked_add(4)?;
+                if pos > buf.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let s = secs?;
+    if s == 0 || nanos >= 1_000_000_000 {
+        return None;
+    }
+    Some(s as f64 * 1000.0 + nanos as f64 / 1_000_000.0)
+}
+
+#[cfg(feature = "agy-sqlite")]
+fn parse_step_metadata_timing(buf: &[u8]) -> Option<StepTiming> {
+    let mut pos = 0;
+    let mut created_ms: Option<f64> = None;
+    let mut stream_ms: Option<f64> = None;
+    let mut completed_ms: Option<f64> = None;
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, &mut pos)?;
+        let field = tag >> 3;
+        let wire = tag & 7;
+        match wire {
+            0 => {
+                pb_read_varint(buf, &mut pos)?;
+            }
+            1 => {
+                pos = pos.checked_add(8)?;
+                if pos > buf.len() {
+                    return None;
+                }
+            }
+            2 => {
+                let len = pb_read_varint(buf, &mut pos)? as usize;
+                let end = pos.checked_add(len)?;
+                if end > buf.len() {
+                    return None;
+                }
+                let sub = &buf[pos..end];
+                pos = end;
+                match field {
+                    1 => created_ms = pb_parse_timestamp_ms(sub),
+                    6 => stream_ms = pb_parse_timestamp_ms(sub),
+                    7 => completed_ms = pb_parse_timestamp_ms(sub),
+                    _ => {}
+                }
+            }
+            5 => {
+                pos = pos.checked_add(4)?;
+                if pos > buf.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let t1 = created_ms?;
+    let t6 = stream_ms?;
+    let t7 = completed_ms?;
+    let duration_ms = t7 - t1;
+    let ttft_ms = t6 - t1;
+    if !duration_ms.is_finite()
+        || !ttft_ms.is_finite()
+        || duration_ms < 1.0
+        || duration_ms > MAX_DURATION_MS as f64
+        || ttft_ms < 0.0
+        || ttft_ms > duration_ms
+    {
+        return None;
+    }
+    Some(StepTiming {
+        duration_ms,
+        ttft_ms,
+    })
+}
+
+#[cfg(feature = "agy-sqlite")]
+fn read_conversation_step_timings(
+    conv_db_path: &Path,
+    min_idx: i64,
+    max_idx: i64,
+) -> HashMap<i64, StepTiming> {
+    let mut out = HashMap::new();
+    let Ok(conn) = Connection::open_with_flags(
+        conv_db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return out;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(100));
+    let _ = conn.pragma_update(None, "query_only", true);
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT idx, metadata FROM steps WHERE step_type = 15 AND idx >= ?1 AND idx <= ?2",
+    ) else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map(rusqlite::params![min_idx, max_idx], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
+    }) else {
+        return out;
+    };
+    for row in rows.flatten() {
+        let (idx, Some(meta)) = row else { continue };
+        if let Some(timing) = parse_step_metadata_timing(&meta) {
+            out.insert(idx, timing);
+        }
+    }
+    out
+}
+
+#[cfg(not(feature = "agy-sqlite"))]
+fn read_conversation_step_timings(
+    _conv_db_path: &Path,
+    _min_idx: i64,
+    _max_idx: i64,
+) -> HashMap<i64, StepTiming> {
+    HashMap::new()
 }
 
 /// 快速解析单行 transcript：
@@ -1744,6 +2375,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "agy-sqlite")]
     #[test]
     fn collector_separates_desktop_and_cli_reads_running_and_computes_posthoc_duration() {
         let dir = std::env::temp_dir().join(format!("hud-agy-collect-{}", std::process::id()));
@@ -1927,5 +2559,256 @@ mod tests {
         assert_eq!(planner.input_tokens, Some(100));
         assert_eq!(planner.cache_read_tokens, Some(50));
         assert_eq!(planner.output_tokens, Some(25));
+    }
+
+    #[test]
+    fn cursor_persistence_skips_unchanged_transcripts_across_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "hud-agy-cursor-persist-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let desktop = dir.join("antigravity");
+        let ledger = dir.join("cache").join("agy-usage.jsonl");
+        let cursor_cache = dir.join("cache").join("agy-cursors-v1.json");
+        let log_path = desktop
+            .join("brain")
+            .join("sess-persist")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+        fs::write(
+            &log_path,
+            concat!(
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-07T05:27:53Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":1000,\"cache_read_tokens\":500,\"output_tokens\":200}\n",
+                "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-12-07T05:28:03Z\"}\n"
+            ),
+        )
+        .unwrap();
+
+        let now = DateTime::parse_from_rfc3339("2026-12-07T05:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let cfg = AgyConfig {
+            enabled: true,
+            desktop_dir: Some(desktop.clone()),
+            cli_dir: None,
+        };
+
+        // 首次采集并写入 cursor 缓存
+        let mut c1 =
+            AgyCollector::new(cfg.clone(), ledger.clone()).with_cursor_cache(cursor_cache.clone());
+        let u1 = c1.poll_at(now);
+        assert!(u1.ledger_updated);
+        assert!(cursor_cache.exists());
+
+        // 清空 ledger 并用全新 collector 重启：由于 transcript 未变动，cursor 命中跳过扫描，不再重写 step 1
+        fs::write(&ledger, "").unwrap();
+        let mut c2 =
+            AgyCollector::new(cfg.clone(), ledger.clone()).with_cursor_cache(cursor_cache.clone());
+        let u2 = c2.poll_at(now);
+        assert!(
+            !u2.ledger_updated,
+            "未变动的历史 transcript 应命中持久化 cursor 跳过重读"
+        );
+        assert!(fs::read_to_string(&ledger).unwrap().is_empty());
+
+        // 追加新 step 后，仅读取增量部分并延续 turn 计数
+        let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+        writeln!(
+            f,
+            "{{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-07T05:29:00Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":2000,\"cache_read_tokens\":0,\"output_tokens\":300}}"
+        )
+        .unwrap();
+        drop(f);
+        let mut c3 = AgyCollector::new(cfg, ledger.clone()).with_cursor_cache(cursor_cache);
+        let u3 = c3.poll_at(now);
+        assert!(u3.ledger_updated);
+        let text = fs::read_to_string(&ledger).unwrap();
+        let rows: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["rid"], "agy:sess-persist:3");
+        assert_eq!(rows[0]["turn"], 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "agy-sqlite")]
+    #[test]
+    fn db_snapshot_reuses_connection_and_syncs_incrementally() {
+        let dir = std::env::temp_dir().join(format!(
+            "hud-agy-db-inc-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("conversation_summaries.db");
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                killed INTEGER NOT NULL DEFAULT 0,
+                last_modified_time TEXT NOT NULL DEFAULT '',
+                last_user_input_time TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('c1','Initial Task','CASCADE_RUN_STATUS_RUNNING','','',0,'2026-12-07 05:00:00+00:00','2026-12-07 05:00:00+00:00','')",
+            [],
+        )
+        .unwrap();
+
+        let mut snap = DbSnapshot::default();
+        assert!(snap.refresh(&db_path, true));
+        assert!(snap.conn.is_some());
+        assert_eq!(
+            snap.titles.get("c1").map(String::as_str),
+            Some("Initial Task")
+        );
+        assert_eq!(snap.running.len(), 1);
+        assert_eq!(
+            snap.last_modified_watermark.as_deref(),
+            Some("2026-12-07 05:00:00+00:00")
+        );
+        let first_full_sync = snap.last_full_sync.expect("initial full sync recorded");
+
+        // 更新 c1 为 IDLE，新增 c2 为 RUNNING（同时填充大标题保证文件长度变化触发刷新）
+        let long_title = format!("Second Task {}", "x".repeat(4096));
+        conn.execute(
+            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', last_modified_time='2026-12-07 05:01:00+00:00' WHERE conversation_id='c1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('c2',?1,'CASCADE_RUN_STATUS_RUNNING','','c1',0,'2026-12-07 05:02:00+00:00','2026-12-07 05:02:00+00:00','sub-worker')",
+            rusqlite::params![long_title],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(snap.refresh(&db_path, true));
+        // 5 分钟内应走增量路径，不刷新 last_full_sync
+        assert_eq!(snap.last_full_sync, Some(first_full_sync));
+        assert_eq!(
+            snap.titles.get("c1").map(String::as_str),
+            Some("Initial Task")
+        );
+        assert_eq!(
+            snap.titles.get("c2").map(String::as_str),
+            Some(long_title.as_str())
+        );
+        assert_eq!(snap.parents.get("c2").map(String::as_str), Some("c1"));
+        assert_eq!(snap.running.len(), 1);
+        assert_eq!(snap.running[0].conversation_id, "c2");
+        assert_eq!(
+            snap.last_modified_watermark.as_deref(),
+            Some("2026-12-07 05:02:00+00:00")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "agy-sqlite")]
+    #[test]
+    fn extracts_and_backfills_exact_ttft_and_duration_from_conversation_db() {
+        fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+            loop {
+                let mut byte = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn encode_ts(field: u64, secs: u64, nanos: u64, out: &mut Vec<u8>) {
+            let mut inner = Vec::new();
+            encode_varint(1 << 3, &mut inner);
+            encode_varint(secs, &mut inner);
+            encode_varint(2 << 3, &mut inner);
+            encode_varint(nanos, &mut inner);
+            encode_varint((field << 3) | 2, out);
+            encode_varint(inner.len() as u64, out);
+            out.extend_from_slice(&inner);
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("magpie-hud-agy-db-ttft-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let conv_dir = dir.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+        let db_path = conv_dir.join("cid-1.db");
+
+        let mut meta = Vec::new();
+        encode_ts(1, 1_796_917_860, 271_000_000, &mut meta);
+        encode_ts(6, 1_796_917_865, 393_000_000, &mut meta);
+        encode_ts(7, 1_796_917_871, 923_000_000, &mut meta);
+
+        let parsed = parse_step_metadata_timing(&meta).expect("应解析出纳秒级计时");
+        assert!((parsed.ttft_ms - 5_122.0).abs() < 0.5);
+        assert!((parsed.duration_ms - 11_652.0).abs() < 0.5);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, metadata BLOB)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps VALUES (367, 15, ?1)",
+            rusqlite::params![meta],
+        )
+        .unwrap();
+        drop(conn);
+
+        let ledger_path = dir.join("agy-usage.jsonl");
+        let old_line = json!({
+            "t": "2026-12-10T15:51:00Z",
+            "session": "cid-1",
+            "agent": AGENT_DESKTOP,
+            "provider": PROVIDER,
+            "model": "gemini-4-neon",
+            "effort": "high",
+            "rid": "agy:cid-1:367",
+            "agy_local": true,
+            "status": 200,
+            "in": 1000,
+            "out": 500,
+            "cache_read": 0,
+            "ms": 12000.0,
+            "ttft_ms": 0.0
+        });
+        fs::write(&ledger_path, format!("{old_line}\n")).unwrap();
+
+        let cfg = AgyConfig {
+            enabled: true,
+            desktop_dir: Some(dir.clone()),
+            cli_dir: None,
+        };
+        let mut collector = AgyCollector::new(cfg, ledger_path.clone());
+        assert!(collector.load_seen(), "应自动回填旧日志的真实 TTFT");
+        let rewritten = fs::read_to_string(&ledger_path).unwrap();
+        let val: Value = serde_json::from_str(rewritten.trim()).unwrap();
+        assert_eq!(val.get("ttft_exact").and_then(Value::as_bool), Some(true));
+        assert!((val.get("ttft_ms").and_then(Value::as_f64).unwrap() - 5_122.0).abs() < 0.5);
+        assert!((val.get("ms").and_then(Value::as_f64).unwrap() - 11_652.0).abs() < 0.5);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
