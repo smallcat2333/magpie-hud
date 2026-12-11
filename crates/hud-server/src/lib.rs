@@ -54,6 +54,10 @@ pub struct ServerConfig {
     pub agy_desktop_dir: Option<PathBuf>,
     /// Optional custom Antigravity CLI root (defaults to ~/.gemini/antigravity-cli).
     pub agy_cli_dir: Option<PathBuf>,
+    /// Enable direct local collection of Codex Desktop / CLI sessions.
+    pub codex_enabled: bool,
+    /// Optional custom Codex home dir (defaults to $CODEX_HOME or ~/.codex).
+    pub codex_dir: Option<PathBuf>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -72,6 +76,8 @@ impl Default for ServerConfig {
             agy_enabled: false,
             agy_desktop_dir: None,
             agy_cli_dir: None,
+            codex_enabled: false,
+            codex_dir: None,
         }
     }
 }
@@ -183,6 +189,14 @@ impl App {
                 .and_then(|p| p.to_str())
                 .unwrap_or(""),
         );
+        let codex = hud_core::codex::CodexConfig::resolve(
+            config.codex_enabled,
+            config
+                .codex_dir
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .unwrap_or(""),
+        );
         let service = Service::start(ServiceConfig {
             usage_path: config.usage_jsonl_path.clone(),
             magpie_host: config.magpie_host.clone(),
@@ -190,6 +204,7 @@ impl App {
             include_unassociated: true,
             history_scan_bytes: None,
             agy,
+            codex,
         });
         let scrub_paths: Vec<String> = [&config.usage_jsonl_path, &config.data_dir]
             .iter()

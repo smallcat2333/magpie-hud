@@ -557,10 +557,31 @@ pub fn fetch_day_with_extra(
     include_unassociated: bool,
     classify_http: bool,
 ) -> Result<FetchedDay, String> {
+    let extras: Vec<std::path::PathBuf> = extra_path.into_iter().map(Path::to_path_buf).collect();
+    fetch_day_with_extras(
+        path,
+        &extras,
+        pricing,
+        host,
+        day,
+        include_unassociated,
+        classify_http,
+    )
+}
+
+pub fn fetch_day_with_extras(
+    path: &Path,
+    extra_paths: &[std::path::PathBuf],
+    pricing: &crate::agy::AgyPricing,
+    host: &str,
+    day: NaiveDate,
+    include_unassociated: bool,
+    classify_http: bool,
+) -> Result<FetchedDay, String> {
     let mut gateway_online = true;
     fetch_day_with_options(
         path,
-        extra_path,
+        extra_paths,
         pricing,
         host,
         day,
@@ -574,7 +595,7 @@ pub fn fetch_day_with_extra(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fetch_day_with_options(
     path: &Path,
-    extra_path: Option<&Path>,
+    extra_paths: &[std::path::PathBuf],
     pricing: &crate::agy::AgyPricing,
     host: &str,
     day: NaiveDate,
@@ -583,7 +604,9 @@ pub(crate) fn fetch_day_with_options(
     gateway_timeout: Duration,
     gateway_online: &mut bool,
 ) -> Result<FetchedDay, String> {
-    let paths: Vec<&Path> = std::iter::once(path).chain(extra_path).collect();
+    let paths: Vec<&Path> = std::iter::once(path)
+        .chain(extra_paths.iter().map(std::path::PathBuf::as_path))
+        .collect();
     let usage::DayStatsScan {
         mut daily,
         mut agent_stats,
@@ -666,13 +689,14 @@ pub fn fetch_recent_days_with_extra(
     let clamped = days.clamp(1, MAX_RECENT_DAYS);
     let end_day = parse_date(date, today)?;
     let start_day = end_day - chrono::Duration::days(i64::from(clamped - 1));
+    let extras: Vec<std::path::PathBuf> = extra_path.into_iter().map(Path::to_path_buf).collect();
     let mut gateway_online = true;
     let mut collected = Vec::with_capacity(clamped as usize);
     let mut day = start_day;
     loop {
         let fetched = fetch_day_with_options(
             path,
-            extra_path,
+            &extras,
             pricing,
             host,
             day,
@@ -711,8 +735,21 @@ pub fn month_usage_with_extra(
     today: NaiveDate,
     include_unassociated: bool,
 ) -> Result<MonthUsageView, String> {
+    let extras: Vec<std::path::PathBuf> = extra_path.into_iter().map(Path::to_path_buf).collect();
+    month_usage_with_extras(path, &extras, month, today, include_unassociated)
+}
+
+pub fn month_usage_with_extras(
+    path: &Path,
+    extra_paths: &[std::path::PathBuf],
+    month: &str,
+    today: NaiveDate,
+    include_unassociated: bool,
+) -> Result<MonthUsageView, String> {
     let (month, start, end) = parse_month(month.trim(), today)?;
-    let paths: Vec<&Path> = std::iter::once(path).chain(extra_path).collect();
+    let paths: Vec<&Path> = std::iter::once(path)
+        .chain(extra_paths.iter().map(std::path::PathBuf::as_path))
+        .collect();
     let (days, agent_days, scanned_earliest) =
         usage::scan_month_scoped_usage_many(&paths, start, end, include_unassociated)?;
     let today = Local::now().date_naive();

@@ -6,6 +6,8 @@
     { "agents": ["Claude Desktop", "claudedesktop"], "icon": "icons/claude-color.svg" },
     { "agents": ["Antigravity Desktop", "antigravitydesktop"], "icon": "icons/antigravity-color.svg" },
     { "agents": ["Antigravity CLI", "antigravitycli", "agycli", "Antigravity"], "icon": "icons/antigravity-color.svg" },
+    { "agents": ["Codex Desktop", "codexdesktop"], "icon": "icons/codex-color.svg" },
+    { "agents": ["Codex CLI", "codexcli"], "icon": "icons/codex-color.svg" },
     { "agents": ["Codex"], "icon": "icons/codex-color.svg" },
     { "agents": ["Kiro"], "icon": "icons/kiro-color.svg" },
     { "agents": ["Cursor"], "icon": "icons/cursor.svg" },

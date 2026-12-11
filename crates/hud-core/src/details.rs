@@ -159,8 +159,36 @@ pub fn query_mode_with_extra(
     include_unassociated: bool,
     classify_http: bool,
 ) -> Result<DetailData, String> {
+    let extras: Vec<std::path::PathBuf> = extra_path.into_iter().map(Path::to_path_buf).collect();
+    query_mode_with_extras(
+        path,
+        &extras,
+        pricing,
+        host,
+        start,
+        end,
+        filters,
+        include_unassociated,
+        classify_http,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn query_mode_with_extras(
+    path: &Path,
+    extra_paths: &[std::path::PathBuf],
+    pricing: &crate::agy::AgyPricing,
+    host: &str,
+    start: &str,
+    end: &str,
+    filters: &DetailFilters,
+    include_unassociated: bool,
+    classify_http: bool,
+) -> Result<DetailData, String> {
     let (a, b) = parse_range(start, end)?;
-    let paths: Vec<&Path> = std::iter::once(path).chain(extra_path).collect();
+    let paths: Vec<&Path> = std::iter::once(path)
+        .chain(extra_paths.iter().map(std::path::PathBuf::as_path))
+        .collect();
     let mut rows = usage::scan_detail_rows_many(&paths, a, b, include_unassociated)?;
     if rows.len() > 200_000 {
         return Err("所选范围超过 20 万条请求，请缩小日期范围".into());

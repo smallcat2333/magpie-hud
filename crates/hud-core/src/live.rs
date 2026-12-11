@@ -410,6 +410,10 @@ pub struct LiveState {
     pub agy_names: HashMap<String, String>,
     pub agy_child_labels: HashMap<String, String>,
     pub agy_running: Vec<crate::agy::AgyRunningSession>,
+    /// Codex Desktop / CLI 的本地兜底标题、子标签和运行中会话。
+    pub codex_names: HashMap<String, String>,
+    pub codex_child_labels: HashMap<String, String>,
+    pub codex_running: Vec<crate::codex::CodexRunningSession>,
     pub error: Option<String>,
 }
 
@@ -966,6 +970,155 @@ impl LiveState {
                 });
             }
         }
+        for codex in &self.codex_running {
+            let session_id = codex.root_session_id.as_str();
+            if session_id.is_empty() {
+                continue;
+            }
+            let child = codex.subagent_id.as_deref().filter(|id| !id.is_empty());
+            let label = self
+                .names
+                .get(session_id)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if !codex.title.is_empty() {
+                        codex.title.clone()
+                    } else {
+                        self.name(session_id)
+                    }
+                });
+            let model = if !codex.model.is_empty() {
+                codex.model.clone()
+            } else {
+                "codex".into()
+            };
+            let effort = if !codex.effort.is_empty() {
+                codex.effort.clone()
+            } else {
+                "运行中".into()
+            };
+            let time = crate::codex::format_running_time(codex.started_ms);
+            let detail = "Codex 运行中 · 完成后更新 TPS";
+            let note = Note {
+                time: time.clone(),
+                kind: "进行中".into(),
+                text: format!("{label} · {} ({model}) · {effort} · {detail}", codex.agent),
+            };
+            let previous = if let Some(child_id) = child {
+                child_metrics
+                    .get(&(session_id.to_owned(), child_id.to_owned()))
+                    .copied()
+            } else {
+                previous_metrics.get(session_id).copied()
+            };
+            let second = Note {
+                time: time.clone(),
+                kind: "统计".into(),
+                text: if previous.is_some() {
+                    "卡片数值为上轮已完成步骤；本步完成后事后更新 Token 与 TPS".into()
+                } else {
+                    "Codex 正在处理；本步完成后更新 Token 与 TPS".into()
+                },
+            };
+            let card = RouteCard {
+                id: format!("codex-live-{}", codex.conversation_id),
+                session_id: session_id.into(),
+                history_session: None,
+                session_label: label.clone(),
+                account: codex.agent.clone(),
+                model: model.clone(),
+                provider: crate::codex::PROVIDER.into(),
+                effort,
+                state: "running".into(),
+                detail: detail.into(),
+                error: None,
+                time,
+                current: true,
+                route_id: None,
+                tokens: previous.and_then(|(tokens, _)| tokens),
+                tokens_per_second: previous.and_then(|(_, speed)| speed),
+                live_tokens_per_second: None,
+                live_output_tokens: None,
+                metrics_are_previous: previous.is_some(),
+                subagent_id: child.map(str::to_owned),
+                subagent_label: child.map(|id| {
+                    codex
+                        .child_label
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| self.child_label(session_id, id))
+                }),
+                route_groups: Vec::new(),
+                served: None,
+                updated_at: Some(codex.updated_at.clone()),
+                note: note.clone(),
+            };
+            if child.is_some() {
+                child_sessions.insert(session_id.to_owned());
+                if let Some(session) = view.sessions.iter_mut().find(|s| s.id == session_id) {
+                    if let Some(existing) = session
+                        .subagents
+                        .iter_mut()
+                        .find(|item| item.subagent_id == card.subagent_id)
+                    {
+                        *existing = card;
+                    } else {
+                        session.subagents.push(card);
+                    }
+                } else {
+                    view.sessions.push(SessionView {
+                        id: session_id.into(),
+                        label,
+                        timestamp_ms: codex.started_ms,
+                        latest_sequence: 0,
+                        agent: codex.agent.clone(),
+                        request: String::new(),
+                        routes: Vec::new(),
+                        subagents: vec![card],
+                        completed_subagents: Vec::new(),
+                        subagent_history: HashMap::new(),
+                        quota_routes: Vec::new(),
+                        notes: [note, second],
+                        daily: DailyStats::default(),
+                        caller_key_id: String::new(),
+                        caller_key_name: String::new(),
+                        via: String::new(),
+                    });
+                }
+                continue;
+            }
+            if let Some(session) = view.sessions.iter_mut().find(|s| s.id == session_id) {
+                if active_sessions.insert(session_id.to_owned()) {
+                    session.routes.clear();
+                    session.agent = codex.agent.clone();
+                    session.request = model;
+                    session.notes = [note, second];
+                }
+                session.routes.insert(0, card);
+            } else {
+                active_sessions.insert(session_id.to_owned());
+                view.sessions.push(SessionView {
+                    id: session_id.into(),
+                    label,
+                    timestamp_ms: codex.started_ms,
+                    latest_sequence: 0,
+                    agent: codex.agent.clone(),
+                    request: model,
+                    routes: vec![card],
+                    subagents: Vec::new(),
+                    completed_subagents: Vec::new(),
+                    subagent_history: HashMap::new(),
+                    quota_routes: Vec::new(),
+                    notes: [note, second],
+                    daily: DailyStats::default(),
+                    caller_key_id: String::new(),
+                    caller_key_name: String::new(),
+                    via: String::new(),
+                });
+            }
+        }
         for route in self.routes.values().filter(|route| {
             route.done
                 && route.kind.is_empty()
@@ -1386,6 +1539,7 @@ impl LiveState {
         self.names
             .get(id)
             .or_else(|| self.agy_names.get(id))
+            .or_else(|| self.codex_names.get(id))
             .cloned()
             .unwrap_or_else(|| {
                 if id.is_empty() {
@@ -1400,6 +1554,7 @@ impl LiveState {
         self.child_labels
             .get(&(session.to_owned(), child.to_owned()))
             .or_else(|| self.agy_child_labels.get(child))
+            .or_else(|| self.codex_child_labels.get(child))
             .cloned()
             .filter(|label| !label.is_empty())
             .unwrap_or_else(|| fallback_child_label(child))

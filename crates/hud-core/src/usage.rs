@@ -690,11 +690,12 @@ impl UsageLedger {
             },
             generation_ms: generation,
             credits: raw.credits.as_finite_f64(),
-            local_source: raw.agy_local.as_bool().unwrap_or(false)
-                || raw
-                    .rid
-                    .as_str()
-                    .is_some_and(|rid| rid.starts_with(crate::agy::RID_PREFIX)),
+            local_source: raw.local_source.as_bool().unwrap_or(false)
+                || raw.agy_local.as_bool().unwrap_or(false)
+                || raw.rid.as_str().is_some_and(|rid| {
+                    rid.starts_with(crate::agy::RID_PREFIX)
+                        || rid.starts_with(crate::codex::RID_PREFIX)
+                }),
             ttft_exact: raw.ttft_exact.as_bool().unwrap_or(false),
             stop: raw.stop.as_str().unwrap_or("").into(),
             turn: raw.turn.as_i64(),
@@ -2403,6 +2404,8 @@ fn canonical_agent(agent: &str) -> String {
         "claudedesktop" => "Claude Desktop".into(),
         "claude" | "claudecode" => "Claude Code".into(),
         "codex" => "Codex".into(),
+        "codexdesktop" => crate::codex::AGENT_DESKTOP.into(),
+        "codexcli" => crate::codex::AGENT_CLI.into(),
         "antigravitydesktop" => crate::agy::AGENT_DESKTOP.into(),
         "antigravitycli" | "agycli" => crate::agy::AGENT_CLI.into(),
         _ => agent.into(),
@@ -2670,6 +2673,8 @@ struct RawUsageLine<'a> {
     #[serde(default, borrow)]
     rid: JsonScalar<'a>,
     #[serde(default, borrow)]
+    local_source: JsonScalar<'a>,
+    #[serde(default, borrow)]
     agy_local: JsonScalar<'a>,
     #[serde(default, borrow)]
     ttft_exact: JsonScalar<'a>,
@@ -2932,11 +2937,11 @@ fn build_history_record(
         stop: raw.stop.as_str().unwrap_or("").into(),
         turn: raw.turn.as_i64(),
         turn_start_ms: raw.turn_start_ms.as_i64(),
-        local_source: raw.agy_local.as_bool().unwrap_or(false)
-            || raw
-                .rid
-                .as_str()
-                .is_some_and(|rid| rid.starts_with(crate::agy::RID_PREFIX)),
+        local_source: raw.local_source.as_bool().unwrap_or(false)
+            || raw.agy_local.as_bool().unwrap_or(false)
+            || raw.rid.as_str().is_some_and(|rid| {
+                rid.starts_with(crate::agy::RID_PREFIX) || rid.starts_with(crate::codex::RID_PREFIX)
+            }),
     })
 }
 

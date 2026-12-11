@@ -1033,6 +1033,32 @@ pub fn query_with_extra_and_pricing_budget(
     today: NaiveDate,
     max_scan_bytes: u64,
 ) -> Result<RouteHistoryData, String> {
+    let extras: Vec<std::path::PathBuf> = extra_path.into_iter().map(Path::to_path_buf).collect();
+    query_with_extras_and_pricing_budget(
+        path,
+        &extras,
+        pricing,
+        session,
+        subagent,
+        limit,
+        scope,
+        today,
+        max_scan_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn query_with_extras_and_pricing_budget(
+    path: &Path,
+    extra_paths: &[std::path::PathBuf],
+    pricing: Option<&AgyPricing>,
+    session: &str,
+    subagent: Option<&str>,
+    limit: usize,
+    scope: HistoryScope,
+    today: NaiveDate,
+    max_scan_bytes: u64,
+) -> Result<RouteHistoryData, String> {
     let budget = max_scan_bytes.clamp(MIN_SCAN_BYTES, MAX_CONFIGURABLE_SCAN_BYTES);
     let end_day = today;
     let start_day = today - Duration::days(DAY_WINDOW - 1);
@@ -1045,46 +1071,42 @@ pub fn query_with_extra_and_pricing_budget(
         scope.family.clone()
     };
     let scan = cached_completed(path, &scan_family, subagent, start_day, end_day, budget)?;
-    let extra_scan = match extra_path.filter(|p| p.exists()) {
-        Some(extra) => Some(cached_completed(
-            extra,
-            &scan_family,
-            subagent,
-            start_day,
-            end_day,
-            budget,
-        )?),
-        None => None,
+    let mut extra_scans = Vec::new();
+    for extra in extra_paths {
+        if extra.exists() {
+            extra_scans.push(cached_completed(
+                extra,
+                &scan_family,
+                subagent,
+                start_day,
+                end_day,
+                budget,
+            )?);
+        }
+    }
+    let mut warnings = if extra_scans.iter().any(|s| !s.records.is_empty()) && !path.exists() {
+        Vec::new()
+    } else {
+        scan.warnings.clone()
     };
-    let mut warnings =
-        if extra_scan.as_ref().is_some_and(|s| !s.records.is_empty()) && !path.exists() {
-            Vec::new()
-        } else {
-            scan.warnings.clone()
-        };
-    let covered_start = [
-        scan.covered_start,
-        extra_scan.as_ref().and_then(|s| s.covered_start),
-    ]
-    .into_iter()
-    .flatten()
-    .min()
-    .map(|day| day.max(start_day));
-    let covered_end = [
-        scan.covered_end,
-        extra_scan.as_ref().and_then(|s| s.covered_end),
-    ]
-    .into_iter()
-    .flatten()
-    .max()
-    .map(|day| day.min(end_day));
+    let covered_start = std::iter::once(scan.covered_start)
+        .chain(extra_scans.iter().map(|s| s.covered_start))
+        .flatten()
+        .min()
+        .map(|day| day.max(start_day));
+    let covered_end = std::iter::once(scan.covered_end)
+        .chain(extra_scans.iter().map(|s| s.covered_end))
+        .flatten()
+        .max()
+        .map(|day| day.min(end_day));
     let (covered_start_date, covered_end_date) = match (covered_start, covered_end) {
         (Some(a), Some(b)) if a <= b => (Some(a.to_string()), Some(b.to_string())),
         _ => (None, None),
     };
-    let byte_limited = scan.byte_limited || extra_scan.as_ref().is_some_and(|s| s.byte_limited);
-    let malformed = scan.malformed + extra_scan.as_ref().map_or(0, |s| s.malformed);
-    let bytes_scanned = scan.bytes_scanned + extra_scan.as_ref().map_or(0, |s| s.bytes_scanned);
+    let byte_limited = scan.byte_limited || extra_scans.iter().any(|s| s.byte_limited);
+    let malformed = scan.malformed + extra_scans.iter().map(|s| s.malformed).sum::<u64>();
+    let bytes_scanned =
+        scan.bytes_scanned + extra_scans.iter().map(|s| s.bytes_scanned).sum::<u64>();
     if byte_limited {
         let budget_mb = budget / (1024 * 1024);
         let covered_note = match (&covered_start_date, &covered_end_date) {
@@ -1104,7 +1126,7 @@ pub fn query_with_extra_and_pricing_budget(
     for rec in scan
         .records
         .iter()
-        .chain(extra_scan.iter().flat_map(|s| s.records.iter()))
+        .chain(extra_scans.iter().flat_map(|s| s.records.iter()))
     {
         if seen_ids.insert(rec.identity.clone()) {
             completed.push(completed_row(rec.clone(), pricing));

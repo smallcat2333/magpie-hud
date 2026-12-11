@@ -1,4 +1,5 @@
 pub mod agy;
+pub mod codex;
 pub mod detail_view;
 pub mod details;
 pub mod health;

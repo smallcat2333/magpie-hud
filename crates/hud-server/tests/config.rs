@@ -13,6 +13,8 @@ fn valid() -> ServerConfig {
         agy_enabled: false,
         agy_desktop_dir: None,
         agy_cli_dir: None,
+        codex_enabled: false,
+        codex_dir: None,
     }
 }
 #[test]

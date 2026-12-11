@@ -3,7 +3,11 @@ use crate::{
     usage::{RouteSnapshot, UsageLedger},
 };
 use chrono::NaiveDate;
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(PartialEq, Eq)]
 struct SnapshotKey {
@@ -24,7 +28,7 @@ pub struct ReadUpdate {
 pub struct LogReader {
     pub ledger: UsageLedger,
     cursor: LogCursor,
-    extra_cursor: LogCursor,
+    extra_cursors: HashMap<PathBuf, LogCursor>,
     cached: Option<(SnapshotKey, Arc<RouteSnapshot>)>,
 }
 
@@ -33,7 +37,7 @@ impl LogReader {
         Self {
             ledger: UsageLedger::new(day),
             cursor: LogCursor::default(),
-            extra_cursor: LogCursor::default(),
+            extra_cursors: HashMap::new(),
             cached: None,
         }
     }
@@ -43,7 +47,7 @@ impl LogReader {
     }
 
     pub fn update(&mut self, path: &Path, host: &str, config_error: Option<String>) -> ReadUpdate {
-        self.update_with_extra(path, None, host, config_error)
+        self.update_with_extras(path, &[], host, config_error)
     }
 
     pub fn update_with_extra(
@@ -53,13 +57,26 @@ impl LogReader {
         host: &str,
         config_error: Option<String>,
     ) -> ReadUpdate {
+        let extras: Vec<PathBuf> = extra_path.into_iter().map(Path::to_path_buf).collect();
+        self.update_with_extras(path, &extras, host, config_error)
+    }
+
+    pub fn update_with_extras(
+        &mut self,
+        path: &Path,
+        extra_paths: &[PathBuf],
+        host: &str,
+        config_error: Option<String>,
+    ) -> ReadUpdate {
         let error = self.cursor.update(path, &mut self.ledger).err();
-        let extra_present = if let Some(extra) = extra_path {
-            let _ = self.extra_cursor.update(extra, &mut self.ledger);
-            !self.extra_cursor.missing
-        } else {
-            false
-        };
+        let mut extra_present = false;
+        for extra in extra_paths {
+            let cursor = self.extra_cursors.entry(extra.clone()).or_default();
+            let _ = cursor.update(extra, &mut self.ledger);
+            if !cursor.missing {
+                extra_present = true;
+            }
+        }
         self.finish_update(path, host, config_error, error, extra_present)
     }
 

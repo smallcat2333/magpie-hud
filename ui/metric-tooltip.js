@@ -212,6 +212,8 @@
     if (key === 'claude' || key === 'claudecode') return 'Claude Code';
     if (key === 'antigravitydesktop') return 'Antigravity Desktop';
     if (key === 'antigravitycli' || key === 'agycli') return 'Antigravity CLI';
+    if (key === 'codexdesktop') return 'Codex Desktop';
+    if (key === 'codexcli') return 'Codex CLI';
     if (key === 'codex') return 'Codex';
     const known = {
       kiro: 'Kiro', cursor: 'Cursor', windsurf: 'Windsurf', codeium: 'Windsurf',

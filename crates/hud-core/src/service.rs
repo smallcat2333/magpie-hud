@@ -1,4 +1,4 @@
-use crate::{agy, details, history, http, live, query, telemetry, usage};
+use crate::{agy, codex, details, history, http, live, query, telemetry, usage};
 use chrono::Local;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
@@ -130,6 +130,7 @@ pub struct ServiceConfig {
     pub include_unassociated: bool,
     pub history_scan_bytes: Option<u64>,
     pub agy: agy::AgyConfig,
+    pub codex: codex::CodexConfig,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -166,6 +167,8 @@ struct Core {
     cache_dir: PathBuf,
     agy_usage_path: Option<PathBuf>,
     agy_config: agy::AgyConfig,
+    codex_usage_path: Option<PathBuf>,
+    codex_config: codex::CodexConfig,
     agy_pricing: agy::AgyPricing,
     magpie_host: String,
     include_unassociated: bool,
@@ -216,6 +219,18 @@ impl Core {
                 config.cache_dir.join("agy-usage.jsonl")
             }
         });
+        let codex_usage_path = config.codex.has_sources().then(|| {
+            if config.cache_dir.as_os_str().is_empty() {
+                std::env::temp_dir().join(format!("magpie-hud-codex-{}.jsonl", std::process::id()))
+            } else {
+                config.cache_dir.join("codex-usage.jsonl")
+            }
+        });
+        let extra_paths: Vec<PathBuf> = agy_usage_path
+            .iter()
+            .chain(codex_usage_path.iter())
+            .cloned()
+            .collect();
         let agy_pricing = agy::AgyPricing::load_with_catalog(
             Some(&config.usage_path.with_file_name("settings.json")),
             (!config.cache_dir.as_os_str().is_empty())
@@ -225,12 +240,8 @@ impl Core {
                 .then(crate::paths::magpie_models_cache_path)
                 .as_deref(),
         );
-        let update = reader.update_with_extra(
-            &config.usage_path,
-            agy_usage_path.as_deref(),
-            &config.magpie_host,
-            None,
-        );
+        let update =
+            reader.update_with_extras(&config.usage_path, &extra_paths, &config.magpie_host, None);
         telemetry.local_costs = reader.ledger.local_cost_summary(&agy_pricing);
         telemetry.has_gateway_records = reader.ledger.has_gateway_records();
         let (log_error, missing) = (update.error, update.missing);
@@ -241,6 +252,8 @@ impl Core {
             cache_dir: config.cache_dir.clone(),
             agy_usage_path,
             agy_config: config.agy.clone(),
+            codex_usage_path,
+            codex_config: config.codex.clone(),
             agy_pricing,
             magpie_host: config.magpie_host.clone(),
             include_unassociated: config.include_unassociated,
@@ -271,6 +284,14 @@ impl Core {
         core.note_log(log_error, missing);
         core.refresh();
         core
+    }
+
+    fn extra_usage_paths(&self) -> Vec<PathBuf> {
+        self.agy_usage_path
+            .iter()
+            .chain(self.codex_usage_path.iter())
+            .cloned()
+            .collect()
     }
 
     fn refresh(&mut self) {
@@ -364,6 +385,7 @@ impl Service {
         service.spawn_logs();
         service.spawn_titles();
         service.spawn_agy();
+        service.spawn_codex();
         service
     }
 
@@ -474,17 +496,17 @@ impl Service {
             }
             "query_month_usage" => {
                 let args: MonthArgs = parse_args(args)?;
-                let (path, agy_path, include) = {
+                let (path, extra_paths, include) = {
                     let core = self.lock();
                     (
                         core.usage_path.clone(),
-                        core.agy_usage_path.clone(),
+                        core.extra_usage_paths(),
                         core.include_unassociated,
                     )
                 };
-                serde_json::to_value(query::month_usage_with_extra(
+                serde_json::to_value(query::month_usage_with_extras(
                     &path,
-                    agy_path.as_deref(),
+                    &extra_paths,
                     &args.month,
                     Local::now().date_naive(),
                     include,
@@ -497,19 +519,19 @@ impl Service {
 
             "query_usage_details" => {
                 let args: DetailArgs = parse_args(args)?;
-                let (path, agy_path, pricing, host, include) = {
+                let (path, extra_paths, pricing, host, include) = {
                     let core = self.lock();
                     (
                         core.usage_path.clone(),
-                        core.agy_usage_path.clone(),
+                        core.extra_usage_paths(),
                         core.agy_pricing.clone(),
                         core.magpie_host.clone(),
                         core.include_unassociated,
                     )
                 };
-                serde_json::to_value(details::query_mode_with_extra(
+                serde_json::to_value(details::query_mode_with_extras(
                     &path,
-                    agy_path.as_deref(),
+                    &extra_paths,
                     &pricing,
                     &host,
                     &args.start,
@@ -522,19 +544,19 @@ impl Service {
 
             "query_usage_details_overview" => {
                 let args: DetailArgs = parse_args(args)?;
-                let (path, agy_path, pricing, host, include) = {
+                let (path, extra_paths, pricing, host, include) = {
                     let core = self.lock();
                     (
                         core.usage_path.clone(),
-                        core.agy_usage_path.clone(),
+                        core.extra_usage_paths(),
                         core.agy_pricing.clone(),
                         core.magpie_host.clone(),
                         core.include_unassociated,
                     )
                 };
-                let data = details::query_mode_with_extra(
+                let data = details::query_mode_with_extras(
                     &path,
-                    agy_path.as_deref(),
+                    &extra_paths,
                     &pricing,
                     &host,
                     &args.start,
@@ -607,7 +629,7 @@ impl Service {
             }
             (
                 core.usage_path.clone(),
-                core.agy_usage_path.clone(),
+                core.extra_usage_paths(),
                 core.agy_pricing.clone(),
                 core.magpie_host.clone(),
                 core.include_unassociated,
@@ -616,15 +638,8 @@ impl Service {
                 len,
             )
         };
-        let fetched = query::fetch_day_with_extra(
-            &path,
-            agy_path.as_deref(),
-            &pricing,
-            &host,
-            day,
-            include,
-            true,
-        )?;
+        let fetched =
+            query::fetch_day_with_extras(&path, &agy_path, &pricing, &host, day, include, true)?;
         let mut core = self.lock();
         let view = query::assemble_day(day, today, &core.snapshot.earliest_date, fetched);
         if day < today {
@@ -723,7 +738,7 @@ impl Service {
             }
             (
                 core.usage_path.clone(),
-                core.agy_usage_path.clone(),
+                core.extra_usage_paths(),
                 core.agy_pricing.clone(),
                 core.magpie_host.clone(),
                 core.include_unassociated,
@@ -741,7 +756,7 @@ impl Service {
         for (idx, day) in missing_days {
             let fetched = query::fetch_day_with_options(
                 &path,
-                agy_path.as_deref(),
+                &agy_path,
                 &pricing,
                 &host,
                 day,
@@ -799,20 +814,20 @@ impl Service {
             .limit
             .unwrap_or(history::DEFAULT_LIMIT)
             .clamp(1, history::MAX_LIMIT);
-        let (path, agy_path, pricing, scope, today, scan_budget) = {
+        let (path, extra_paths, pricing, scope, today, scan_budget) = {
             let core = self.lock();
             (
                 core.usage_path.clone(),
-                core.agy_usage_path.clone(),
+                core.extra_usage_paths(),
                 core.agy_pricing.clone(),
                 core.live.history_scope(&args.session, subagent.as_deref()),
                 Local::now().date_naive(),
                 core.history_scan_bytes,
             )
         };
-        history::query_with_extra_and_pricing_budget(
+        history::query_with_extras_and_pricing_budget(
             &path,
-            agy_path.as_deref(),
+            &extra_paths,
             Some(&pricing),
             &args.session,
             subagent.as_deref(),
@@ -858,7 +873,7 @@ impl Service {
             let aliases = core.live.aliases.clone();
             let reader = use_ledger.then(|| Arc::clone(&core.reader));
             let path = core.usage_path.clone();
-            let agy_path = core.agy_usage_path.clone();
+            let extra_paths = core.extra_usage_paths();
             let include = core.include_unassociated;
             drop(core);
             let (ledger_revision, rows) = if let Some(reader) = reader {
@@ -872,7 +887,7 @@ impl Service {
                 )
             } else {
                 let paths: Vec<&std::path::Path> = std::iter::once(path.as_path())
-                    .chain(agy_path.as_deref())
+                    .chain(extra_paths.iter().map(PathBuf::as_path))
                     .collect();
                 let mut rows = usage::scan_detail_rows_many(&paths, day, day, include)?;
                 if let Some(session) = canonical.as_deref() {
@@ -902,12 +917,12 @@ impl Service {
         }
         let today = Local::now().date_naive();
         let day = query::parse_date(&args.date, today)?;
-        let (path, agy_path, pricing, host, reader, aliases, current) = {
+        let (path, extra_paths, pricing, host, reader, aliases, current) = {
             let core = self.lock();
             let current = day == today && core.snapshot.date == today.to_string();
             (
                 core.usage_path.clone(),
-                core.agy_usage_path.clone(),
+                core.extra_usage_paths(),
                 core.agy_pricing.clone(),
                 core.magpie_host.clone(),
                 Arc::clone(&core.reader),
@@ -923,7 +938,7 @@ impl Service {
                 .model_cost_rows(None, Some(source_key), &aliases)
         } else {
             let paths: Vec<&std::path::Path> = std::iter::once(path.as_path())
-                .chain(agy_path.as_deref())
+                .chain(extra_paths.iter().map(PathBuf::as_path))
                 .collect();
             usage::scan_detail_rows_many(&paths, day, day, self.include_unassociated())?
                 .into_iter()
@@ -1086,12 +1101,12 @@ impl Service {
     }
 
     fn refresh_log(&self, force_refresh: bool) {
-        let (reader, path, agy_path, pricing, host, prev_base) = {
+        let (reader, path, extra_paths, pricing, host, prev_base) = {
             let core = self.lock();
             (
                 Arc::clone(&core.reader),
                 core.usage_path.clone(),
-                core.agy_usage_path.clone(),
+                core.extra_usage_paths(),
                 core.agy_pricing.clone(),
                 core.magpie_host.clone(),
                 Arc::clone(&core.base),
@@ -1099,7 +1114,7 @@ impl Service {
         };
         let (update, local_costs_update) = {
             let mut guard = reader.lock().unwrap_or_else(|error| error.into_inner());
-            let update = guard.update_with_extra(&path, agy_path.as_deref(), &host, None);
+            let update = guard.update_with_extras(&path, &extra_paths, &host, None);
             let local_costs_update = if Arc::ptr_eq(&prev_base, &update.base) {
                 None
             } else {
@@ -1153,6 +1168,55 @@ impl Service {
                     core.live.agy_names = update.titles;
                     core.live.agy_child_labels = update.child_labels;
                     core.live.agy_running = update.running;
+                    if !background {
+                        core.refresh();
+                    }
+                }
+                if update.ledger_updated && !background {
+                    shared.refresh_log(false);
+                }
+                let interval = if power.is_background() {
+                    AGY_BACKGROUND_INTERVAL
+                } else {
+                    AGY_ACTIVE_INTERVAL
+                };
+                if !power.sleep_or_wake(interval) {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn spawn_codex(self: &Arc<Self>) {
+        let (codex_config, codex_path, cache_dir) = {
+            let core = self.lock();
+            (
+                core.codex_config.clone(),
+                core.codex_usage_path.clone(),
+                core.cache_dir.clone(),
+            )
+        };
+        let Some(ledger_path) = codex_path else {
+            return;
+        };
+        if !codex_config.has_sources() {
+            return;
+        }
+        let shared = self.clone_handle();
+        let power = Arc::clone(&self.power);
+        self.spawn(move || {
+            let mut collector = codex::CodexCollector::new(codex_config, ledger_path.clone());
+            if ledger_path.parent().is_some() && !cache_dir.as_os_str().is_empty() {
+                collector = collector.with_cursor_cache(cache_dir.join("codex-cursors-v1.json"));
+            }
+            while !power.is_stopped() {
+                let update = collector.poll();
+                let background = power.is_background();
+                if update.metadata_changed {
+                    let mut core = shared.lock();
+                    core.live.codex_names = update.titles;
+                    core.live.codex_child_labels = update.child_labels;
+                    core.live.codex_running = update.running;
                     if !background {
                         core.refresh();
                     }
@@ -1500,22 +1564,17 @@ fn usage_file_meta(
     u64,
 ) {
     let metadata = std::fs::metadata(&core.usage_path).ok();
-    let agy_meta = core
-        .agy_usage_path
-        .as_deref()
-        .and_then(|p| std::fs::metadata(p).ok());
     let created = metadata.as_ref().and_then(|meta| meta.created().ok());
-    let modified = match (
-        metadata.as_ref().and_then(|meta| meta.modified().ok()),
-        agy_meta.as_ref().and_then(|meta| meta.modified().ok()),
-    ) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    };
-    let len = metadata
-        .as_ref()
-        .map_or(0, std::fs::Metadata::len)
-        .saturating_add(agy_meta.as_ref().map_or(0, std::fs::Metadata::len));
+    let mut modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
+    let mut len = metadata.as_ref().map_or(0, std::fs::Metadata::len);
+    for extra in core.extra_usage_paths() {
+        if let Ok(extra_meta) = std::fs::metadata(&extra) {
+            if let Ok(m) = extra_meta.modified() {
+                modified = Some(modified.map_or(m, |cur| cur.max(m)));
+            }
+            len = len.saturating_add(extra_meta.len());
+        }
+    }
     (created, modified, len)
 }
 
@@ -1621,6 +1680,7 @@ mod tests {
             include_unassociated,
             history_scan_bytes: None,
             agy: agy::AgyConfig::disabled(),
+            codex: codex::CodexConfig::disabled(),
         }
     }
 
@@ -1839,6 +1899,7 @@ mod tests {
                 desktop_dir: Some(desktop),
                 cli_dir: Some(cli),
             },
+            codex: codex::CodexConfig::disabled(),
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2005,6 +2066,7 @@ mod tests {
             include_unassociated: false,
             history_scan_bytes: None,
             agy: agy::AgyConfig::disabled(),
+            codex: codex::CodexConfig::disabled(),
         });
         assert_eq!(service.power_mode(), PowerMode::Active);
 
@@ -2093,6 +2155,7 @@ mod tests {
                 desktop_dir: Some(desktop.clone()),
                 cli_dir: None,
             },
+            codex: codex::CodexConfig::disabled(),
         });
 
         // 切入后台后才产生新的 Antigravity 对话记录
@@ -2219,6 +2282,7 @@ mod tests {
             include_unassociated: false,
             history_scan_bytes: None,
             agy: crate::agy::AgyConfig::disabled(),
+            codex: crate::codex::CodexConfig::disabled(),
         });
         let value = service
             .query("query_date_stats", json!({"date": yesterday.to_string()}))
@@ -2418,6 +2482,7 @@ mod tests {
             include_unassociated: false,
             history_scan_bytes: None,
             agy: crate::agy::AgyConfig::disabled(),
+            codex: crate::codex::CodexConfig::disabled(),
         });
 
         let before = http_hits.load(Ordering::SeqCst);
@@ -2502,6 +2567,176 @@ mod tests {
         service.stop();
         stop_server.store(1, Ordering::SeqCst);
         let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_collects_local_codex_desktop_and_cli_sources() {
+        let dir = std::env::temp_dir().join(format!("hud-service-codex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let today = Local::now().date_naive();
+        let codex_home = dir.join("codex-home");
+        let day_dir = codex_home
+            .join("sessions")
+            .join(today.format("%Y").to_string())
+            .join(today.format("%m").to_string())
+            .join(today.format("%d").to_string());
+        std::fs::create_dir_all(&day_dir).unwrap();
+        let cache = dir.join("cache");
+        let magpie_usage = dir.join("magpie").join("usage.jsonl");
+        std::fs::create_dir_all(magpie_usage.parent().unwrap()).unwrap();
+        std::fs::write(&magpie_usage, "").unwrap();
+
+        let now = chrono::Utc::now();
+        let t0 = (now - chrono::Duration::seconds(30)).to_rfc3339();
+        let t1 = (now - chrono::Duration::seconds(28)).to_rfc3339();
+        let t2 = (now - chrono::Duration::seconds(24)).to_rfc3339();
+        let t3 = (now - chrono::Duration::seconds(10)).to_rfc3339();
+
+        let desktop_file = day_dir.join("rollout-desktop.jsonl");
+        let desktop_lines = [
+            json!({
+                "timestamp": t0,
+                "type": "session_meta",
+                "payload": {
+                    "id": "codex-d1",
+                    "cwd": "E:\\Project\\desktop-app",
+                    "originator": "Codex Desktop",
+                    "source": "vscode",
+                    "model_provider": "openai"
+                }
+            }),
+            json!({
+                "timestamp": t0,
+                "type": "event_msg",
+                "payload": { "type": "task_started", "turn_id": "turn-1" }
+            }),
+            json!({
+                "timestamp": t1,
+                "type": "turn_context",
+                "payload": { "turn_id": "turn-1", "model": "gpt-6.2-sol", "effort": "high" }
+            }),
+            json!({
+                "timestamp": t2,
+                "type": "token_usage_record",
+                "payload": {
+                    "thread_id": "codex-d1",
+                    "turn_id": "turn-1",
+                    "response_id": "resp-d1",
+                    "model": "gpt-6.2-sol",
+                    "usage": { "input_tokens": 12000, "cached_input_tokens": 9000, "output_tokens": 400 },
+                    "thread_token_usage": { "input_tokens": 12000, "cached_input_tokens": 9000, "output_tokens": 400 }
+                }
+            }),
+            json!({
+                "timestamp": t2,
+                "type": "event_msg",
+                "payload": { "type": "task_complete", "turn_id": "turn-1" }
+            }),
+            // 进行中的第二轮
+            json!({
+                "timestamp": t3,
+                "type": "event_msg",
+                "payload": { "type": "task_started", "turn_id": "turn-2" }
+            }),
+        ];
+        std::fs::write(
+            &desktop_file,
+            desktop_lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let cli_file = day_dir.join("rollout-cli.jsonl");
+        let cli_lines = [
+            json!({
+                "timestamp": t0,
+                "type": "session_meta",
+                "payload": {
+                    "id": "codex-c1",
+                    "cwd": "E:\\Project\\cli-tool",
+                    "originator": "codex_cli_rs",
+                    "source": "cli",
+                    "model_provider": "openai"
+                }
+            }),
+            json!({
+                "timestamp": t1,
+                "type": "turn_context",
+                "payload": { "turn_id": "c-turn-1", "model": "gpt-6.2-astra", "effort": "medium" }
+            }),
+            json!({
+                "timestamp": t2,
+                "type": "token_usage_record",
+                "payload": {
+                    "thread_id": "codex-c1",
+                    "turn_id": "c-turn-1",
+                    "response_id": "resp-c1",
+                    "model": "gpt-6.2-astra",
+                    "usage": { "input_tokens": 8000, "cached_input_tokens": 5000, "output_tokens": 200 },
+                    "thread_token_usage": { "input_tokens": 8000, "cached_input_tokens": 5000, "output_tokens": 200 }
+                }
+            }),
+        ];
+        std::fs::write(
+            &cli_file,
+            cli_lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let service = Service::start(ServiceConfig {
+            usage_path: magpie_usage,
+            magpie_host: "example.com:9".into(),
+            cache_dir: cache,
+            include_unassociated: false,
+            history_scan_bytes: None,
+            agy: agy::AgyConfig::disabled(),
+            codex: codex::CodexConfig {
+                enabled: true,
+                home_dir: Some(codex_home),
+            },
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let snapshot = loop {
+            let s = service.snapshot();
+            if s.daily.requests >= 2
+                && s.sessions.iter().any(|sess| {
+                    sess.id == "codex-d1" && sess.routes.iter().any(|c| c.state == "running")
+                })
+            {
+                break s;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待 Codex 本地直采快照超时: requests={}, sessions={}",
+                s.daily.requests,
+                s.sessions.len()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        assert!(snapshot
+            .agent_stats
+            .iter()
+            .any(|g| g.agent == codex::AGENT_DESKTOP));
+        assert!(snapshot
+            .agent_stats
+            .iter()
+            .any(|g| g.agent == codex::AGENT_CLI));
+        assert_eq!(snapshot.daily.tokens, 12000 + 400 + 8000 + 200);
+        assert_eq!(snapshot.daily.cache_read_tokens, 9000 + 5000);
+
+        service.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

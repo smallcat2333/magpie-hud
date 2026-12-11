@@ -284,6 +284,8 @@ pub(crate) fn start_source(app: AppHandle) {
                 &config.agy_desktop_dir,
                 &config.agy_cli_dir,
             );
+            let codex =
+                hud_core::codex::CodexConfig::resolve(config.codex_enabled, &config.codex_dir);
             let service = Service::start(ServiceConfig {
                 usage_path: config::usage_path(&config),
                 magpie_host: config.magpie_host.clone(),
@@ -291,6 +293,7 @@ pub(crate) fn start_source(app: AppHandle) {
                 include_unassociated: false,
                 history_scan_bytes: Some(config::history_scan_bytes(&config)),
                 agy,
+                codex,
             });
             let any_visible = {
                 let mut runtime = lock(&state);
