@@ -1,4 +1,5 @@
 pub mod agy;
+pub mod agy_quota;
 pub mod codex;
 pub mod detail_view;
 pub mod details;

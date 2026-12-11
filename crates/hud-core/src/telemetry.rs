@@ -78,6 +78,7 @@ pub struct SessionCost {
 #[derive(Default)]
 pub struct Telemetry {
     pub quotas: Vec<Quota>,
+    pub local_quotas: Vec<Quota>,
     pub quota_error: Option<String>,
     pub usage: Option<Usage>,
     pub cost_error: Option<String>,
@@ -129,8 +130,56 @@ impl Telemetry {
         changed
     }
 
+    pub fn update_local_quotas(&mut self, mut next: Vec<Quota>) -> bool {
+        for quota in &mut next {
+            if quota.error.is_none() {
+                continue;
+            }
+            let mut previous = self.local_quotas.iter().filter(|old| {
+                old.provider == quota.provider
+                    && old.user == quota.user
+                    && old.kind == quota.kind
+                    && old.name == quota.name
+            });
+            if let Some(old) = previous.next() {
+                if previous.next().is_none() {
+                    let error = quota.error.clone();
+                    *quota = old.clone();
+                    quota.error = error;
+                }
+            }
+        }
+        let changed = self.local_quotas != next;
+        self.local_quotas = next;
+        changed
+    }
+
+    pub fn mark_local_quotas_error(&mut self, error: String) -> bool {
+        if self.local_quotas.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for quota in &mut self.local_quotas {
+            if quota.error.as_deref() != Some(error.as_str()) {
+                quota.error = Some(error.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn apply(&self, view: &mut RouteSnapshot) {
         view.quotas = self.quotas.clone();
+        for local in &self.local_quotas {
+            let duplicate = view.quotas.iter().any(|existing| {
+                existing.provider.eq_ignore_ascii_case(&local.provider)
+                    && existing.user == local.user
+                    && existing.name == local.name
+            });
+            if !duplicate {
+                view.quotas.push(local.clone());
+            }
+        }
         view.quota_error = self.quota_error.clone();
         view.cost_error = self.cost_error.clone();
         let mut gateway_applied = false;
@@ -614,5 +663,58 @@ mod tests {
         assert_eq!(view.daily.unpriced_requests, 1);
         assert_eq!(view.daily.hourly[10].cost, Some(3.0));
         assert!(view.daily.hourly[10].cost_partial);
+    }
+
+    #[test]
+    fn telemetry_merges_gateway_and_local_quotas_without_overwrite() {
+        let mut telemetry = Telemetry::default();
+        let gw = Quota {
+            provider: "codex".into(),
+            name: "codex".into(),
+            user: "a@example.com".into(),
+            kind: "subscription".into(),
+            windows: vec![QuotaWindow {
+                name: "5 hours".into(),
+                remaining: Some(80.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let local = Quota {
+            provider: "antigravity/gemini".into(),
+            name: "Gemini 模型".into(),
+            user: String::new(),
+            kind: "plan".into(),
+            windows: vec![QuotaWindow {
+                name: "weekly".into(),
+                used: Some(69.9),
+                remaining: Some(30.1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(telemetry.update_local_quotas(vec![local.clone()]));
+        assert!(telemetry.update_quotas(vec![gw.clone()]));
+
+        let now = chrono::Local::now();
+        let mut view = UsageLedger::new(now.date_naive()).snapshot("h", "ready", None);
+        telemetry.apply(&mut view);
+        assert_eq!(view.quotas.len(), 2);
+        assert!(view.quotas.iter().any(|q| q.provider == "codex"));
+        assert!(view
+            .quotas
+            .iter()
+            .any(|q| q.provider == "antigravity/gemini" && q.error.is_none()));
+
+        assert!(telemetry.mark_local_quotas_error("agy timeout".into()));
+        let mut view_err = UsageLedger::new(now.date_naive()).snapshot("h", "ready", None);
+        telemetry.apply(&mut view_err);
+        let agy_q = view_err
+            .quotas
+            .iter()
+            .find(|q| q.provider == "antigravity/gemini")
+            .unwrap();
+        assert_eq!(agy_q.windows[0].remaining, Some(30.1));
+        assert_eq!(agy_q.error.as_deref(), Some("agy timeout"));
     }
 }

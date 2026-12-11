@@ -1,4 +1,4 @@
-use crate::{agy, codex, details, history, http, live, query, telemetry, usage};
+use crate::{agy, agy_quota, codex, details, history, http, live, query, telemetry, usage};
 use chrono::Local;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
@@ -120,6 +120,103 @@ impl PowerSignal {
 enum LogSignal {
     Fs(notify::Result<notify::Event>),
     Wake,
+}
+
+#[derive(Default)]
+struct AgyQuotaState {
+    active_running: bool,
+    dirty: bool,
+    stop: bool,
+    generation: u64,
+}
+
+struct AgyQuotaSignal {
+    state: Mutex<AgyQuotaState>,
+    condvar: Condvar,
+}
+
+impl AgyQuotaSignal {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(AgyQuotaState::default()),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn set_running(&self, running: bool) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = guard.active_running != running;
+        guard.active_running = running;
+        if running {
+            guard.dirty = true;
+        }
+        if changed || running {
+            guard.generation = guard.generation.wrapping_add(1);
+            self.condvar.notify_all();
+        }
+    }
+
+    fn mark_dirty(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.dirty = true;
+        guard.generation = guard.generation.wrapping_add(1);
+        self.condvar.notify_all();
+    }
+
+    fn notify(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        self.condvar.notify_all();
+    }
+
+    fn stop(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stop = true;
+        guard.generation = guard.generation.wrapping_add(1);
+        self.condvar.notify_all();
+    }
+
+    fn take_work_flags(&self) -> (bool, bool, bool) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.active_running, guard.dirty, guard.stop)
+    }
+
+    fn clear_dirty(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.dirty = false;
+    }
+
+    /// 阻塞直到出现活跃 Antigravity 会话 / 账本更新 / 停止信号。
+    fn wait_for_activity(&self, power: &PowerSignal) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.stop && !power.is_stopped() && !guard.active_running && !guard.dirty {
+            guard = self.condvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        !guard.stop && !power.is_stopped()
+    }
+
+    /// 冷却等待：遇到停止或切入 Background 时立即提前返回。
+    fn sleep_cooldown(&self, power: &PowerSignal, wait: Duration) -> bool {
+        if wait.is_zero() {
+            return !power.is_stopped();
+        }
+        let deadline = Instant::now() + wait;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.stop && !power.is_stopped() {
+            if power.is_background() {
+                return true;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return true;
+            };
+            let (next, _) = self
+                .condvar
+                .wait_timeout(guard, left)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -358,6 +455,7 @@ impl Core {
 pub struct Service {
     inner: Mutex<Core>,
     power: Arc<PowerSignal>,
+    agy_quota_signal: Arc<AgyQuotaSignal>,
     rev_signal: Arc<(Mutex<u64>, Condvar)>,
     joins: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -376,6 +474,7 @@ impl Service {
         let service = Arc::new(Self {
             inner: Mutex::new(core),
             power: Arc::new(PowerSignal::new()),
+            agy_quota_signal: Arc::new(AgyQuotaSignal::new()),
             rev_signal,
             joins: Mutex::new(Vec::new()),
         });
@@ -385,6 +484,7 @@ impl Service {
         service.spawn_logs();
         service.spawn_titles();
         service.spawn_agy();
+        service.spawn_agy_quota();
         service.spawn_codex();
         service
     }
@@ -399,6 +499,7 @@ impl Service {
         if !self.power.set_background(background) {
             return;
         }
+        self.agy_quota_signal.notify();
         if !background {
             let (quota, log) = {
                 let mut core = self.lock();
@@ -588,6 +689,7 @@ impl Service {
 
     pub fn stop(&self) {
         self.power.stop();
+        self.agy_quota_signal.stop();
         {
             let (lock, cv) = &*self.rev_signal;
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1155,6 +1257,7 @@ impl Service {
         }
         let shared = self.clone_handle();
         let power = Arc::clone(&self.power);
+        let agy_quota_signal = Arc::clone(&self.agy_quota_signal);
         self.spawn(move || {
             let mut collector = agy::AgyCollector::new(agy_config, ledger_path.clone());
             if ledger_path.parent().is_some() && !cache_dir.as_os_str().is_empty() {
@@ -1164,6 +1267,7 @@ impl Service {
                 let update = collector.poll();
                 let background = power.is_background();
                 if update.metadata_changed {
+                    let has_running = !update.running.is_empty();
                     let mut core = shared.lock();
                     core.live.agy_names = update.titles;
                     core.live.agy_child_labels = update.child_labels;
@@ -1171,9 +1275,14 @@ impl Service {
                     if !background {
                         core.refresh();
                     }
+                    drop(core);
+                    agy_quota_signal.set_running(has_running);
                 }
-                if update.ledger_updated && !background {
-                    shared.refresh_log(false);
+                if update.ledger_updated {
+                    agy_quota_signal.mark_dirty();
+                    if !background {
+                        shared.refresh_log(false);
+                    }
                 }
                 let interval = if power.is_background() {
                     AGY_BACKGROUND_INTERVAL
@@ -1185,6 +1294,143 @@ impl Service {
                 }
             }
         });
+    }
+
+    fn spawn_agy_quota(self: &Arc<Self>) {
+        let (agy_config, cache_dir) = {
+            let core = self.lock();
+            (core.agy_config.clone(), core.cache_dir.clone())
+        };
+        if !agy_config.has_sources() {
+            return;
+        }
+        let cache_path =
+            (!cache_dir.as_os_str().is_empty()).then(|| cache_dir.join("agy-quota-v1.json"));
+        let mut initial_last_attempt: Option<Instant> = None;
+        let mut has_cached_quota = false;
+        if let Some(path) = cache_path.as_deref() {
+            if let Some(cached) = agy_quota::load_cached(path) {
+                has_cached_quota = !cached.quotas.is_empty();
+                let age_secs =
+                    agy_quota::now_unix_secs().saturating_sub(cached.fetched_at_unix_secs);
+                if age_secs < agy_quota::BASE_REFRESH_INTERVAL.as_secs() {
+                    initial_last_attempt =
+                        Instant::now().checked_sub(Duration::from_secs(age_secs));
+                }
+                let mut core = self.lock();
+                if core.telemetry.update_local_quotas(cached.quotas) {
+                    core.refresh();
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            let _ = (initial_last_attempt, has_cached_quota);
+        }
+        #[cfg(not(test))]
+        {
+            let shared = self.clone_handle();
+            let power = Arc::clone(&self.power);
+            let signal = Arc::clone(&self.agy_quota_signal);
+            self.spawn(move || {
+                let mut last_attempt: Option<Instant> = initial_last_attempt;
+                let mut consecutive_failures: u32 = 0;
+                let mut not_installed = false;
+                let mut attempt_seq: u64 = 0;
+                let mut has_any_quota = has_cached_quota;
+                let mut startup_probe_done = false;
+
+                while !power.is_stopped() {
+                    if power.is_background() {
+                        if !power.wait_until_active() {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let (active_running, dirty, stop) = signal.take_work_flags();
+                    if stop {
+                        break;
+                    }
+                    let need_initial_probe = if !has_any_quota && !startup_probe_done {
+                        let core = shared.lock();
+                        core.snapshot.sessions.iter().any(|session| {
+                            session
+                                .routes
+                                .iter()
+                                .chain(session.subagents.iter())
+                                .any(|card| card.provider.eq_ignore_ascii_case(agy::PROVIDER))
+                        })
+                    } else {
+                        false
+                    };
+                    if !active_running && !dirty && !need_initial_probe {
+                        if !signal.wait_for_activity(&power) {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let required_wait = if not_installed {
+                        agy_quota::NOT_INSTALLED_BACKOFF
+                    } else {
+                        agy_quota::cooldown_for_attempt(consecutive_failures, attempt_seq)
+                    };
+                    if let Some(prev) = last_attempt {
+                        let elapsed = prev.elapsed();
+                        if elapsed < required_wait {
+                            if !signal.sleep_cooldown(&power, required_wait - elapsed) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+
+                    if power.is_background() || power.is_stopped() {
+                        continue;
+                    }
+                    let (still_running, still_dirty, stopped) = signal.take_work_flags();
+                    if stopped {
+                        break;
+                    }
+                    if !still_running && !still_dirty && !need_initial_probe {
+                        continue;
+                    }
+
+                    signal.clear_dirty();
+                    if need_initial_probe {
+                        startup_probe_done = true;
+                    }
+                    last_attempt = Some(Instant::now());
+                    attempt_seq = attempt_seq.wrapping_add(1);
+
+                    match agy_quota::fetch_agy_quotas() {
+                        Ok(quotas) => {
+                            consecutive_failures = 0;
+                            not_installed = false;
+                            has_any_quota = !quotas.is_empty();
+                            if let Some(path) = cache_path.as_deref() {
+                                agy_quota::save_cached(path, agy_quota::now_unix_secs(), &quotas);
+                            }
+                            let mut core = shared.lock();
+                            if core.telemetry.update_local_quotas(quotas) {
+                                core.refresh();
+                            }
+                        }
+                        Err(agy_quota::AgyQuotaError::NotInstalled) => {
+                            not_installed = true;
+                        }
+                        Err(agy_quota::AgyQuotaError::Failed(msg)) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            let mut core = shared.lock();
+                            if core.telemetry.mark_local_quotas_error(msg) {
+                                core.refresh();
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
 
     fn spawn_codex(self: &Arc<Self>) {
@@ -2738,5 +2984,42 @@ mod tests {
 
         service.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_quota_signal_wakes_on_activity_and_stops_cleanly() {
+        let power = Arc::new(PowerSignal::new());
+        let signal = Arc::new(AgyQuotaSignal::new());
+
+        assert_eq!(signal.take_work_flags(), (false, false, false));
+
+        // 后台触发活跃会话应立即唤醒等待中的线程
+        let power_bg = Arc::clone(&power);
+        let signal_bg = Arc::clone(&signal);
+        let waiter = std::thread::spawn(move || signal_bg.wait_for_activity(&power_bg));
+        std::thread::sleep(Duration::from_millis(20));
+        signal.set_running(true);
+        assert!(waiter.join().unwrap());
+        assert_eq!(signal.take_work_flags(), (true, true, false));
+
+        signal.clear_dirty();
+        assert_eq!(signal.take_work_flags(), (true, false, false));
+
+        // 切入 Background 时 sleep_cooldown 应提前返回
+        let power_bg2 = Arc::clone(&power);
+        let signal_bg2 = Arc::clone(&signal);
+        let sleeper = std::thread::spawn(move || {
+            signal_bg2.sleep_cooldown(&power_bg2, Duration::from_secs(30))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        power.set_background(true);
+        signal.notify();
+        assert!(sleeper.join().unwrap());
+
+        // 停止后 wait_for_activity 返回 false
+        signal.set_running(false);
+        signal.clear_dirty();
+        signal.stop();
+        assert!(!signal.wait_for_activity(&power));
     }
 }

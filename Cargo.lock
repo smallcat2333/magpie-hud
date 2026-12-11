@@ -2115,7 +2115,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "magpie-hud"
-version = "1.0.45"
+version = "1.0.47"
 dependencies = [
  "chrono",
  "keyring",
@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "magpie-hud-core"
-version = "1.0.45"
+version = "1.0.47"
 dependencies = [
  "chrono",
  "iana-time-zone",
@@ -2146,7 +2146,7 @@ dependencies = [
 
 [[package]]
 name = "magpie-hud-server"
-version = "1.0.45"
+version = "1.0.47"
 dependencies = [
  "async-stream",
  "axum",

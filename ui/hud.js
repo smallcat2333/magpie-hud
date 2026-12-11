@@ -1356,7 +1356,9 @@
       shown.add(quota);
       const read = quota.readAt || quota.asOf;
       if (read && !Number.isNaN(Date.parse(read))) readings.push(new Date(read));
-      const windows = quota.windows.length ? [...quota.windows].sort((a, b) => windowRank(a) - windowRank(b)) : [null];
+      const windows = quota.windows.length
+        ? (isLocalQuota(quota) ? [...quota.windows] : [...quota.windows].sort((a, b) => windowRank(a) - windowRank(b)))
+        : [null];
       entries.push({ key: uniqueKey(key), card, models, quota, windows });
     };
     for (const [key, { card, models }] of accounts) {
@@ -1426,10 +1428,12 @@
       list.append(empty);
     } else if (entries.length && empty) empty.remove();
 
-    const quotaFailed = Boolean(snapshot.quotaError);
+    const hasGatewayEntry = entries.some(entry => !isLocalQuota(entry.quota));
+    const quotaFailed = Boolean(snapshot.quotaError) && (hasGatewayEntry || !entries.length);
+    const listError = quotaFailed ? snapshot.quotaError : '';
     const staleRows = [...quotaViews.values()].filter(view => view.item.dataset.stale === 'true').length;
     list.title = [quotaFailed ? '旧读数' : staleRows ? `${staleRows} 个账号读数失败` : '',
-      snapshot.quotaError || (readings.length ? `最近读数 ${new Date(Math.min(...readings)).toLocaleString('zh-CN')}` : '暂无额度读数')].filter(Boolean).join('\n');
+      listError || (readings.length ? `最近读数 ${new Date(Math.min(...readings)).toLocaleString('zh-CN')}` : '暂无额度读数')].filter(Boolean).join('\n');
     const freshness = byId('quota-freshness');
     freshness.hidden = !quotaFailed;
     freshness.title = list.title;
@@ -1533,8 +1537,13 @@
     }
   }
 
+  function isLocalQuota(quota) {
+    return /^antigravity(?:\/|$)/i.test(String(quota?.provider || ''));
+  }
+
   function quotaIcon(provider) {
     const raw = String(provider || '').trim();
+    if (/^antigravity(?:\/|$)/i.test(raw)) return 'antigravity-color';
     const leaf = raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw;
     const resolve = value => {
       const name = value.toLowerCase().replace(/[-_\s]/g, '');
@@ -1591,7 +1600,12 @@
     const icon = view.icon.cloneNode(true);
     icon.className = 'quota-tooltip-icon';
     icon.setAttribute('aria-hidden', 'true');
-    identity.append(icon, node('strong', '', window.hudRedact.scrub(quota.name || quota.provider)), node('span', 'quota-tooltip-account', maskAccount(card.account)));
+    const titleText = window.hudRedact.scrub(quota.name || quota.provider);
+    const accountText = isLocalQuota(quota) && !quota.user ? 'Antigravity 当前账号' : maskAccount(card.account);
+    identity.append(icon, node('strong', '', titleText));
+    if (accountText && accountText !== titleText) {
+      identity.append(node('span', 'quota-tooltip-account', accountText));
+    }
     const count = quota.windows.length;
     header.append(identity, node('span', 'quota-tooltip-count', `${count} 个窗口`));
     const content = [header];
@@ -1638,7 +1652,7 @@
     if (count) content.push(list);
     else if (!quota.balance) content.push(node('p', 'quota-tooltip-context', '未提供额度窗口'));
     if (quota.balance) content.push(node('p', 'quota-tooltip-balance', `余额 ${quota.balance}`));
-    const error = snapshot.quotaError || quota.error;
+    const error = isLocalQuota(quota) ? quota.error : (snapshot.quotaError || quota.error);
     if (error) content.push(node('p', 'quota-tooltip-error', `旧读数 · ${error}`));
     const read = quota.readAt || quota.asOf;
     if (read) {
@@ -1787,8 +1801,14 @@
     view.image.hidden = !family;
     view.fallback.hidden = Boolean(family);
     view.image.alt = window.hudRedact.scrub(quota.name || quota.provider);
-    view.account.textContent = !quota.user && quota.kind === 'plan' ? window.hudRedact.scrub(quota.name) || maskAccount(card.account) : shortAccount(maskAccount(card.account));
-    view.account.title = maskAccount(card.account);
+    const localPool = isLocalQuota(quota) && span && (span.family || span.pool) ? `${span.family || span.pool}` : '';
+    const displayAccount = localPool
+      ? `${window.hudRedact.scrub(quota.name) || 'Antigravity'} · ${localPool}`
+      : !quota.user && quota.kind === 'plan'
+        ? window.hudRedact.scrub(quota.name) || maskAccount(card.account)
+        : shortAccount(maskAccount(card.account));
+    view.account.textContent = localPool || displayAccount;
+    view.account.title = displayAccount;
     const { resetTime, credits, periodMs, calendarMonth } = quotaPeriod(span);
     view.monthEstimated = calendarMonth;
     view.periodMs = periodMs;
@@ -1835,8 +1855,9 @@
       return [details.name, details.status, details.quantity, details.remaining, details.reset].filter(Boolean).join('，');
     });
     const readTime = read && !Number.isNaN(Date.parse(read)) ? new Date(read).toLocaleString('zh-CN', { hour12: false }) : read;
+    const quotaError = isLocalQuota(quota) ? quota.error : (snapshot.quotaError || quota.error);
     const description = [window.hudRedact.scrub(quota.name || quota.provider), maskAccount(card.account), [...models].join(' · '), ...windows,
-      quota.balance ? `余额 ${quota.balance}` : '', readTime ? `读数 ${readTime}` : '', snapshot.quotaError || quota.error || ''].filter(Boolean).join('，');
+      quota.balance ? `余额 ${quota.balance}` : '', readTime ? `读数 ${readTime}` : '', quotaError || ''].filter(Boolean).join('，');
 
     [view.item, view.icon, view.account, view.reset, view.track, view.marker, view.value, view.label].forEach(element => element.removeAttribute('title'));
     view.item.title = '';
