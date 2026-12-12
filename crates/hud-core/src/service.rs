@@ -996,7 +996,7 @@ impl Service {
                     rows.retain(|row| row.session == session);
                 }
                 if let Some(source) = source.as_deref() {
-                    rows.retain(|row| row.source_key == source);
+                    rows.retain(|row| crate::harness::matches(source, &row.agent, &row.source_key));
                 }
                 (0, rows)
             };
@@ -1044,7 +1044,7 @@ impl Service {
                 .collect();
             usage::scan_detail_rows_many(&paths, day, day, self.include_unassociated())?
                 .into_iter()
-                .filter(|row| row.source_key == source_key)
+                .filter(|row| crate::harness::matches(source_key, &row.agent, &row.source_key))
                 .collect()
         };
         Ok(details::hourly_costs_with_pricing(
@@ -1306,10 +1306,13 @@ impl Service {
         }
         let cache_path =
             (!cache_dir.as_os_str().is_empty()).then(|| cache_dir.join("agy-quota-v1.json"));
+        let mut history =
+            crate::quota_history::History::load(&cache_dir, "agy-quota-history-v1.json");
         let mut initial_last_attempt: Option<Instant> = None;
         let mut has_cached_quota = false;
         if let Some(path) = cache_path.as_deref() {
-            if let Some(cached) = agy_quota::load_cached(path) {
+            if let Some(mut cached) = agy_quota::load_cached(path) {
+                history.update("agy", &mut cached.quotas);
                 has_cached_quota = !cached.quotas.is_empty();
                 let age_secs =
                     agy_quota::now_unix_secs().saturating_sub(cached.fetched_at_unix_secs);
@@ -1405,13 +1408,14 @@ impl Service {
                     attempt_seq = attempt_seq.wrapping_add(1);
 
                     match agy_quota::fetch_agy_quotas() {
-                        Ok(quotas) => {
+                        Ok(mut quotas) => {
                             consecutive_failures = 0;
                             not_installed = false;
                             has_any_quota = !quotas.is_empty();
                             if let Some(path) = cache_path.as_deref() {
                                 agy_quota::save_cached(path, agy_quota::now_unix_secs(), &quotas);
                             }
+                            history.update("agy", &mut quotas);
                             let mut core = shared.lock();
                             if core.telemetry.update_local_quotas(quotas) {
                                 core.refresh();
@@ -1453,7 +1457,7 @@ impl Service {
         self.spawn(move || {
             let mut collector = codex::CodexCollector::new(codex_config, ledger_path.clone());
             if ledger_path.parent().is_some() && !cache_dir.as_os_str().is_empty() {
-                collector = collector.with_cursor_cache(cache_dir.join("codex-cursors-v1.json"));
+                collector = collector.with_cursor_cache(cache_dir.join(codex::cursor_cache_name()));
             }
             while !power.is_stopped() {
                 let update = collector.poll();
@@ -1463,6 +1467,7 @@ impl Service {
                     core.live.codex_names = update.titles;
                     core.live.codex_child_labels = update.child_labels;
                     core.live.codex_running = update.running;
+                    core.telemetry.codex_quota = update.quota;
                     if !background {
                         core.refresh();
                     }
@@ -1615,7 +1620,10 @@ impl Service {
     ) -> impl FnOnce() + Send + 'static {
         let shared = self.clone_handle();
         let power = Arc::clone(&self.power);
+        let dir = self.lock().cache_dir.clone();
         move || {
+            let mut history =
+                crate::quota_history::History::load(&dir, "gateway-quota-history-v1.json");
             let agent = http::client(Duration::from_secs(5));
             while !power.is_stopped() {
                 if power.is_background() {
@@ -1625,11 +1633,14 @@ impl Service {
                     while quota_receiver.try_recv().is_ok() {}
                 }
                 let started = Instant::now();
-                let quotas = http::read_json::<telemetry::Quotas>(
+                let mut quotas = http::read_json::<telemetry::Quotas>(
                     &agent,
                     &format!("{base}/v1/magpie/quotas?kept=1"),
                     true,
                 );
+                if let Ok(quotas) = &mut quotas {
+                    history.update(&base, &mut quotas.data);
+                }
                 {
                     let mut core = shared.lock();
                     let changed = match quotas {
@@ -2877,6 +2888,18 @@ mod tests {
             json!({
                 "timestamp": t2,
                 "type": "event_msg",
+                "payload": {
+                    "type": "token_count", "info": null,
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "primary": {"used_percent": 28, "window_minutes": 10080, "resets_at": now.timestamp() + 3600},
+                        "secondary": null
+                    }
+                }
+            }),
+            json!({
+                "timestamp": t2,
+                "type": "event_msg",
                 "payload": { "type": "task_complete", "turn_id": "turn-1" }
             }),
             // 进行中的第二轮
@@ -2980,6 +3003,19 @@ mod tests {
             .iter()
             .any(|g| g.agent == codex::AGENT_CLI));
         assert_eq!(snapshot.daily.tokens, 12000 + 400 + 8000 + 200);
+        let quota = snapshot
+            .quotas
+            .iter()
+            .find(|q| q.user == "ChatGPT")
+            .unwrap();
+        assert_eq!(quota.windows[0].used, Some(28.0));
+        assert!(quota.windows[0].resets_at.is_some());
+        assert!(snapshot.sessions.iter().any(|s| {
+            s.agent == "ChatGPT"
+                && s.routes
+                    .iter()
+                    .any(|r| r.provider == quota.provider && r.account == quota.user)
+        }));
         assert_eq!(snapshot.daily.cache_read_tokens, 9000 + 5000);
 
         service.stop();

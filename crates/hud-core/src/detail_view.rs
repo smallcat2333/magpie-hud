@@ -31,6 +31,7 @@ const GROUPS: &[&str] = &[
     "accountKey",
     "effort",
     "agent",
+    "harness",
     "sourceKey",
     "date",
 ];
@@ -518,7 +519,7 @@ impl Dataset {
             "provider" => row.provider.as_str(),
             "accountKey" => self.account_keys[idx as usize].as_str(),
             "effort" => row.effort.as_str(),
-            "agent" => row.agent.as_str(),
+            "agent" | "harness" => row.agent.as_str(),
             "sourceKey" => row.source_key.as_str(),
             "date" => row.date.as_str(),
             _ => "",
@@ -530,7 +531,7 @@ impl Dataset {
             .iter()
             .enumerate()
             .filter(|(i, row)| {
-                filters_match(filters, row, &self.account_keys[*i])
+                filters.matches(row, &self.account_keys[*i])
                     && cycle.is_none_or(|cycle| cycle_match(cycle, row))
             })
             .map(|(i, _)| i as u32)
@@ -703,21 +704,6 @@ fn account_key(provider: &str, account: &str) -> String {
     serde_json::to_string(&(provider, account)).unwrap_or_else(|_| "[]".into())
 }
 
-fn filters_match(filters: &DetailFilters, row: &UsageDetailRow, account_key: &str) -> bool {
-    (filters.source_keys.is_empty() || filters.source_keys.iter().any(|key| key == &row.source_key))
-        && (filters.models.is_empty() || filters.models.iter().any(|model| model == &row.model))
-        && (filters.providers.is_empty()
-            || filters
-                .providers
-                .iter()
-                .any(|provider| provider == &row.provider))
-        && (filters.account_keys.is_empty()
-            || filters.account_keys.iter().any(|key| key == account_key))
-        && (filters.efforts.is_empty()
-            || filters.efforts.iter().any(|effort| effort == &row.effort))
-        && (filters.session.is_empty() || filters.session == row.session)
-}
-
 fn cycle_match(cycle: &CycleFilter, row: &UsageDetailRow) -> bool {
     row.provider == cycle.provider
         && row.account == cycle.account
@@ -751,7 +737,7 @@ fn normalize(request: &mut ViewRequest) -> Result<(), String> {
         "分组",
         &request.group,
         GROUPS,
-        " model、provider、accountKey、effort、agent、sourceKey 或 date",
+        " model、provider、accountKey、effort、harness、agent、sourceKey 或 date",
     )?;
     known(
         "指标",
@@ -777,7 +763,7 @@ fn normalize(request: &mut ViewRequest) -> Result<(), String> {
                 "下钻字段",
                 &drill.field,
                 GROUPS,
-                " model、provider、accountKey、effort、agent、sourceKey 或 date",
+                " model、provider、accountKey、effort、harness、agent、sourceKey 或 date",
             )?;
         }
         if !drill.grain.is_empty() {

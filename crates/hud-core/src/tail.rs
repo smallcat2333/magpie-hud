@@ -467,6 +467,11 @@ pub fn scan_range_into(
     Ok(false)
 }
 
+pub(crate) enum CursorUpdate {
+    Read { changed: bool },
+    Replaced,
+}
+
 #[derive(Default)]
 pub struct LogCursor {
     offset: u64,
@@ -490,6 +495,24 @@ impl LogCursor {
         ledger: &mut UsageLedger,
         day: NaiveDate,
     ) -> Result<bool, String> {
+        loop {
+            match self.read_for_day(path, ledger, day)? {
+                CursorUpdate::Read { changed } => return Ok(changed),
+                CursorUpdate::Replaced => {
+                    ledger.reset();
+                    *self = Self::default();
+                }
+            }
+        }
+    }
+
+    // 账本可能由多个游标共享，文件被替换时由调用方一并重置它们。
+    pub(crate) fn read_for_day(
+        &mut self,
+        path: &Path,
+        ledger: &mut UsageLedger,
+        day: NaiveDate,
+    ) -> Result<CursorUpdate, String> {
         let day_changed = self.day != Some(day);
         if day_changed {
             ledger.change_day(day);
@@ -512,7 +535,7 @@ impl LogCursor {
                             .is_ok_and(|age| age > std::time::Duration::from_secs(2))
                     })
                 {
-                    return Ok(false);
+                    return Ok(CursorUpdate::Read { changed: false });
                 }
             }
         }
@@ -522,7 +545,7 @@ impl LogCursor {
                 let changed = !self.missing || day_changed;
                 self.missing = true;
                 self.modified = None;
-                return Ok(changed);
+                return Ok(CursorUpdate::Read { changed });
             }
             Err(error) => return Err(format!("无法读取日志：{error}")),
         };
@@ -539,13 +562,9 @@ impl LogCursor {
             replaced = file.read_exact(slice).is_err() || slice != self.anchor.as_slice();
         }
         if replaced {
-            ledger.reset();
-            self.offset = 0;
-            self.pending.clear();
-            self.anchor.clear();
-            self.skipping_long_line = false;
+            return Ok(CursorUpdate::Replaced);
         }
-        let changed = replaced || day_changed || self.missing || length != self.offset;
+        let changed = day_changed || self.missing || length != self.offset;
         self.missing = false;
         self.created = created;
         self.modified = modified;
@@ -597,7 +616,7 @@ impl LogCursor {
             file.read_exact(&mut self.anchor)
                 .map_err(|e| e.to_string())?;
         }
-        Ok(changed)
+        Ok(CursorUpdate::Read { changed })
     }
 
     fn feed(&mut self, bytes: &[u8], ledger: &mut UsageLedger) {

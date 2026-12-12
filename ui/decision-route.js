@@ -5,6 +5,7 @@
   const heading = document.getElementById('decision-session');
   const status = document.getElementById('decision-status');
   const content = document.getElementById('decision-content');
+  const toggle = root.querySelector('.decision-heading');
   const routes = document.getElementById('routes');
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
   const isSuspended = () => Boolean(document.hidden || window.HudData?.suspended);
@@ -13,7 +14,7 @@
   const sources = { classified: '本轮判定', held: '沿用轮初', missing: '轮初判定缺失', revised: '重新判定', unknown: '判定来源未记录' };
   const strategies = { order: '按顺序', rotate: '轮换', usage: '按用量' };
   const waits = { slot: '等待并发空位', rpm: '等待速率额度', retry: '等待路由切换', first_response: '首字状态未确认', unknown: '阶段未记录' };
-  const known = new Map(), retained = new Map(), turns = new Map();
+  const turns = new Map();
   let current = null, latest = new Map(), pending = null, startedAt = 0, timer = 0;
   let hoverScope = null, focusScope = null, restoreTimer = 0;
   let geometry = '', frame = 0, detailAnchor = null, detailTimer = 0, wireTimer = 0;
@@ -30,7 +31,6 @@
   };
   const active = view => view && view.active !== false && ['running', 'waiting'].includes(view.state);
   const ended = view => ['success', 'failed', 'cancelled'].includes(view.state);
-  const scopeKey = view => JSON.stringify([view.session, view.subagentId || null]);
 
   function lastOf(list) {
     return list && list.length ? list[list.length - 1] : undefined;
@@ -274,7 +274,6 @@
       if (siblings[index] !== item) content.insertBefore(item, siblings[index] || (wireLayer.parentNode === content ? wireLayer : null));
     }
     existing.forEach(item => { if (detailAnchor === item) closeDetail(); item.remove(); });
-    content.querySelector('.decision-empty')?.remove();
     if (wireLayer.parentNode !== content) content.append(wireLayer);
     drawWires(view);
   }
@@ -285,7 +284,7 @@
     return session ? { session, subagent: card.dataset.subagentId || null, label: card.dataset.historyLabel || '未命名会话' } : null;
   }
   function previewDecision(scope) {
-    const matched = [...known.values()].filter(item => item.session === scope.session && (item.subagentId || null) === scope.subagent)
+    const matched = [...latest.values()].filter(item => item.session === scope.session && (item.subagentId || null) === scope.subagent)
       .sort((a, b) => (a.startedMs || 0) - (b.startedMs || 0) || a.id.localeCompare(b.id));
     return lastOf(matched);
   }
@@ -300,6 +299,13 @@
   routes.addEventListener('focusin', event => { focusScope = previewScope(event.target.closest('.route-card')); render(); });
   routes.addEventListener('focusout', event => { focusScope = previewScope(event.relatedTarget?.closest('.route-card')); render(); });
 
+  toggle.addEventListener('click', () => {
+    const collapsed = root.classList.toggle('collapsed');
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    content.hidden = collapsed;
+    render();
+  });
+
   function render() {
     frame = 0;
     if (isSuspended()) {
@@ -307,12 +313,16 @@
       wireTimer = 0;
       return;
     }
-    const scope = hoverScope || focusScope, view = scope ? previewDecision(scope) : current;
+    // 收起后鼠标会落到下层卡片上，保留当前范围的展开入口。
+    const scope = content.hidden ? null : hoverScope || focusScope;
+    const view = scope ? previewDecision(scope) : current;
     root.dataset.preview = String(Boolean(scope)); root.dataset.state = view?.state || 'unknown';
-    heading.textContent = view ? [view.label || '未命名会话', view.subagent].filter(Boolean).join(' · ') : scope?.label || '当前范围';
-    status.textContent = view ? active(view) ? waits[view.waitReason] || states[view.state] : states[view.state] || states.unknown : scope ? '未记录判定' : '等待判定';
-    if (!view) {
-      closeDetail(); content.replaceChildren(node('span', 'decision-empty', scope ? '此会话暂无可用的判定记录' : '暂无活跃会话的判定记录'));
+    root.hidden = !view;
+    heading.textContent = view ? [view.label || '未命名会话', view.subagent].filter(Boolean).join(' · ') : '';
+    status.textContent = view ? active(view) ? waits[view.waitReason] || states[view.state] : states[view.state] || states.unknown : '';
+    if (!view || content.hidden) {
+      closeDetail();
+      if (content.childElementCount) content.replaceChildren();
       clearTimeout(wireTimer);
       geometry = ''; return;
     }
@@ -362,15 +372,6 @@
   }
   function update(decisions, sessions, allSelected) {
     decisions = userDecisions(decisions);
-    const incoming = new Set(decisions.filter(Boolean).map(item => item.id));
-    for (const [id, item] of known) if (!incoming.has(id) && !ended(item)) known.set(id, { ...item, active: false, state: 'unknown' });
-    for (const item of decisions) {
-      if (!item?.id) continue;
-      known.delete(item.id); known.set(item.id, item);
-      retained.delete(scopeKey(item)); retained.set(scopeKey(item), item.id);
-    }
-    while (known.size > 128) known.delete(known.keys().next().value);
-    while (retained.size > 32) retained.delete(retained.keys().next().value);
     const allowed = new Set(sessions.map(session => session.id));
     const eligible = decisions.filter(item => item?.id && (allSelected || allowed.has(item.session)));
     latest = new Map(eligible.map(item => [item.id, item]));
@@ -378,12 +379,9 @@
     const fallbackSorted = [...eligible].sort((a, b) =>
       (a.startedMs || 0) - (b.startedMs || 0) || a.id.localeCompare(b.id));
     const candidate = lastOf(candidates) || lastOf(fallbackSorted);
-    if (current && !allSelected && !allowed.has(current.session)) { current = null; pending = null; clearTimeout(timer); }
-    if (current) current = known.get(current.id) || { ...current, state: ended(current) ? current.state : 'unknown', active: false };
-    if (!current) {
-      const fallback = [...retained.values()].reverse().map(id => known.get(id)).find(item => item && (allSelected || allowed.has(item.session)));
-      if (candidate || fallback) choose(candidate || fallback);
-    }
+    // 仅展示当前范围仍有记录的决策，空快照不能继续显示上一次的浮层。
+    current = latest.get(current?.id) || null;
+    if (!current && candidate) choose(candidate);
     if (candidate && candidate.id !== current?.id) {
       pending = candidate.id;
       if (performance.now() - startedAt >= 1000) choose(candidate); else schedule();

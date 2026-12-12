@@ -19,7 +19,8 @@ async fn large_details_cross_http_as_overview_and_bounded_pages() {
         use std::io::Write;
         let mut file = std::io::BufWriter::new(std::fs::File::create(&log).unwrap());
         for index in 0..20_000 {
-            writeln!(file, "{}", json!({"route_id": index, "t":now.to_rfc3339(), "session":"test-session", "agent":"claude", "model":model, "provider":"fixture", "providerAccount":"fixture", "status":200, "in":1,"out":2,"cache_read":0})).unwrap();
+            let harness = ["codeium", "Windsurf", "cursor"][index % 3];
+            writeln!(file, "{}", json!({"route_id": index, "t":now.to_rfc3339(), "session":"test-session", "agent":"claude", "harness":harness, "callerKeyId":format!("k{}", index%2), "model":model, "provider":"fixture", "providerAccount":"fixture", "status":200, "in":1,"out":2,"cache_read":0})).unwrap();
         }
     }
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -86,6 +87,31 @@ async fn large_details_cross_http_as_overview_and_bounded_pages() {
     assert_eq!(page["totalEntries"], 20_000);
     assert_eq!(page["page"], 1);
     let response = api
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/query/query_usage_details_view")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":{
+                        "datasetId":dataset_id,"view":"groups","mode":"groups","group":"harness",
+                        "filters":{"sourceKeys":["harness:Windsurf"]}
+                    }})
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let grouped: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(grouped["stats"]["calls"], 13_334);
+    assert_eq!(grouped["stats"]["tokens"], 40_002);
+    assert_eq!(grouped["totalEntries"], 1);
+    let response = api
         .oneshot(
             Request::builder()
                 .uri("/api/v1/capabilities")
@@ -103,6 +129,7 @@ async fn large_details_cross_http_as_overview_and_bounded_pages() {
         "capabilities must carry an Intl-compatible timezone identifier"
     );
     assert!(caps["serverNow"].as_str().is_some());
+    assert_eq!(caps["features"]["harnessFilter"], true);
     let service = app.service.clone();
     tokio::task::spawn_blocking(move || service.stop())
         .await

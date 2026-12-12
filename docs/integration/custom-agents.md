@@ -1,5 +1,15 @@
 # 自定义 Agent 接入
 
+## Harness 识别与汇总
+
+Harness 表示发起模型请求的客户端。建议网关在 `usage.jsonl`、实时 trace 和 concurrency 中发送相同的 `harness` 字符串和 `callerKeyId`，这样请求完成前后的统计归属一致。
+
+- 显式的 `harness` 优先，其次使用旧的 `agent`。两者都支持自定义名称。实时请求同时有并发记录和路由记录时，同一字段优先取并发记录里的非空值。
+- 缺少来源，或仅标记为 Codex、Antigravity 时，按顺序从 `clientName`、`client`、`originator`、`userAgent` 的字符串值中识别已知客户端。支持 `client_name` 和 `user_agent`，以及 `Cursor/2.0` 这样的产品版本。未知的 User-Agent 不会原样显示。模型、供应商和账号均不参与客户端推断。
+- 本机 Codex 采集支持会话元数据中的 `harness`、已知 `originator` 及原有桌面端和 CLI 分类。Antigravity 继续区分 Desktop 与 CLI。旧记录如果没有足够的客户端信息，无法还原更细的分类。
+
+为兼容现有客户端，快照和历史结果仍通过 `agent` 返回规范名称，`agentStats`、`agentDays` 保留各调用来源。查询模型或小时费用时，`sourceKey` 传 `harness:Windsurf` 可汇总所有 Windsurf 来源，传 JSON 字符串 `["Windsurf","key-a"]` 可限定单个调用来源。详情的 `filters.sourceKeys` 支持同样的值，多个条件取并集。分页详情支持按 `harness`（兼容 `agent`）或 `sourceKey` 分组。新版服务端在 capabilities 中声明 `features.harnessFilter`。
+
 ## 来源图标规则
 
 HUD 从应用内的 `ui/source-icons.json` 读取规则。以下是通用示例，可在本地加入自己的来源名称与图标：
@@ -17,7 +27,7 @@ HUD 从应用内的 `ui/source-icons.json` 读取规则。以下是通用示例�
 }
 ```
 
-`agents` 是来源名称的精确别名列表。比较时忽略大小写、空格、下划线和连字符，先匹配的规则生效。`icon` 和 `fallback` 只允许 `icons/文件名.svg`、`.png` 或 `.webp`，图标文件放在 `ui/icons/`；不支持网络地址或任意磁盘路径。规则优先于已有模型品牌映射，未知来源使用机器人图标，全部来源选项仍使用星号。规则和图标随 exe 打包，修改后需要重新构建；不是安装目录中的运行时外置配置。
+`agents` 的第一项是客户端的显示名和统计分组名，其余项为别名。匹配时忽略大小写、空格、下划线和连字符，先匹配的规则生效。例如 Codeium 和 Windsurf 统一归入 Windsurf。`icon` 和 `fallback` 只允许 `icons/文件名.svg`、`.png` 或 `.webp`，图标文件放在 `ui/icons/`。修改规则后需要重新构建桌面端和 HUD Server。
 
 公共仓库只包含通用图标与公开产品的匹配规则。自建 Agent 的专属图片、名称规则和部署信息应保留在自己的本地配置或私有构建中；发布前同时检查源码和打包资源。
 

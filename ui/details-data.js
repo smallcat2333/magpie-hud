@@ -68,7 +68,9 @@
     return rows.filter(r => {
       if (session && r.session !== session) return false;
       for (let i = 0; i < activeFilters.length; i++) {
-        if (!activeFilters[i][1].has(r[activeFilters[i][0]])) return false;
+        const [field, values] = activeFilters[i];
+        if (field === 'sourceKey' && values.has('harness:' + r.agent)) continue;
+        if (!values.has(r[field])) return false;
       }
       if (cycle && !(r.provider === cycle.provider && r.account === cycle.account && r.timestamp >= cycle.start && r.timestamp < cycle.end)) return false;
       return true;

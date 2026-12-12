@@ -4,10 +4,10 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark"><title>Magpie HUD · 用量详情</title>
   <link rel="icon" href="icons/magpie.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="details.css?v=1.0.47">
-  <script src="data-client.js?v=1.0.47" defer></script>
-  <script src="redact.js?v=1.0.47" defer></script>
-  <script src="details-data.js?v=1.0.47" defer></script><script src="details.js?v=1.0.47" defer></script>
+  <link rel="stylesheet" href="details.css?v=1.0.51">
+  <script src="data-client.js?v=1.0.51" defer></script>
+  <script src="redact.js?v=1.0.51" defer></script>
+  <script src="details-data.js?v=1.0.51" defer></script><script src="details.js?v=1.0.51" defer></script>
 </head>
 <body>
 <main>
@@ -24,7 +24,7 @@
   <nav id="metrics" class="metrics" aria-label="统计指标"></nav>
   <section class="analysis" aria-label="用量分析">
     <div class="toolbar"><div id="views" class="tabs" role="tablist" aria-label="分析方式"><button type="button" role="tab" data-view="trend">时间趋势</button><button type="button" role="tab" data-view="groups">分组对比</button><button type="button" role="tab" data-view="cycles">重置周期</button></div>
-      <label id="group-label">分组<select id="group"><option value="model">模型</option><option value="provider">供应商</option><option value="accountKey">供应商 / 账号</option><option value="effort">强度</option><option value="agent">Agent</option><option value="sourceKey">Agent / 来源</option><option value="date">日期</option></select></label>
+      <label id="group-label">分组<select id="group"><option value="model">模型</option><option value="provider">供应商</option><option value="accountKey">供应商 / 账号</option><option value="effort">强度</option><option value="agent">Harness</option><option value="sourceKey">Harness / 来源</option><option value="date">日期</option></select></label>
       <label id="grain-label">粒度<select id="grain"><option value="day">天</option><option value="hour">小时</option></select></label>
     </div>
     <div id="cycle-controls" hidden><label>账号与额度窗口<select id="cycle-window"></select></label><span id="cycle-message"></span></div>

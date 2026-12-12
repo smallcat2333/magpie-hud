@@ -1,0 +1,510 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>额度曲线预览 · Magpie HUD</title>
+<style>
+:root{color-scheme:dark;--bg:#111317;--surface:#191c21;--card:#1e2229;--edge:#333942;--soft:#282d35;--text:#eef1f6;--muted:#a2acba;--dim:#8793a4;--blue:#90c5ff;--mint:#84dbbe;--height:14px;font:14px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif;font-variant-numeric:tabular-nums;color:var(--text);background:var(--bg)}
+*{box-sizing:border-box}
+body,h1,h2,p,dl,dd{margin:0}
+body{background:radial-gradient(ellipse at 26% 25%,#1d253068,transparent 52%);min-height:100vh}
+button,input{color:inherit;font:inherit;cursor:pointer}
+button{padding:0;border:0;background:none;text-align:left}
+button:focus-visible,[tabindex]:focus-visible,input:focus-visible{outline:2px solid var(--blue);outline-offset:3px}
+svg,img{display:block;flex:none}
+main{width:min(1036px,100% - 64px);margin:auto;padding:clamp(24px,6vh,80px) 0 34px}
+header,.flex,.label,.title,.legend,.switch,.barlabel,.modes button,.height,.readout,.hint{display:flex;align-items:center}
+header,.label,.title,.barlabel,.height,.readout{justify-content:space-between}
+header{padding-bottom:21px;border-bottom:1px solid var(--edge);margin-bottom:28px;gap:12px}
+h1{font-size:19px;font-weight:600;gap:11px;letter-spacing:-.3px}
+h1 img{width:29px;height:29px}
+h1 i{height:16px;width:1px;background:#424854;margin:0 4px}
+h1 span{font-size:15px;font-weight:500;color:#c4cbd7;letter-spacing:.5px}
+.stamp{gap:14px;color:var(--muted);font-size:12px}
+.stamp span{display:flex;align-items:center;gap:7px}
+.stamp span:before{content:"";background:#9ba9bd;width:6px;height:6px;border-radius:50%}
+.scenarios{display:flex;gap:3px;padding:3px;background:#191d24;border:1px solid var(--edge);border-radius:9px}
+.scenarios button{font-size:12px;color:#aab4c2;padding:5px 13px;text-align:center;white-space:nowrap;border-radius:6px}
+.scenarios button:hover{color:var(--text)}
+.scenarios button[aria-pressed=true]{color:#c8e3ff;background:#283b52;box-shadow:inset 0 0 0 1px #476481}
+.workspace{display:grid;grid-template-columns:440px minmax(0,1fr);gap:40px;align-items:start}
+.stage{background:radial-gradient(circle at 50% 35%,#38465945,transparent 76%),radial-gradient(#3439458a .8px,transparent .9px) 0 0 / 14px 14px,#171a20;box-shadow:inset 0 0 0 1px #2c323c;border-radius:16px;padding:23px 24px 24px}
+.label{color:var(--muted);font-size:12px;margin-bottom:14px}
+.label b{font-weight:500;color:#dde4ee;font-size:13px}
+.switch{gap:10px;margin-bottom:16px}
+.switch button{flex:1;min-width:0;display:grid;grid-template-columns:20px minmax(0,1fr);align-items:center;gap:9px;padding:10px 11px;border-radius:9px;background:#20242b;border:1px solid #373e49;font-size:12px}
+.switch button:hover,.modes button:hover{background:#242b34}
+.switch button[aria-pressed=true]{background:#223044;border-color:#6387ae}
+.switch img{width:20px;height:20px}
+.switch .flex{justify-content:space-between;gap:6px}
+.switch small{font-size:11px;color:#bcc5d2}
+.smallTrack{display:flex;align-items:center;gap:9px;margin-top:4px;line-height:15px}
+.smallTrack strong{font-weight:600;min-width:26px;text-align:right}
+.smallTrack .strip{flex:1;min-width:0}
+.popup{background:#181a1f;border:1px solid #3b3f48;padding:14px 16px 12px;border-radius:9px;box-shadow:0 12px 27px #0004;font-size:12px;line-height:1.5;min-width:0}
+.identity{display:flex;gap:10px;align-items:center}
+.identity img{width:28px;height:28px}
+.identity b{font-size:14px;font-weight:600}
+.identity small,.popup .count,.context,.barlabel,.popupfoot{color:#afb5bf;font-size:11px}
+.identity small{display:block;margin-top:2px;font-size:12px}
+.popup .count{margin-left:auto;align-self:start;margin-top:3px}
+.context{margin:7px 0 8px}
+.window{display:block;width:calc(100% + 18px);margin:0 -9px;padding:7px 9px 8px;border-radius:6px;position:relative}
+.window:hover{background:#ffffff06}
+.window[aria-pressed=true]{background:#89bfff0f}
+.window[aria-pressed=true]:before{content:"";position:absolute;left:0;top:10px;bottom:10px;border-radius:4px;width:2px;background:var(--blue)}
+.title{gap:4px}
+.title strong{font-weight:600}
+.title span{font-weight:500}
+.barlabel{margin-top:4px;gap:4px;flex-wrap:wrap;line-height:16px}
+.popupfoot{margin-top:6px;border-top:1px solid #363a41;padding-top:9px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.window .strip{margin-top:6px}
+.window .strip[data-time]{cursor:crosshair}
+.window .strip[data-time]::before{content:"";position:absolute;inset:-4px 0}
+.window .strip[data-probe]::after{content:"";position:absolute;top:-2px;bottom:-2px;left:var(--probe);width:1px;background:#eef6ff;box-shadow:0 0 0 1px #12151a44}
+.window .strip[data-probe]+.barlabel{color:#bddbfc}
+.window .strip[data-probe]+.barlabel span:last-child{display:none}
+.strip{height:var(--height);display:block;position:relative;width:100%}
+.strip svg{width:100%;height:100%;overflow:visible}
+.hint{justify-content:center;gap:8px;margin-top:17px;font-size:12px;color:var(--muted)}
+.inspector{min-width:0;padding:4px 0}
+h2{font-size:19px;font-weight:600;letter-spacing:-.3px}
+.headline .flex{gap:10px}
+.headline img{width:22px;height:22px}
+.headline span{color:#c0c9d6;font-size:13px}
+.headline b{font-size:18px;color:var(--blue);font-weight:600;margin-left:4px}
+.legend{font-size:12px;color:var(--muted);gap:20px;margin:12px 0 10px}
+.legend span{display:flex;align-items:center;gap:7px}
+.legend i{width:14px;height:9px}
+.legend .speed{border-top:2px solid var(--blue);background:linear-gradient(#6bb0ff66,transparent)}
+.legend .present{width:2px;height:11px;background:var(--mint)}
+.legend .missing{background:repeating-linear-gradient(135deg,#757983 0 1px,#32353b 1px 4px)}
+.legend .future{background:#20252d;border:1px solid #363e4b}
+.legend{flex-wrap:wrap;row-gap:5px}
+.readout[data-gap=true] dd{color:#c1c6ce}
+#plot{position:relative;cursor:crosshair;touch-action:pan-y;height:174px;margin:0 -3px}
+#plot svg{width:100%;height:100%;overflow:visible}
+#plot text{font:11px "Segoe UI","Microsoft YaHei UI",sans-serif;fill:#939fad}
+#plot .empty{display:grid;place-items:center;height:100%;font-size:13px;color:var(--muted)}
+.readout{padding:12px 0 14px;background:#191d24;border-radius:9px;gap:0}
+.readout div{flex:1;padding:0 17px}
+.readout div+div{border-left:1px solid var(--edge)}
+.readout dt{color:var(--muted);font-size:11px;margin-bottom:3px}
+.readout dd{font-size:16px;font-weight:500;white-space:nowrap}
+.readout div:nth-child(2) dd{color:var(--blue)}
+.readout small{font-size:11px;color:var(--muted)}
+.controls{margin-top:25px}
+.height{gap:12px;margin-bottom:12px}
+.height label{gap:10px;font-size:12px;color:var(--muted)}
+.height b{font-size:14px;font-weight:600}
+.height output{width:38px;font-size:12px;color:var(--blue);text-align:right}
+input[type=range]{appearance:none;height:4px;border-radius:3px;margin:0;width:115px;accent-color:var(--blue);background:linear-gradient(to right,#87b9eb var(--pos,44%),#383f4a 0)}
+input[type=range]::-webkit-slider-thumb{appearance:none;width:12px;height:12px;background:#d9eaff;border-radius:50%;box-shadow:0 0 0 2px #171b23}
+.modes{display:grid;gap:6px}
+.modes button{border:1px solid transparent;background:#191d23;border-radius:8px;padding:0 14px;min-height:42px;gap:11px;font-size:12px}
+.modes button[aria-pressed=true]{background:#1c2a3b;border-color:#476888}
+.radio{width:13px;height:13px;border-radius:50%;border:1px solid #677180;display:grid;place-items:center;flex:none}
+[aria-pressed=true] .radio{border-color:var(--blue)}
+[aria-pressed=true] .radio:after{content:"";width:7px;height:7px;background:var(--blue);border-radius:50%}
+.modes .name{width:95px;flex:none;font-weight:500}
+.modes .strip{flex:1;min-width:0}
+.modes small{font-size:11px;color:var(--muted);width:39px;text-align:right;flex:none}
+.note{margin-top:12px;font-size:12px;color:var(--muted);line-height:1.7;min-height:21px}
+[hidden]{display:none!important}
+@media(min-width:1500px){main{padding-top:9vh}}
+@media(max-width:1010px){main{width:calc(100% - 36px)}.workspace{gap:24px;grid-template-columns:416px minmax(0,1fr)}.stage{padding:18px 12px}.readout div{padding:0 10px}.readout dd{font-size:14px}.modes .name{width:84px}.modes button{padding:0 10px}}
+@media(max-width:860px){main{max-width:552px;padding:22px 0}header{margin-bottom:18px;padding-bottom:15px}.workspace{grid-template-columns:minmax(0,1fr);gap:28px}.stage{padding:18px 16px}.stage>div{max-width:392px;margin-inline:auto}.stamp time{display:none}.controls{margin-top:20px}.inspector{display:contents}.detail{order:3}.controls{order:2;margin-top:0}.hint{display:none}.stage{order:1}}
+@media(max-width:485px){main{width:calc(100% - 24px)}h1{font-size:16px;gap:7px}h1 img{width:23px;height:23px}h1 span{font-size:13px}.stage{padding:0;background:none;box-shadow:none}.label{display:none}.popup{padding:12px 13px}.switch{gap:6px;margin-bottom:10px}.switch button{padding:9px 8px;gap:6px;font-size:11px;grid-template-columns:16px minmax(0,1fr)}.switch img{width:16px;height:16px}.switch small{font-size:10px}.smallTrack{gap:5px}.readout div{padding:0 7px}.readout dd{font-size:13px}.legend{gap:13px;font-size:11px}.height label{gap:7px}input[type=range]{width:90px}.headline b,h2{font-size:16px}.modes button{gap:8px}.modes .name{width:80px}.modes small{width:32px}}
+@media(max-width:360px){.switch small{display:none}.barlabel{font-size:10px}.readout dd{font-size:12px}.readout small{font-size:10px}.stamp{font-size:11px}h1 i{margin:0 1px}.legend{gap:9px}}
+@media(max-width:860px){
+  header{flex-wrap:wrap}
+  .stamp{display:contents}
+  .scenarios{width:100%}
+  .scenarios button{flex:1;padding-inline:4px}
+}
+@media(max-width:470px){
+  .legend{gap:9px}
+  .legend span{gap:4px}
+  .legend i{width:11px}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1 class="flex"><img data-logo="magpie" alt="">Magpie HUD<i></i><span>额度曲线预览</span></h1>
+  <div class="stamp flex"><span>模拟数据</span>
+    <div id="scenarios" class="scenarios" role="group" aria-label="历史采样情况">
+      <button data-case="full" aria-pressed="false">完整记录</button>
+      <button data-case="gaps" aria-pressed="true">跨设备断档</button>
+      <button data-case="latest" aria-pressed="false">仅当前读数</button>
+    </div>
+  </div>
+</header>
+<div class="workspace">
+  <section class="stage" aria-label="实际尺寸预览">
+    <div class="label"><b>侧栏与悬浮窗</b><span id="dimensions"></span></div>
+    <div class="switch" id="accounts" role="group" aria-label="切换账号"></div>
+    <div class="popup" id="popup"></div>
+    <div class="hint"><svg width="14" height="14" viewBox="0 0 16 16" stroke="currentColor" fill="none" stroke-width="1.3" stroke-linejoin="round"><path d="M2 1l11 7-5 1-2 5Z"/></svg>点选窗口放大，沿曲线移动查看用量</div>
+  </section>
+  <section class="inspector">
+    <div class="detail">
+      <div class="title headline"><div class="flex"><img id="detailLogo" alt=""><h2 id="name"></h2></div><span>已用 <b id="total"></b></span></div>
+      <div class="legend"><span><i class="speed"></i>消耗速度（% / 小时）</span><span><i class="missing"></i>缺失历史</span><span><i class="present"></i>现在</span><span><i class="future"></i>未来</span></div>
+      <div id="plot" tabindex="0" role="slider" aria-label="滑动查看消耗速度与累计用量" aria-valuemin="0" aria-valuemax="100"></div>
+      <dl class="readout" id="readout">
+        <div><dt id="timeLabel">当前时间</dt><dd id="time"></dd></div>
+        <div><dt>消耗速度</dt><dd id="rate"></dd></div>
+        <div><dt id="amountLabel">累计用量</dt><dd id="amount"></dd></div>
+      </dl>
+    </div>
+    <div class="controls">
+      <div class="height"><b>显示方式</b><label class="flex">图高<input type="range" min="6" max="24" value="14" step="1" id="height"><output for="height" id="px">14 px</output></label></div>
+      <div class="modes" role="group" aria-label="选择显示方式" id="modes"></div>
+      <p class="note" id="note"></p>
+    </div>
+  </section>
+</div>
+</main>
+<!-- Embedded provider icons from ui/icons
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+<script>
+'use strict';
+const logos = {"openai":"data:image/svg+xml;base64,PHN2ZyBmaWxsPSIjZjJmMGYyIiBmaWxsLXJ1bGU9ImV2ZW5vZGQiIGhlaWdodD0iMWVtIiBzdHlsZT0iZmxleDpub25lO2xpbmUtaGVpZ2h0OjEiIHZpZXdCb3g9IjAgMCAyNCAyNCIgd2lkdGg9IjFlbSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48dGl0bGU+T3BlbkFJPC90aXRsZT48cGF0aCBkPSJNOS4yMDUgOC42NTh2LTIuMjZjMC0uMTkuMDcyLS4zMzMuMjM4LS40MjhsNC41NDMtMi42MTZjLjYxOS0uMzU3IDEuMzU2LS41MjMgMi4xMTctLjUyMyAyLjg1NCAwIDQuNjYyIDIuMjEyIDQuNjYyIDQuNTY2IDAgLjE2NyAwIC4zNTctLjAyNC41NDdsLTQuNzEtMi43NTlhLjc5Ny43OTcgMCAwMC0uODU2IDBsLTUuOTcgMy40NzN6bTEwLjYwOSA4LjhWMTIuMDZjMC0uMzMzLS4xNDMtLjU3LS40MjktLjczN2wtNS45Ny0zLjQ3MyAxLjk1LTEuMTE4YS40MzMuNDMzIDAgMDEuNDc2IDBsNC41NDMgMi42MTdjMS4zMDkuNzYgMi4xODkgMi4zNzggMi4xODkgMy45NDggMCAxLjgwOC0xLjA3IDMuNDczLTIuNzYgNC4xNjN6TTcuODAyIDEyLjcwM2wtMS45NS0xLjE0MmMtLjE2Ny0uMDk1LS4yMzktLjIzOC0uMjM5LS40MjhWNS44OTljMC0yLjU0NSAxLjk1LTQuNDcyIDQuNTkxLTQuNDcyIDEgMCAxLjkyNy4zMzMgMi43MTIuOTI4TDguMjMgNS4wNjdjLS4yODUuMTY2LS40MjguNDA0LS40MjguNzM3djYuODk4ek0xMiAxNS4xMjhsLTIuNzk1LTEuNTd2LTMuMzNMMTIgOC42NThsMi43OTUgMS41N3YzLjMzTDEyIDE1LjEyOHptMS43OTYgNy4yM2MtMSAwLTEuOTI3LS4zMzItMi43MTItLjkyN2w0LjY4Ni0yLjcxMmMuMjg1LS4xNjYuNDI4LS40MDQuNDI4LS43Mzd2LTYuODk4bDEuOTc0IDEuMTQyYy4xNjcuMDk1LjIzOC4yMzguMjM4LjQyOHY1LjIzM2MwIDIuNTQ1LTEuOTc0IDQuNDcyLTQuNjE0IDQuNDcyem0tNS42MzctNS4zMDNsLTQuNTQ0LTIuNjE3Yy0xLjMwOC0uNzYxLTIuMTg4LTIuMzc4LTIuMTg4LTMuOTQ4QTQuNDgyIDQuNDgyIDAgMDE0LjIxIDYuMzI3djUuNDIzYzAgLjMzMy4xNDMuNTcxLjQyOC43MzhsNS45NDcgMy40NDktMS45NSAxLjExOGEuNDMyLjQzMiAwIDAxLS40NzYgMHptLS4yNjIgMy45Yy0yLjY4OCAwLTQuNjYyLTIuMDIxLTQuNjYyLTQuNTE5IDAtLjE5LjAyNC0uMzguMDQ3LS41N2w0LjY4NiAyLjcxYy4yODYuMTY3LjU3MS4xNjcuODU2IDBsNS45Ny0zLjQ0OHYyLjI2YzAgLjE5LS4wNy4zMzMtLjIzNy40MjhsLTQuNTQzIDIuNjE2Yy0uNjE5LjM1Ny0xLjM1Ni41MjMtMi4xMTcuNTIzem01Ljg5OSAyLjgzYTUuOTQ3IDUuOTQ3IDAgMDA1LjgyNy00Ljc1NkMyMi4yODcgMTguMzM5IDI0IDE1Ljg0IDI0IDEzLjI5NmMwLTEuNjY1LS43MTMtMy4yODItMS45OTgtNC40NDguMTE5LS41LjE5LS45OTkuMTktMS40OTggMC0zLjQwMS0yLjc1OS01Ljk0Ny01Ljk0Ni01Ljk0Ny0uNjQyIDAtMS4yNi4wOTUtMS44OC4zMUE1Ljk2MiA1Ljk2MiAwIDAwMTAuMjA1IDBhNS45NDcgNS45NDcgMCAwMC01LjgyNyA0Ljc1N0MxLjcxMyA1LjQ0NyAwIDcuOTQ1IDAgMTAuNDljMCAxLjY2Ni43MTMgMy4yODMgMS45OTggNC40NDgtLjExOS41LS4xOSAxLS4xOSAxLjQ5OSAwIDMuNDAxIDIuNzU5IDUuOTQ2IDUuOTQ2IDUuOTQ2LjY0MiAwIDEuMjYtLjA5NSAxLjg4LS4zMDlhNS45NiA1Ljk2IDAgMDA0LjE2MiAxLjcxM3oiPjwvcGF0aD48L3N2Zz4=","magpie":"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNSIgZmlsbD0iIzE3MTkxZSIvPjxwYXRoIGQ9Im0zIDE3IDQtMTIgNSAxMCA1LTEwIDQgMTJNNyA1bDUgMyA1LTMiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2YyZjBmMiIgc3Ryb2tlLXdpZHRoPSIxLjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjwvc3ZnPg0K","agy":"data:image/svg+xml;base64,PHN2ZyBoZWlnaHQ9IjFlbSIgc3R5bGU9ImZsZXg6bm9uZTtsaW5lLWhlaWdodDoxIiB2aWV3Qm94PSIwIDAgMjQgMjQiIHdpZHRoPSIxZW0iIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PHRpdGxlPkFudGlncmF2aXR5PC90aXRsZT48bWFzayBoZWlnaHQ9IjIzIiBpZD0ibG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0wLV9SXzBfIiBtYXNrVW5pdHM9InVzZXJTcGFjZU9uVXNlIiB3aWR0aD0iMjQiIHg9IjAiIHk9IjEiPjxwYXRoIGQ9Ik0yMS43NTEgMjIuNjA3YzEuMzQgMS4wMDUgMy4zNS4zMzUgMS41MDgtMS41MDhDMTcuNzMgMTUuNzQgMTguOTA0IDEgMTIuMDM3IDEgNS4xNyAxIDYuMzQyIDE1Ljc0LjgxNSAyMS4xYy0yLjAxIDIuMDA5LjE2NyAyLjUxMSAxLjUwNyAxLjUwNiA1LjE5Mi0zLjUxNyA0Ljg1Ny05LjcxNCA5LjcxNS05LjcxNCA0Ljg1NyAwIDQuNTIyIDYuMTk3IDkuNzE0IDkuNzE1eiIgZmlsbD0iI2ZmZiI+PC9wYXRoPjwvbWFzaz48ZyBtYXNrPSJ1cmwoI2xvYmUtaWNvbnMtYW50aWdyYXZpdHktMC1fUl8wXykiPjxnIGZpbHRlcj0idXJsKCNsb2JlLWljb25zLWFudGlncmF2aXR5LTEtX1JfMF8pIj48cGF0aCBkPSJNLTEuMDE4LTMuOTkyYy0uNDA4IDMuNTkxIDIuNjg2IDYuODkgNi45MSA3LjM3IDQuMjI1LjQ4IDcuOTgtMi4wNDMgOC4zODctNS42MzMuNDA4LTMuNTktMi42ODYtNi44OS02LjkxLTcuMzctNC4yMjUtLjQ3OS03Ljk4IDIuMDQzLTguMzg3IDUuNjMzeiIgZmlsbD0iI0ZGRTQzMiI+PC9wYXRoPjwvZz48ZyBmaWx0ZXI9InVybCgjbG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0yLV9SXzBfKSI+PHBhdGggZD0iTTE1LjI2OSA3Ljc0N2MxLjA1OCA0LjU1NyA1LjY5MSA3LjM3NCAxMC4zNDggNi4yOTMgNC42NTctMS4wODIgNy41NzUtNS42NTMgNi41MTYtMTAuMjEtMS4wNTgtNC41NTYtNS42OTEtNy4zNzQtMTAuMzQ4LTYuMjkyLTQuNjU3IDEuMDgyLTcuNTc1IDUuNjUzLTYuNTE2IDEwLjIxeiIgZmlsbD0iI0ZDNDEzRCI+PC9wYXRoPjwvZz48ZyBmaWx0ZXI9InVybCgjbG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0zLV9SXzBfKSI+PHBhdGggZD0iTS0xMi40NDMgMTAuODA0YzEuMzM4IDQuNzAzIDcuMzYgNy4xMSAxMy40NTMgNS4zNzggNi4wOTItMS43MzMgOS45NDctNi45NSA4LjYxLTExLjY1MkM4LjI4Mi0uMTczIDIuMjYtMi41OC0zLjgzMy0uODQ4LTkuOTI1Ljg4NC0xMy43OCA2LjEtMTIuNDQzIDEwLjgwNHoiIGZpbGw9IiMwMEI5NUMiPjwvcGF0aD48L2c+PGcgZmlsdGVyPSJ1cmwoI2xvYmUtaWNvbnMtYW50aWdyYXZpdHktNC1fUl8wXykiPjxwYXRoIGQ9Ik0tMTIuNDQzIDEwLjgwNGMxLjMzOCA0LjcwMyA3LjM2IDcuMTEgMTMuNDUzIDUuMzc4IDYuMDkyLTEuNzMzIDkuOTQ3LTYuOTUgOC42MS0xMS42NTJDOC4yODItLjE3MyAyLjI2LTIuNTgtMy44MzMtLjg0OC05LjkyNS44ODQtMTMuNzggNi4xLTEyLjQ0MyAxMC44MDR6IiBmaWxsPSIjMDBCOTVDIj48L3BhdGg+PC9nPjxnIGZpbHRlcj0idXJsKCNsb2JlLWljb25zLWFudGlncmF2aXR5LTUtX1JfMF8pIj48cGF0aCBkPSJNLTcuNjA4IDE0LjcwM2MzLjM1MiAzLjQyNCA5LjEyNiAzLjIwOCAxMi44OTYtLjQ4MyAzLjc3LTMuNjkgNC4xMDgtOS40NTkuNzU2LTEyLjg4M0MyLjY5LTIuMDg3LTMuMDgzLTEuODcxLTYuODUzIDEuODJjLTMuNzcgMy42OS00LjEwOCA5LjQ1OC0uNzU1IDEyLjg4M3oiIGZpbGw9IiMwMEI5NUMiPjwvcGF0aD48L2c+PGcgZmlsdGVyPSJ1cmwoI2xvYmUtaWNvbnMtYW50aWdyYXZpdHktNi1fUl8wXykiPjxwYXRoIGQ9Ik05LjkzMiAyNy42MTdjMS4wNCA0LjQ4MiA1LjM4NCA3LjMwMyA5LjcgNi4zIDQuMzE2LTEuMDAyIDYuOTcxLTUuNDQ4IDUuOTMtOS45My0xLjA0LTQuNDgzLTUuMzg0LTcuMzA0LTkuNy02LjMwMS00LjMxNiAxLjAwMi02Ljk3MSA1LjQ0OC01LjkzIDkuOTN6IiBmaWxsPSIjMzE4NkZGIj48L3BhdGg+PC9nPjxnIGZpbHRlcj0idXJsKCNsb2JlLWljb25zLWFudGlncmF2aXR5LTctX1JfMF8pIj48cGF0aCBkPSJNMi41NzItOC4xODVDLjM5Mi0zLjMyOSAyLjc3OCAyLjQ3MiA3LjkgNC43NzFjNS4xMjIgMi4zIDExLjA0Mi4yMjcgMTMuMjIyLTQuNjMgMi4xOC00Ljg1NS0uMjA1LTEwLjY1Ni01LjMyNy0xMi45NTUtNS4xMjItMi4zLTExLjA0Mi0uMjI3LTEzLjIyMiA0LjYzeiIgZmlsbD0iI0ZCQkMwNCI+PC9wYXRoPjwvZz48ZyBmaWx0ZXI9InVybCgjbG9iZS1pY29ucy1hbnRpZ3Jhdml0eS04LV9SXzBfKSI+PHBhdGggZD0iTS0zLjI2NyAzOC42ODZjLTUuMjc3LTIuMDcyIDMuNzQyLTE5LjExNyA1Ljk4NC0yNC44MyAyLjI0My01LjcxMiA4LjM0LTguNjY0IDEzLjYxNi02LjU5MiA1LjI3OCAyLjA3MSAxMS41MzMgMTMuNDgyIDkuMjkgMTkuMTk1LTIuMjQyIDUuNzEzLTIzLjYxMyAxNC4yOTgtMjguODkgMTIuMjI3eiIgZmlsbD0iIzMxODZGRiI+PC9wYXRoPjwvZz48ZyBmaWx0ZXI9InVybCgjbG9iZS1pY29ucy1hbnRpZ3Jhdml0eS05LV9SXzBfKSI+PHBhdGggZD0iTTI4LjcxIDE3LjQ3MWMtMS40MTMgMS42NDktNS4xLjgwOC04LjIzNi0xLjg3OC0zLjEzNS0yLjY4Ny00LjUzMS02LjIwMS0zLjExOC03Ljg1IDEuNDEyLTEuNjQ5IDUuMS0uODA4IDguMjM1IDEuODc4czQuNTMyIDYuMiAzLjExOSA3Ljg1eiIgZmlsbD0iIzc0OUJGRiI+PC9wYXRoPjwvZz48ZyBmaWx0ZXI9InVybCgjbG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0xMC1fUl8wXykiPjxwYXRoIGQ9Ik0xOC4xNjMgOS4wNzdjNS44MSAzLjkzIDEyLjUwMiA0LjE5IDE0Ljk0Ni41NzcgMi40NDMtMy42MTItLjI4Ny05LjcyNy02LjA5OC0xMy42NTgtNS44MS0zLjkzMS0xMi41MDItNC4xOS0xNC45NDYtLjU3Ny0yLjQ0MyAzLjYxMi4yODcgOS43MjcgNi4wOTggMTMuNjU4eiIgZmlsbD0iI0ZDNDEzRCI+PC9wYXRoPjwvZz48ZyBmaWx0ZXI9InVybCgjbG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0xMS1fUl8wXykiPjxwYXRoIGQ9Ik0tLjkxNSAyLjY4NGMtMS40NCAzLjQ3My0uOTcgNi45NjcgMS4wNSA3LjgwNCAyLjAyLjgzNyA0LjgyNC0xLjMgNi4yNjQtNC43NzIgMS40NC0zLjQ3My45Ny02Ljk2Ny0xLjA1LTcuODA0LTIuMDItLjgzNy00LjgyNCAxLjMtNi4yNjQgNC43NzJ6IiBmaWxsPSIjRkZFRTQ4Ij48L3BhdGg+PC9nPjwvZz48ZGVmcz48ZmlsdGVyIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBoZWlnaHQ9IjE3LjU4NyIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktMS1fUl8wXyIgd2lkdGg9IjE5LjgzOCIgeD0iLTMuMjg4IiB5PSItMTEuOTE3Ij48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSIxLjExNyI+PC9mZUdhdXNzaWFuQmx1cj48L2ZpbHRlcj48ZmlsdGVyIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBoZWlnaHQ9IjM4LjU2NSIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktMi1fUl8wXyIgd2lkdGg9IjM4LjkiIHg9IjQuMjUxIiB5PSItMTMuNDkzIj48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSI1LjQiPjwvZmVHYXVzc2lhbkJsdXI+PC9maWx0ZXI+PGZpbHRlciBjb2xvci1pbnRlcnBvbGF0aW9uLWZpbHRlcnM9InNSR0IiIGZpbHRlclVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgaGVpZ2h0PSIzNi41MTciIGlkPSJsb2JlLWljb25zLWFudGlncmF2aXR5LTMtX1JfMF8iIHdpZHRoPSI0MC45NTUiIHg9Ii0yMS44ODkiIHk9Ii0xMC41OTIiPjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ij48L2ZlRmxvb2Q+PGZlQmxlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIj48L2ZlQmxlbmQ+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl85NzdfMTE1IiBzdGREZXZpYXRpb249IjQuNTkxIj48L2ZlR2F1c3NpYW5CbHVyPjwvZmlsdGVyPjxmaWx0ZXIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGhlaWdodD0iMzYuNTE3IiBpZD0ibG9iZS1pY29ucy1hbnRpZ3Jhdml0eS00LV9SXzBfIiB3aWR0aD0iNDAuOTU1IiB4PSItMjEuODg5IiB5PSItMTAuNTkyIj48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSI0LjU5MSI+PC9mZUdhdXNzaWFuQmx1cj48L2ZpbHRlcj48ZmlsdGVyIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBoZWlnaHQ9IjM2LjU5NSIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktNS1fUl8wXyIgd2lkdGg9IjM2LjYzMiIgeD0iLTE5LjA5OSIgeT0iLTEwLjI3OCI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiPjwvZmVGbG9vZD48ZmVCbGVuZCBpbj0iU291cmNlR3JhcGhpYyIgaW4yPSJCYWNrZ3JvdW5kSW1hZ2VGaXgiIHJlc3VsdD0ic2hhcGUiPjwvZmVCbGVuZD48ZmVHYXVzc2lhbkJsdXIgcmVzdWx0PSJlZmZlY3QxX2ZvcmVncm91bmRCbHVyXzk3N18xMTUiIHN0ZERldmlhdGlvbj0iNC41OTEiPjwvZmVHYXVzc2lhbkJsdXI+PC9maWx0ZXI+PGZpbHRlciBjb2xvci1pbnRlcnBvbGF0aW9uLWZpbHRlcnM9InNSR0IiIGZpbHRlclVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgaGVpZ2h0PSIzNC4wODciIGlkPSJsb2JlLWljb25zLWFudGlncmF2aXR5LTYtX1JfMF8iIHdpZHRoPSIzMy41MzMiIHg9Ii45ODEiIHk9IjguNzU4Ij48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSI0LjM2MyI+PC9mZUdhdXNzaWFuQmx1cj48L2ZpbHRlcj48ZmlsdGVyIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBoZWlnaHQ9IjM1LjI3NiIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktNy1fUl8wXyIgd2lkdGg9IjM1Ljk3OCIgeD0iLTYuMTQzIiB5PSItMjEuNjU5Ij48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSIzLjk1NCI+PC9mZUdhdXNzaWFuQmx1cj48L2ZpbHRlcj48ZmlsdGVyIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBoZWlnaHQ9IjQ2LjUyMyIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktOC1fUl8wXyIgd2lkdGg9IjQ1LjExNCIgeD0iLTExLjk2IiB5PSItLjQ2Ij48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSIzLjUzMSI+PC9mZUdhdXNzaWFuQmx1cj48L2ZpbHRlcj48ZmlsdGVyIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBoZWlnaHQ9IjI0LjA1NCIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktOS1fUl8wXyIgd2lkdGg9IjI1LjA5NCIgeD0iMTAuNDg1IiB5PSIuNTgiPjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ij48L2ZlRmxvb2Q+PGZlQmxlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIj48L2ZlQmxlbmQ+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl85NzdfMTE1IiBzdGREZXZpYXRpb249IjMuMTU5Ij48L2ZlR2F1c3NpYW5CbHVyPjwvZmlsdGVyPjxmaWx0ZXIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGhlaWdodD0iMzAuMDA3IiBpZD0ibG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0xMC1fUl8wXyIgd2lkdGg9IjMzLjUwOCIgeD0iNS44MzMiIHk9Ii0xMi40NjciPjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ij48L2ZlRmxvb2Q+PGZlQmxlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIj48L2ZlQmxlbmQ+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl85NzdfMTE1IiBzdGREZXZpYXRpb249IjIuNjY5Ij48L2ZlR2F1c3NpYW5CbHVyPjwvZmlsdGVyPjxmaWx0ZXIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGhlaWdodD0iMjYuMTUxIiBpZD0ibG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0xMS1fUl8wXyIgd2lkdGg9IjIyLjE5NCIgeD0iLTguMzU1IiB5PSItOC44NzYiPjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ij48L2ZlRmxvb2Q+PGZlQmxlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIj48L2ZlQmxlbmQ+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl85NzdfMTE1IiBzdGREZXZpYXRpb249IjMuMzAzIj48L2ZlR2F1c3NpYW5CbHVyPjwvZmlsdGVyPjwvZGVmcz48L3N2Zz4="};
+const $ = id => document.getElementById(id);
+document.querySelector('[data-logo]').src = logos.magpie;
+// 固定为北京时间。百分比来自示例，历史走势为模拟数据。
+const NOW = Date.parse('2026-12-12T10:34:21+08:00'), HOUR = 3600000;
+const fmt = (n,d=2) => n.toFixed(d).replace(/\.?0+$/,'') || '0';
+const percent = x => fmt(x) + '%';
+const pad = x => String(x).padStart(2,'0');
+function date(ms, kind) {
+  const d = new Date(ms + 8*HOUR);
+  const day=pad(d.getUTCMonth()+1)+'/'+pad(d.getUTCDate());
+  const clock=pad(d.getUTCHours())+':'+pad(d.getUTCMinutes());
+  if(kind==='day')return day;
+  if(kind==='clock')return clock;
+  if(kind==='reset')return d.getUTCFullYear()+'/'+day+' '+clock+':'+pad(d.getUTCSeconds());
+  return day+' '+clock;
+}
+function make(name, hours, reset, used, peaks, seed, gaps=[]) {
+  const end=reset ? Date.parse('2026-12-'+reset+'+08:00') : null;
+  const start=end ? end-hours*HOUR : null;
+  const elapsed=end ? (NOW-start)/HOUR : 0;
+  const n=hours===168 ? 180 : 46;
+  let rand=seed;
+  const noise=()=> (rand=rand*16807%2147483647)/2147483647;
+  const raw=Array.from({length:n+1},(_,i)=>{
+    const t=i/n;
+    const activity=peaks.reduce((sum,[center,width,level])=>sum+level*Math.exp(-.5*((t-center)/width)**2),0);
+    return (.018+.035*noise()+activity)*(.65+.49*noise());
+  });
+  // 分段三次 Hermite 插值。首尾导数为零，内部导数的积分项相互抵消。
+  // 以完整曲线积分归一化，再按同一个多项式计算光标处的速度和累计用量。
+  const step=elapsed/n;
+  const area=step*(raw.reduce((a,b)=>a+b,0)-(raw[0]+raw[n])/2);
+  const y=raw.map(v=>area ? v*used/area : 0);
+  const slopes=y.map((v,i)=>{
+    if(gaps.some(([a,b])=>i===a||i===b))return 0;
+    const l=v-y[i-1],r=y[i+1]-v;
+    return l*r>0 ? 2*l*r/(l+r) : 0;
+  });
+  const integral=[0], segments=[];
+  for(let i=0;i<n;i++){
+    const d=y[i],c=slopes[i],b=3*(y[i+1]-d)-2*c-slopes[i+1],a=y[i+1]-d-b-c;
+    const segment={a,b,c,d,rate:t=>((a*t+b)*t+c)*t+d,
+      sum:t=>step*t*(d+t*(c/2+t*(b/3+t*a/4)))};
+    segments.push(segment);
+    integral.push(integral[i]+segment.sum(1));
+  }
+  function at(t){
+    const pos=Math.max(0,Math.min(1,t))*n,i=Math.min(Math.floor(pos),n-1);
+    return {rate:segments[i].rate(pos-i),amount:integral[i]+segments[i].sum(pos-i)};
+  }
+  console.assert(Math.abs(at(1).amount-used)<1e-7,'用量积分校验',name);
+  return {name,hours,start,end,elapsed,used,now:elapsed/hours,at,y,slopes,n,gaps,peak:Math.max(...y)};
+}
+const accounts=[
+  {name:'ChatGPT',logo:logos.openai,caption:'本机 Codex 额度',short:'ChatGPT',period:'周',left:'5d 5h',selected:0,
+    rows:[make('ChatGPT · 每周',168,'17T15:41:36',34,[[.06,.03,.9],[.14,.018,.6],[.24,.016,1.4],[.34,.024,.55],[.45,.066,.33],[.68,.04,.8],[.74,.023,1.5],[.89,.013,.85],[.97,.02,.34]],17,[[51,110]])]},
+  {name:'Antigravity',logo:logos.agy,caption:'Antigravity 当前账号',short:'Gemini',period:'5h',left:'3h 25m',selected:1,
+    rows:[
+      make('Gemini · 5h',5,'12T14:00:29',1.47,[[.09,.06,.58],[.23,.026,.87],[.39,.023,.42],[.69,.09,.46],[.75,.022,.65],[.91,.032,1.35],[1,.027,.42]],27,[[0,12]]),
+      make('Gemini · 每周',168,'13T13:37:37',70.49,[[.055,.03,.27],[.102,.014,.63],[.19,.025,.45],[.23,.009,.88],[.257,.014,.31],[.33,.015,.3],[.426,.026,1.12],[.467,.011,.7],[.51,.015,.46],[.573,.016,.23],[.637,.038,.46],[.68,.014,.98],[.713,.01,.52],[.82,.022,.31],[.864,.018,.76],[.91,.012,.46],[.978,.013,.32],[1,.006,.16]],87,[[48,69],[128,145]]),
+      make('Claude / GPT · 5h',5,null,0,[],19),
+      make('Claude / GPT · 每周',168,'12T15:30:00',3.78,[[.115,.011,.42],[.21,.024,.23],[.35,.008,.71],[.52,.022,.23],[.61,.007,.95],[.65,.012,.55],[.8,.015,.24],[.94,.017,.72],[.956,.007,.38]],38)
+    ]}
+];
+const modes=[
+  ['dual','曲线 + 细条','上层曲线显示消耗速度，下层细条显示最新已用比例。'],
+  ['curve','微型曲线','曲线下的面积只统计有记录的时段。各窗口独立缩放。'],
+  ['heat','热力条','颜色越亮，该时段消耗越快。'],
+  ['classic','原进度条','浅蓝长度表示已用比例，绿线表示时间进度。原版高度固定为 6 px。']
+];
+let active=1, mode='dual', scenario='gaps', height=14, uid=0, cursor=1, bounds;
+const account=()=>accounts[active], current=()=>account().rows[account().selected];
+const attrs=v=>Number(v.toFixed(3));
+const rect=(x,y,w,h,fill,extra='')=>'<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" fill="'+fill+'" '+extra+'/>';
+// 断档以采样序号表示。只显示边界读数之间的总变化，区间内部不补值。
+function missing(row){
+  return scenario==='latest'?[[0,row.n]]:scenario==='gaps'?row.gaps:[];
+}
+function recorded(row){
+  const spans=[];
+  let start=0;
+  for(const [a,b] of missing(row)){
+    if(start<a)spans.push([start,a]);
+    start=b;
+  }
+  if(start<row.n)spans.push([start,row.n]);
+  return spans;
+}
+function sample(row,t){
+  const gap=missing(row).find(([a,b])=>t*row.n>=a&&t*row.n<b);
+  if(!gap)return scenario==='latest'?{rate:null,amount:row.used}:row.at(t);
+  const [a,b]=gap;
+  const delta=a===0?null:row.at(b/row.n).amount-row.at(a/row.n).amount;
+  return {gap:true,delta};
+}
+function hatching(row,x,y,width,h){
+  const gaps=missing(row);
+  if(!gaps.length)return '';
+  const id='missing'+(++uid),size=h>25?8:5;
+  return '<defs><pattern id="'+id+'" width="'+size+'" height="'+size+'" patternUnits="userSpaceOnUse">'+
+    rect(0,0,size,size,h>25?'#26292f':'#3a3d43')+
+    '<path d="M0 '+size+'L'+size+' 0" stroke="'+(h>25?'#51555d':'#81858e')+'" stroke-width="1.25"/></pattern></defs>'+
+    gaps.map(([a,b])=>rect(x+width*a/row.n,y,width*(b-a)/row.n,h,'url(#'+id+')','class="gap"')).join('');
+}
+function trace(row,x,y,width,h,max,color) {
+  const id='grad'+(++uid),dx=width/row.n,Y=v=>attrs(y-h*v/max);
+  let lines='',areas='';
+  for(const [start,end] of recorded(row)){
+    let line='M'+attrs(x+start*dx)+' '+Y(row.y[start]);
+    for(let i=start;i<end;i++){
+      const left=i===start?0:row.slopes[i],right=i+1===end?0:row.slopes[i+1];
+      line+='C'+attrs(x+dx*(i+1/3))+' '+Y(row.y[i]+left/3)+' '+
+            attrs(x+dx*(i+2/3))+' '+Y(row.y[i+1]-right/3)+' '+
+            attrs(x+dx*(i+1))+' '+Y(row.y[i+1]);
+    }
+    lines+=line;
+    areas+=line+'L'+attrs(x+end*dx)+' '+y+'H'+attrs(x+start*dx)+'Z';
+  }
+  if(!lines)return '';
+  return '<defs><linearGradient id="'+id+'" x1="0" y1="0" x2="0" y2="1">'+
+    '<stop stop-color="'+color+'" stop-opacity=".58"/><stop offset="1" stop-color="'+color+'" stop-opacity=".09"/></linearGradient></defs>'+
+    '<path d="'+areas+'" fill="url(#'+id+')"/>'+
+    '<path class="trace" d="'+lines+'" fill="none" stroke="'+color+'" stroke-linejoin="round" stroke-width="'+(h>30?1.65:1.15)+'" vector-effect="non-scaling-stroke"/>';
+}
+function strip(row,which=mode,small=false) {
+  const W=small?100:360,H=which==='classic'?6:small?Math.min(12,height):height;
+  const thin=H<10?1:2,g=which==='dual'?H-2*thin:H,now=row.now*W,used=W*row.used/100;
+  let content='';
+  if(!row.end && which!=='classic'){
+    content='<path d="M0 '+H/2+'H'+W+'" stroke="#475263" stroke-dasharray="3 3"/>';
+  } else if(which==='classic') {
+    content=rect(0,0,W,H,'#343c48','rx="'+H/2+'"')+rect(0,0,used,H,'#aacbf0','rx="'+Math.min(used/2,H/2)+'"');
+  } else {
+    content=rect(0,0,now,g,'#253244')+rect(now,0,W-now,g,'#242932')+hatching(row,0,0,now,g);
+    if(which==='heat'){
+      for(const [a,b] of recorded(row)){
+        const length=(b-a)/row.n,count=Math.max(1,Math.round(now*length/(small?2.5:5)));
+        const step=length/count;
+        for(let i=0;i<count;i++){
+          const start=a/row.n+i*step;
+          const mean=(row.at(start+step).amount-row.at(start).amount)/(step*row.elapsed);
+          content+=rect(now*start,0,Math.max(.3,now*step-.7),g,'#94cdff','opacity="'+(.045+.955*mean/row.peak)+'" rx=".6"');
+        }
+      }
+    }else{
+      content+=trace(row,0,g-.5,now,Math.max(1,g-1.4),row.peak,'#99caff');
+    }
+    if(which==='dual')content+=rect(0,H-thin,W,thin,'#353d49')+rect(0,H-thin,used,thin,'#a6cdff');
+  }
+  if(row.end)content+='<path d="M'+now+' -1V'+(g+1)+'" stroke="#88e2c2" stroke-width="1.3" vector-effect="non-scaling-stroke"/>';
+  const timeline=row.end&&which!=='classic'?' data-time':'';
+  return '<span class="strip" aria-hidden="true"'+timeline+' style="height:'+H+'px"><svg viewBox="0 0 '+W+' '+H+'" preserveAspectRatio="none">'+content+'</svg></span>';
+}
+function drawAccounts(){
+  $('accounts').innerHTML=accounts.map((a,i)=>'<button data-index="'+i+'" aria-pressed="'+(i===active)+'"><img src="'+a.logo+'" alt=""><span>'+
+    '<span class="flex">'+a.short+'<small>'+a.left+'</small></span><span class="smallTrack">'+a.period+strip(a.rows[0],mode,true)+'<strong>'+percent(a.rows[0].used)+'</strong></span></span></button>').join('');
+}
+function drawPopup(){
+  const a=account();
+  $('popup').innerHTML='<div class="identity"><img src="'+a.logo+'" alt=""><div><b>'+a.name+'</b><small>'+a.caption+'</small></div><span class="count">'+a.rows.length+' 个窗口</span></div>'+
+    (active?'<p class="context">Gemini · Claude / GPT</p>':'<p class="context">GPT-6.3 Astra</p>')+
+    a.rows.map((r,i)=>'<button class="window" data-index="'+i+'" aria-pressed="'+(a.selected===i)+'">'+
+      '<span class="title"><strong>'+r.name+'</strong><span>已用 '+percent(r.used)+'</span></span>'+strip(r)+
+      '<span class="barlabel"><span>剩余 '+percent(100-r.used)+'</span><span>'+(r.end?date(r.end,'reset')+' 重置':'重置时间未提供')+'</span></span></button>').join('')+
+    '<div class="popupfoot"><span>最近读数 '+date(NOW,'reset')+'</span></div>';
+  dimensions();
+}
+function dimensions(){
+  const p=$('popup');
+  $('dimensions').textContent=p.offsetWidth+' × '+p.offsetHeight+' px';
+}
+function drawModes(){
+  const row=current().end?current():accounts[1].rows[1];
+  $('modes').innerHTML=modes.map(([key,title])=>'<button data-mode="'+key+'" aria-pressed="'+(key===mode)+'"><i class="radio"></i><span class="name">'+title+'</span>'+
+    strip(row,key)+'<small>'+(key==='classic'?6:height)+' px</small></button>').join('');
+  const extra=scenario==='latest'?'仅有当前读数，无法推算历史速度。':
+    missing(row).length?'灰色斜纹表示缺失历史，悬停可查看断档信息。':'';
+  $('note').textContent=current().end?modes.find(m=>m[0]===mode)[2]+(mode==='classic'?'':extra):
+    '此窗口没有重置时间，保留空轨道。上方样式使用 Gemini 周额度预览。';
+  $('height').disabled=mode==='classic';
+  $('px').textContent=(mode==='classic'?6:height)+' px';
+  $('height').value=mode==='classic'?6:height;
+  $('height').style.setProperty('--pos',(($('height').value-6)/18*100)+'%');
+}
+function drawPlot(){
+  const row=current(),plot=$('plot');
+  $('detailLogo').src=account().logo;
+  $('name').textContent=row.name;
+  $('total').textContent=percent(row.used);
+  plot.setAttribute('aria-disabled',String(!row.end));
+  plot.tabIndex=row.end?0:-1;
+  if(!row.end){
+    bounds=null;
+    $('readout').dataset.gap='false';
+    $('amountLabel').textContent='累计用量';
+    plot.innerHTML='<div class="empty">暂无消耗记录，无法确定时间范围</div>';
+    $('timeLabel').textContent='当前时间';
+    $('time').textContent=date(NOW);
+    $('rate').textContent='—';
+    $('amount').textContent='0%';
+    plot.removeAttribute('aria-valuenow');
+    plot.removeAttribute('aria-valuetext');
+    return;
+  }
+  const W=plot.clientWidth,H=plot.clientHeight,x=44,y=H-29,top=16,h=y-top,w=W-x-21;
+  const precision=row.peak<.3?100:10,max=Math.ceil(row.peak*precision/3)*3/precision;
+  const live=w*row.now;
+  bounds={x,y,h,live,max};
+  let svg=rect(x+live,top,w-live,h,'#1c2027');
+  const text=(xx,yy,str,anchor='middle')=>'<text x="'+xx+'" y="'+yy+'" text-anchor="'+anchor+'">'+str+'</text>';
+  for(let i=0;i<=3;i++){
+    const yy=y-h*i/3;
+    svg+='<path d="M'+x+' '+yy+'h'+w+'" stroke="'+(i?'#2a3039':'#444c57')+'"/>';
+    if(scenario!=='latest')svg+=text(x-10,yy+4,fmt(max*i/3)+'%','end');
+  }
+  svg+=hatching(row,x,top,live,h);
+  const daily=row.hours===168, period=(daily?24:1)*HOUR;
+  const first=daily?Math.ceil((row.start+8*HOUR)/period)*period-8*HOUR:row.start;
+  for(let ms=first;ms<=row.end;ms+=period*(w<340?2:1)){
+    svg+=text(x+w*(ms-row.start)/(row.end-row.start),H-8,date(ms,daily?'day':'clock'));
+  }
+  svg+=trace(row,x,y,live,h,max,'#8fc5ff');
+  svg+='<path d="M'+(x+live)+' '+(top-4)+'V'+y+'" stroke="#80d8ba" stroke-width="1.25"/>'+
+    '<g id="probe"><path id="cross" stroke="#bedaff99" stroke-dasharray="3 3"/><circle r="7" fill="#94c9ff38"/><circle r="3.8" stroke="#11161d" stroke-width="1.5" fill="#badeff"/></g>';
+  plot.innerHTML='<svg aria-hidden="true" viewBox="0 0 '+W+' '+H+'">'+svg+'</svg>';
+  inspect(cursor);
+}
+function inspect(position){
+  if(!bounds)return;
+  cursor=Math.min(1,Math.max(0,position));
+  const r=current(),v=sample(r,cursor),{x,y,h,live,max}=bounds;
+  const px=x+live*cursor,py=y-h*(v.rate??0)/max;
+  $('probe').setAttribute('transform','translate('+px+' '+py+')');
+  $('probe').querySelectorAll('circle').forEach(c=>c.style.display=v.rate==null?'none':'');
+  $('cross').setAttribute('d',cursor===1?'':'M0 '+(y-h-py)+'V'+(y-py));
+  $('readout').dataset.gap=String(!!v.gap);
+  $('timeLabel').textContent=v.gap?'缺失历史':cursor===1?'当前时间':'采样时间';
+  $('time').textContent=date(r.start+cursor*r.elapsed*HOUR);
+  $('rate').innerHTML=v.rate==null?'未知':fmt(v.rate,r.peak<.3?3:2)+'% <small>/ 小时</small>';
+  $('amountLabel').textContent=v.gap?'整段增量':'累计用量';
+  $('amount').textContent=v.gap?(v.delta==null?'未知':'+'+percent(v.delta)):percent(v.amount);
+  $('plot').setAttribute('aria-valuenow',String(Math.round(cursor*100)));
+  $('plot').setAttribute('aria-valuetext',[$('timeLabel').textContent,$('time').textContent,'消耗速度'+$('rate').textContent,$('amountLabel').textContent+$('amount').textContent].join('，'));
+}
+function drawAll(){
+  cursor=1;
+  drawAccounts();drawPopup();drawModes();drawPlot();
+}
+function onSelect(id,fn){
+  $(id).addEventListener('click',e=>{
+    const btn=e.target.closest('button');
+    if(!btn)return;
+    fn(btn.dataset);
+    if(e.detail===0)$(id).querySelector('[aria-pressed=true]')?.focus({preventScroll:true});
+  });
+}
+onSelect('scenarios',d=>{
+  scenario=d.case;
+  $('scenarios').querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.case===scenario)));
+  drawAll();
+});
+onSelect('accounts',d=>{active=Number(d.index);drawAll()});
+onSelect('popup',d=>{
+  account().selected=Number(d.index);
+  $('popup').querySelectorAll('button').forEach((b,i)=>b.setAttribute('aria-pressed',String(i===account().selected)));
+  cursor=1;drawPlot();drawModes();
+});
+// 在原尺寸的轨道上就地读数，不额外占高度。选中行同时驱动右侧放大图。
+let hovered=null;
+function clearStrip(){
+  if(!hovered)return;
+  const {strip,label,initial,index}=hovered;
+  strip.removeAttribute('data-probe');
+  label.textContent=initial;
+  if(index===account().selected)inspect(1);
+  hovered=null;
+}
+$('popup').addEventListener('pointermove',e=>{
+  const strip=e.target.closest('.strip[data-time]');
+  if(hovered?.strip!==strip)clearStrip();
+  if(!strip)return;
+  const index=Number(strip.closest('button').dataset.index),row=account().rows[index];
+  const box=strip.getBoundingClientRect(),fraction=Math.min(1,Math.max(0,(e.clientX-box.left)/box.width));
+  const label=strip.nextElementSibling.firstElementChild;
+  hovered??={strip,label,index,initial:label.textContent};
+  const t=Math.min(1,fraction/row.now),v=sample(row,t);
+  strip.setAttribute('data-probe','');
+  strip.style.setProperty('--probe',fraction*100+'%');
+  label.textContent=fraction>row.now?'距重置还有 '+Math.ceil((row.end-NOW)/60000/60*10)/10+' 小时':
+    v.gap?'缺失历史 · 速度未知'+(v.delta==null?'':'　整段增量 +'+percent(v.delta)):
+    v.rate==null?'仅当前读数 · 已用 '+percent(row.used):
+    date(row.start+row.elapsed*t*HOUR)+'　'+fmt(v.rate,row.peak<.3?3:2)+'% / 小时　累计 '+percent(v.amount);
+  if(index===account().selected)inspect(t);
+});
+$('popup').addEventListener('pointerleave',clearStrip);
+onSelect('modes',d=>{mode=d.mode;drawAll()});
+$('height').addEventListener('input',e=>{height=Number(e.target.value);drawAccounts();drawPopup();drawModes()});
+function move(e){
+  if(bounds)inspect((e.clientX-$('plot').getBoundingClientRect().left-bounds.x)/bounds.live);
+}
+$('plot').addEventListener('pointermove',move);
+$('plot').addEventListener('pointerdown',move);
+$('plot').addEventListener('pointerleave',e=>{if(e.pointerType==='mouse')inspect(1)});
+$('plot').addEventListener('blur',()=>inspect(1));
+$('plot').addEventListener('keydown',e=>{
+  const step=(current().hours===168?1:1/60)/current().elapsed;
+  const next={ArrowLeft:cursor-step,ArrowRight:cursor+step,Home:0,End:1,Escape:1}[e.key];
+  if(next!==undefined){e.preventDefault();inspect(next)}
+});
+window.addEventListener('resize',()=>{dimensions();drawPlot()});
+drawAll();
+</script>
+</body>
+</html>

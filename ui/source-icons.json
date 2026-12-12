@@ -2,12 +2,14 @@
   "version": 1,
   "fallback": "icons/robot.svg",
   "rules": [
-    { "agents": ["Claude Code", "claude", "claudecode"], "icon": "icons/claudecode-color.svg" },
+    { "agents": ["Claude Code", "claude", "claudecode", "claude-cli"], "icon": "icons/claudecode-color.svg" },
     { "agents": ["Claude Desktop", "claudedesktop"], "icon": "icons/claude-color.svg" },
     { "agents": ["Antigravity Desktop", "antigravitydesktop"], "icon": "icons/antigravity-color.svg" },
-    { "agents": ["Antigravity CLI", "antigravitycli", "agycli", "Antigravity"], "icon": "icons/antigravity-color.svg" },
-    { "agents": ["Codex Desktop", "codexdesktop"], "icon": "icons/codex-color.svg" },
-    { "agents": ["Codex CLI", "codexcli"], "icon": "icons/codex-color.svg" },
+    { "agents": ["Antigravity CLI", "antigravitycli", "agycli"], "icon": "icons/antigravity-color.svg" },
+    { "agents": ["Antigravity"], "icon": "icons/antigravity-color.svg" },
+    { "agents": ["ChatGPT", "Codex Desktop", "codex_app"], "icon": "icons/openai.svg" },
+    { "agents": ["Codex CLI", "codexcli", "codex_cli_rs", "codex_exec"], "icon": "icons/codex-color.svg" },
+    { "agents": ["Codex VS Code", "codex_vscode"], "icon": "icons/codex-color.svg" },
     { "agents": ["Codex"], "icon": "icons/codex-color.svg" },
     { "agents": ["Kiro"], "icon": "icons/kiro-color.svg" },
     { "agents": ["Cursor"], "icon": "icons/cursor.svg" },
@@ -16,6 +18,16 @@
     { "agents": ["Qoder"], "icon": "icons/qoder.svg" },
     { "agents": ["CodeBuddy"], "icon": "icons/codebuddy-color.svg" },
     { "agents": ["Roo Code", "roo", "roocode"], "icon": "icons/roocode.svg" },
-    { "agents": ["Goose"], "icon": "icons/goose.svg" }
+    { "agents": ["Goose"], "icon": "icons/goose.svg" },
+    { "agents": ["Kilo Code", "kilo"], "icon": "icons/kilocode.svg" },
+    { "agents": ["Cline"], "icon": "icons/cline.svg" },
+    { "agents": ["OpenCode"], "icon": "icons/opencode.svg" },
+    { "agents": ["Cherry Studio"], "icon": "icons/cherrystudio-color.svg" },
+    { "agents": ["GitHub Copilot", "copilot"], "icon": "icons/githubcopilot.svg" },
+    { "agents": ["Gemini CLI", "google-gemini-cli"], "icon": "icons/geminicli-color.svg" },
+    { "agents": ["Devin"], "icon": "icons/devin-color.svg" },
+    { "agents": ["WorkBuddy"], "icon": "icons/workbuddy-color.svg" },
+    { "agents": ["Command Code"], "icon": "icons/commandcode.svg" },
+    { "agents": ["Qwen Code"], "icon": "icons/qwen-color.svg" }
   ]
 }

@@ -1,6 +1,7 @@
 //! Codex（Desktop / CLI）本地只读采集与运行态读取。
-//! 只读取 `~/.codex/sessions/**/rollout-*.jsonl` 中的元数据和 Token 计数，不读取或保存聊天正文。
+//! 从 rollout 日志采集元数据、Token 计数和桌面端额度快照，不保存聊天正文。
 
+use crate::telemetry::{Quota, QuotaWindow};
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -10,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-pub const AGENT_DESKTOP: &str = "Codex Desktop";
+pub const AGENT_DESKTOP: &str = "ChatGPT";
 pub const AGENT_CLI: &str = "Codex CLI";
 pub const PROVIDER: &str = "codex";
 pub const RID_PREFIX: &str = "codex:";
@@ -20,7 +21,12 @@ const MIN_DURATION_MS: i64 = 100;
 const RUNNING_STALE_SECS: i64 = 15 * 60;
 const ACTIVE_SCAN_WINDOW_SECS: i64 = 10 * 60;
 const FULL_SWEEP_INTERVAL_SECS: u64 = 60;
-const CURSOR_CACHE_VERSION: u32 = 1;
+// 旧游标只含最后一条额度，升级时重扫一次，按 rid 去重。
+const CURSOR_CACHE_VERSION: u32 = 5;
+
+pub(crate) fn cursor_cache_name() -> String {
+    format!("codex-cursors-v{CURSOR_CACHE_VERSION}.json")
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodexConfig {
@@ -75,8 +81,99 @@ pub struct CodexLiveUpdate {
     pub titles: HashMap<String, String>,
     pub child_labels: HashMap<String, String>,
     pub running: Vec<CodexRunningSession>,
+    pub quota: Option<Quota>,
     pub metadata_changed: bool,
     pub ledger_updated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DesktopQuota {
+    timestamp_ms: i64,
+    plan: String,
+    windows: Vec<DesktopWindow>,
+    balance: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DesktopWindow {
+    used_percent: f64,
+    window_minutes: u32,
+    resets_at: Option<i64>,
+}
+
+impl DesktopQuota {
+    fn parse(timestamp_ms: i64, limits: &Value) -> Option<Self> {
+        if limits["limit_id"].as_str().is_some_and(|id| id != "codex") {
+            return None;
+        }
+        let windows: Vec<_> = ["primary", "secondary"]
+            .into_iter()
+            .filter_map(|key| DesktopWindow::deserialize(&limits[key]).ok())
+            .filter(|w| w.window_minutes > 0 && (0.0..=100.0).contains(&w.used_percent))
+            .collect();
+        if windows.is_empty() {
+            return None;
+        }
+        let credits = &limits["credits"];
+        let balance = if credits["unlimited"] == true {
+            Some("积分不限量".into())
+        } else if credits["has_credits"] == true {
+            let value = &credits["balance"];
+            value
+                .as_f64()
+                .or_else(|| value.as_str()?.parse::<f64>().ok())
+                .filter(|n| n.is_finite())
+                .map(|n| format!("{n:.2} 积分"))
+        } else {
+            None
+        };
+        Some(Self {
+            timestamp_ms,
+            plan: limits["plan_type"].as_str().unwrap_or_default().to_owned(),
+            windows,
+            balance,
+        })
+    }
+
+    fn current(&self, now: DateTime<Utc>) -> Option<Quota> {
+        let mut windows = Vec::new();
+        for w in &self.windows {
+            let minutes = w.window_minutes;
+            let reset = w
+                .resets_at
+                .and_then(|s| DateTime::<Utc>::from_timestamp(s, 0));
+            let expires = reset.map_or(self.timestamp_ms / 1000 + i64::from(minutes) * 60, |t| {
+                t.timestamp()
+            });
+            if expires <= now.timestamp() {
+                continue;
+            }
+            let name = match minutes {
+                10080 => "每周".into(),
+                m if m % 1440 == 0 => format!("{}天", m / 1440),
+                m if m % 60 == 0 => format!("{}h", m / 60),
+                m => format!("{m}m"),
+            };
+            windows.push(QuotaWindow {
+                name,
+                used: Some(w.used_percent),
+                remaining: Some(100.0 - w.used_percent),
+                resets_at: reset.map(|t| t.to_rfc3339()),
+                ..Default::default()
+            });
+        }
+        (!windows.is_empty()).then(|| Quota {
+            provider: PROVIDER.into(),
+            name: AGENT_DESKTOP.into(),
+            user: AGENT_DESKTOP.into(),
+            kind: "subscription".into(),
+            plan: self.plan.clone(),
+            windows,
+            balance: self.balance.clone(),
+            read_at: Some(format_utc_ms(self.timestamp_ms)),
+            ..Default::default()
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -124,20 +221,42 @@ struct RolloutCursor {
     child_label: Option<String>,
     cwd_label: String,
     skip_gateway: bool,
+    desktop_openai: bool,
+    quota: Option<Box<DesktopQuota>>,
     current_model: String,
     current_effort: String,
     current_turn: i64,
     current_turn_id: Option<String>,
     current_turn_start_ms: Option<i64>,
     step_start_ms: Option<i64>,
+    first_output_ms: Option<i64>,
     last_total_tokens: Option<(u64, u64, u64)>,
     token_seq: u64,
     active_turn: Option<ActiveTurn>,
 }
 
+impl RolloutCursor {
+    fn start_step(&mut self, start_ms: Option<i64>) {
+        self.step_start_ms = start_ms;
+        self.first_output_ms = None;
+    }
+
+    fn note_output(&mut self, started_ms: Option<i64>, event_ms: Option<i64>) {
+        let (Some(start), Some(first), Some(end)) = (self.step_start_ms, started_ms, event_ms)
+        else {
+            return;
+        };
+        if start < first && first <= end {
+            self.first_output_ms = Some(self.first_output_ms.map_or(first, |ms| ms.min(first)));
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct PersistedCursorFile {
     version: u32,
+    #[serde(default)]
+    quota_history: crate::quota_history::History,
     cursors: HashMap<String, PersistedRolloutCursor>,
 }
 
@@ -160,6 +279,10 @@ struct PersistedRolloutCursor {
     #[serde(default)]
     skip_gateway: bool,
     #[serde(default)]
+    desktop_openai: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quota: Option<Box<DesktopQuota>>,
+    #[serde(default)]
     current_model: String,
     #[serde(default)]
     current_effort: String,
@@ -172,6 +295,8 @@ struct PersistedRolloutCursor {
     #[serde(default)]
     step_start_ms: Option<i64>,
     #[serde(default)]
+    first_output_ms: Option<i64>,
+    #[serde(default)]
     last_total_tokens: Option<(u64, u64, u64)>,
     #[serde(default)]
     token_seq: u64,
@@ -183,6 +308,8 @@ struct PersistedRolloutCursor {
 struct SeenRow<'a> {
     #[serde(default, borrow)]
     rid: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    ttft_exact: Option<bool>,
 }
 
 #[derive(Default)]
@@ -277,10 +404,13 @@ pub struct CodexCollector {
     cursor_cache_path: Option<PathBuf>,
     gateway_cache: GatewayProviderCache,
     files: HashMap<PathBuf, RolloutCursor>,
-    seen: HashSet<String>,
+    // 记录 rid 是否仍需回填，避免重复事件触发整份账本的重写。
+    seen: HashMap<String, bool>,
     last_titles: HashMap<String, String>,
     last_child_labels: HashMap<String, String>,
     last_running: Vec<CodexRunningSession>,
+    last_quota: Option<Quota>,
+    quota_history: crate::quota_history::History,
     last_full_sweep: Option<std::time::Instant>,
     seen_loaded: bool,
     cursors_loaded: bool,
@@ -294,10 +424,12 @@ impl CodexCollector {
             cursor_cache_path: None,
             gateway_cache: GatewayProviderCache::default(),
             files: HashMap::new(),
-            seen: HashSet::new(),
+            seen: HashMap::new(),
             last_titles: HashMap::new(),
             last_child_labels: HashMap::new(),
             last_running: Vec::new(),
+            last_quota: None,
+            quota_history: Default::default(),
             last_full_sweep: None,
             seen_loaded: false,
             cursors_loaded: false,
@@ -326,7 +458,8 @@ impl CodexCollector {
         while reader.read_line(&mut line).unwrap_or(0) > 0 {
             if let Ok(row) = serde_json::from_str::<SeenRow<'_>>(&line) {
                 if let Some(rid) = row.rid.as_deref().filter(|s| !s.is_empty()) {
-                    self.seen.insert(rid.to_owned());
+                    self.seen
+                        .insert(rid.to_owned(), row.ttft_exact != Some(true));
                 }
             }
             line.clear();
@@ -350,6 +483,7 @@ impl CodexCollector {
         if parsed.version != CURSOR_CACHE_VERSION {
             return;
         }
+        self.quota_history = parsed.quota_history;
         for (file_path, entry) in parsed.cursors {
             let modified = entry
                 .modified_secs
@@ -370,12 +504,15 @@ impl CodexCollector {
                     child_label: entry.child_label,
                     cwd_label: entry.cwd_label,
                     skip_gateway: entry.skip_gateway,
+                    desktop_openai: entry.desktop_openai,
+                    quota: entry.quota,
                     current_model: entry.current_model,
                     current_effort: entry.current_effort,
                     current_turn: entry.current_turn,
                     current_turn_id: entry.current_turn_id,
                     current_turn_start_ms: entry.current_turn_start_ms,
                     step_start_ms: entry.step_start_ms,
+                    first_output_ms: entry.first_output_ms,
                     last_total_tokens: entry.last_total_tokens,
                     token_seq: entry.token_seq,
                     active_turn: entry.active_turn,
@@ -414,12 +551,15 @@ impl CodexCollector {
                     child_label: cursor.child_label.clone(),
                     cwd_label: cursor.cwd_label.clone(),
                     skip_gateway: cursor.skip_gateway,
+                    desktop_openai: cursor.desktop_openai,
+                    quota: cursor.quota.clone(),
                     current_model: cursor.current_model.clone(),
                     current_effort: cursor.current_effort.clone(),
                     current_turn: cursor.current_turn,
                     current_turn_id: cursor.current_turn_id.clone(),
                     current_turn_start_ms: cursor.current_turn_start_ms,
                     step_start_ms: cursor.step_start_ms,
+                    first_output_ms: cursor.first_output_ms,
                     last_total_tokens: cursor.last_total_tokens,
                     token_seq: cursor.token_seq,
                     active_turn: cursor.active_turn.clone(),
@@ -428,6 +568,7 @@ impl CodexCollector {
         }
         let payload = PersistedCursorFile {
             version: CURSOR_CACHE_VERSION,
+            quota_history: self.quota_history.clone(),
             cursors,
         };
         let Ok(json) = serde_json::to_vec(&payload) else {
@@ -463,10 +604,11 @@ impl CodexCollector {
             self.last_full_sweep = Some(std::time::Instant::now());
         }
 
-        let mut new_lines = Vec::new();
+        let mut batch = UsageBatch::default();
         let mut cursors_changed = false;
+        self.quota_history.prune(now.timestamp());
         for path in targets {
-            cursors_changed |= self.scan_rollout_file(&path, &mut new_lines);
+            cursors_changed |= self.scan_rollout_file(&path, &mut batch, now);
         }
 
         // 清理已从磁盘删除的旧游标（仅在全量扫描时回收，避免热路径额外 stat）。
@@ -478,13 +620,22 @@ impl CodexCollector {
             }
         }
 
-        let ledger_write_ok = if !new_lines.is_empty() {
-            append_lines(&self.ledger_path, &new_lines).is_ok()
-        } else {
-            true
-        };
-        let ledger_updated = !new_lines.is_empty() && ledger_write_ok;
-        if cursors_changed && ledger_write_ok {
+        let backfill = batch.backfill(&self.ledger_path);
+        let appended =
+            !batch.lines.is_empty() && append_lines(&self.ledger_path, &batch.lines).is_ok();
+        let ledger_updated = appended || matches!(backfill, Ok(true));
+        if backfill.is_err() || (!batch.lines.is_empty() && !appended) {
+            // 写入失败后从上次成功保存的位置重试，不能让新游标跳过未落盘的记录。
+            self.files.clear();
+            self.seen.clear();
+            self.seen_loaded = false;
+            self.cursors_loaded = false;
+            self.last_full_sweep = None;
+            return CodexLiveUpdate {
+                ledger_updated,
+                ..Default::default()
+            };
+        } else if cursors_changed {
             self.save_cursors();
         }
 
@@ -546,25 +697,35 @@ impl CodexCollector {
                 .then_with(|| a.conversation_id.cmp(&b.conversation_id))
         });
 
-        let metadata_changed = titles != self.last_titles
+        let mut quota = self
+            .files
+            .values()
+            .filter_map(|cursor| cursor.quota.as_deref())
+            .max_by_key(|reading| reading.timestamp_ms)
+            .and_then(|reading| reading.current(now));
+        if let Some(quota) = &mut quota {
+            self.quota_history
+                .record("codex", quota, now.timestamp(), true);
+        }
+        let metadata_changed = quota != self.last_quota
+            || titles != self.last_titles
             || child_labels != self.last_child_labels
             || running != self.last_running;
         if !metadata_changed {
             return CodexLiveUpdate {
-                titles: HashMap::new(),
-                child_labels: HashMap::new(),
-                running: Vec::new(),
-                metadata_changed: false,
                 ledger_updated,
+                ..Default::default()
             };
         }
         self.last_titles = titles.clone();
         self.last_child_labels = child_labels.clone();
         self.last_running = running.clone();
+        self.last_quota = quota.clone();
         CodexLiveUpdate {
             titles,
             child_labels,
             running,
+            quota,
             metadata_changed: true,
             ledger_updated,
         }
@@ -618,7 +779,7 @@ impl CodexCollector {
         result
     }
 
-    fn scan_rollout_file(&mut self, path: &Path, out: &mut Vec<String>) -> bool {
+    fn scan_rollout_file(&mut self, path: &Path, out: &mut UsageBatch, now: DateTime<Utc>) -> bool {
         let Some(stamp) = FileStamp::read(path) else {
             return false;
         };
@@ -681,7 +842,14 @@ impl CodexCollector {
                         }
                         let originator = p.get("originator").and_then(Value::as_str).unwrap_or("");
                         let source_val = p.get("source");
-                        cursor.agent = classify_agent(originator, source_val).to_owned();
+                        let client = classify_agent(originator, source_val);
+                        cursor.agent = p
+                            .get("harness")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(crate::harness::label)
+                            .unwrap_or(client)
+                            .to_owned();
                         if let Some((parent, child_label)) = extract_subagent_info(source_val) {
                             cursor.parent_session_id = Some(parent);
                             if let Some(label) = child_label {
@@ -699,6 +867,8 @@ impl CodexCollector {
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         cursor.skip_gateway = self.gateway_cache.is_gateway_provider(provider);
+                        cursor.desktop_openai = client == AGENT_DESKTOP
+                            && matches!(provider, "" | "openai" | "chatgpt");
                     }
                 }
                 "turn_context" => {
@@ -726,7 +896,7 @@ impl CodexCollector {
                             cursor.current_turn += 1;
                             cursor.current_turn_id = turn_id;
                             cursor.current_turn_start_ms = ts_ms;
-                            cursor.step_start_ms = ts_ms;
+                            cursor.start_step(ts_ms);
                         }
                     }
                 }
@@ -740,11 +910,9 @@ impl CodexCollector {
                                 | "local_shell_call_output"
                                 | "mcp_tool_call_output"
                         ) {
-                            if let Some(ms) = ts_ms {
-                                cursor.step_start_ms = Some(ms);
-                                touch_active_turn(&mut cursor.active_turn, ms, ts_str);
-                            }
-                        } else if let Some(ms) = ts_ms {
+                            cursor.start_step(ts_ms);
+                        }
+                        if let Some(ms) = ts_ms {
                             touch_active_turn(&mut cursor.active_turn, ms, ts_str);
                         }
                     }
@@ -799,6 +967,7 @@ impl CodexCollector {
                             cursor.current_turn += 1;
                             cursor.current_turn_id = turn_id;
                             cursor.current_turn_start_ms = ts_ms;
+                            cursor.start_step(None);
                         }
                         let rid = match p
                             .get("response_id")
@@ -825,9 +994,7 @@ impl CodexCollector {
                             usage,
                             out,
                         );
-                        if let Some(ms) = ts_ms {
-                            cursor.step_start_ms = Some(ms);
-                        }
+                        cursor.start_step(ts_ms);
                     }
                 }
                 "event_msg" => {
@@ -851,7 +1018,7 @@ impl CodexCollector {
                             cursor.current_turn += 1;
                             cursor.current_turn_id = turn_id.clone();
                             cursor.current_turn_start_ms = started_ms;
-                            cursor.step_start_ms = started_ms;
+                            cursor.start_step(started_ms);
                             if let Some(ms) = started_ms {
                                 let ts_rfc = if !ts_str.is_empty() {
                                     ts_str.to_owned()
@@ -869,7 +1036,7 @@ impl CodexCollector {
                         }
                         "task_complete" | "turn_aborted" => {
                             cursor.active_turn = None;
-                            cursor.step_start_ms = None;
+                            cursor.start_step(None);
                         }
                         "item_completed" => {
                             let item_type = p
@@ -877,18 +1044,49 @@ impl CodexCollector {
                                 .and_then(|v| v.get("type"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
-                            if item_type == "UserMessage" {
-                                if let Some(ms) = ts_ms {
-                                    cursor.step_start_ms = Some(ms);
-                                    touch_active_turn(&mut cursor.active_turn, ms, ts_str);
-                                }
-                            } else if let Some(ms) = ts_ms {
+                            let turn = p.get("turn_id").and_then(Value::as_str);
+                            if turn
+                                .zip(cursor.current_turn_id.as_deref())
+                                .is_some_and(|(a, b)| a != b)
+                            {
+                                continue;
+                            }
+                            // task_complete 的首字延迟覆盖整轮，不能分摊给各次模型请求。
+                            // 仅取当前步最早的模型输出开始时间，排除工具执行和消息完成时间。
+                            match item_type {
+                                "UserMessage" => cursor.start_step(ts_ms),
+                                "Reasoning" | "AgentMessage" => cursor.note_output(
+                                    p.get("started_at_ms").and_then(Value::as_i64),
+                                    ts_ms,
+                                ),
+                                _ => {}
+                            }
+                            if let Some(ms) = ts_ms {
                                 touch_active_turn(&mut cursor.active_turn, ms, ts_str);
                             }
                         }
                         "token_count" => {
                             if cursor.skip_gateway {
                                 continue;
+                            }
+                            // 额度也会随空 info 或已计入账本的重复 token_count 到达。
+                            if let Some(ms) = ts_ms.filter(|_| cursor.desktop_openai) {
+                                if let Some(reading) = p
+                                    .get("rate_limits")
+                                    .and_then(|limits| DesktopQuota::parse(ms, limits))
+                                {
+                                    if let Some(mut quota) = reading.current(now) {
+                                        self.quota_history.record(
+                                            "codex",
+                                            &mut quota,
+                                            now.timestamp(),
+                                            false,
+                                        );
+                                    }
+                                    if cursor.quota.as_ref().is_none_or(|q| ms >= q.timestamp_ms) {
+                                        cursor.quota = Some(Box::new(reading));
+                                    }
+                                }
                             }
                             let Some(info) = p.get("info").and_then(Value::as_object) else {
                                 continue;
@@ -939,8 +1137,8 @@ impl CodexCollector {
                                 usage,
                                 out,
                             );
+                            cursor.start_step(ts_ms);
                             if let Some(ms) = ts_ms {
-                                cursor.step_start_ms = Some(ms);
                                 touch_active_turn(&mut cursor.active_turn, ms, ts_str);
                             }
                         }
@@ -983,16 +1181,72 @@ fn parse_usage_counts(value: &Value) -> Option<UsageCounts> {
     })
 }
 
+#[derive(Default)]
+struct UsageBatch {
+    lines: Vec<String>,
+    // 仅重扫已入账的请求时产生。序号生成的 rid 还需核对完成时间，避免误配。
+    timings: HashMap<String, (i64, f64)>,
+}
+
+impl UsageBatch {
+    fn backfill(&self, path: &Path) -> std::io::Result<bool> {
+        if self.timings.is_empty() {
+            return Ok(false);
+        }
+        let mut reader = BufReader::new(File::open(path)?);
+        let tmp = path.with_extension(format!("ttft-{}.tmp", std::process::id()));
+        let mut writer = std::io::BufWriter::new(File::create(&tmp)?);
+        let result = (|| {
+            let mut line = Vec::new();
+            let mut changed = false;
+            while reader.read_until(b'\n', &mut line)? > 0 {
+                if let Some(row) = self.patched_row(&line) {
+                    writeln!(writer, "{row}")?;
+                    changed = true;
+                } else {
+                    writer.write_all(&line)?;
+                }
+                line.clear();
+            }
+            writer.flush()?;
+            drop(writer);
+            drop(reader);
+            if changed {
+                fs::rename(&tmp, path)?;
+            }
+            Ok(changed)
+        })();
+        if !matches!(result, Ok(true)) {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
+
+    fn patched_row(&self, line: &[u8]) -> Option<Value> {
+        let mut row: Value = serde_json::from_slice(line).ok()?;
+        let &(end, ttft) = self.timings.get(row["rid"].as_str()?)?;
+        if row["ttft_exact"] == true
+            || parse_rfc3339_ms(row["t"].as_str()?)? != end
+            || row["ms"].as_f64()? <= ttft
+        {
+            return None;
+        }
+        row["ttft_ms"] = json!(ttft);
+        row["ttft_exact"] = json!(true);
+        Some(row)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_usage_record(
     cursor: &RolloutCursor,
-    seen: &mut HashSet<String>,
+    seen: &mut HashMap<String, bool>,
     rid: String,
     ts_str: &str,
     ts_ms: Option<i64>,
     model: &str,
     usage: UsageCounts,
-    out: &mut Vec<String>,
+    out: &mut UsageBatch,
 ) {
     if cursor.session_id.is_empty() || ts_str.is_empty() {
         return;
@@ -1000,9 +1254,23 @@ fn emit_usage_record(
     if usage.input_total == 0 && usage.output == 0 {
         return;
     }
-    if !seen.insert(rid.clone()) {
+    let duration_ms = ts_ms
+        .zip(cursor.step_start_ms)
+        .and_then(|(end, start)| compute_step_duration(start, end, usage.output));
+    let ttft_ms = duration_ms.and_then(|duration| {
+        let delay = (cursor.first_output_ms? - cursor.step_start_ms?) as f64;
+        (usage.output > 0 && delay > 0.0 && delay < duration).then_some(delay)
+    });
+    if let Some(needs_backfill) = seen.get_mut(&rid) {
+        if *needs_backfill {
+            if let (Some(end), Some(ttft)) = (ts_ms, ttft_ms) {
+                out.timings.insert(rid, (end, ttft));
+                *needs_backfill = false;
+            }
+        }
         return;
     }
+    seen.insert(rid.clone(), false);
     // OpenAI / Codex 的 input_tokens 已包含 cached_input_tokens；
     // 写入 magpie-hud 账本时拆分为未命中输入 `in` 与 `cache_read`，
     // 使 `in + cache_read + out = total_tokens` 且缓存命中率与定价口径完全一致。
@@ -1024,10 +1292,6 @@ fn emit_usage_record(
     } else {
         model.trim()
     };
-    let duration_ms = ts_ms
-        .zip(cursor.step_start_ms)
-        .and_then(|(end, start)| compute_step_duration(start, end, usage.output));
-
     let mut record = json!({
         "t": ts_str,
         "session": root_session,
@@ -1054,10 +1318,14 @@ fn emit_usage_record(
     }
     if let Some(ms) = duration_ms {
         obj.insert("ms".into(), json!(round_tenths(ms)));
-        obj.insert("ttft_ms".into(), json!(0.0));
+        // 缺少输出时间时仍保留整步 TPS，排除占位零值的首响样本。
+        obj.insert("ttft_ms".into(), json!(ttft_ms.unwrap_or(0.0)));
+        if ttft_ms.is_some() {
+            obj.insert("ttft_exact".into(), json!(true));
+        }
     }
     if let Ok(serialized) = serde_json::to_string(&record) {
-        out.push(serialized);
+        out.lines.push(serialized);
     }
 }
 
@@ -1087,10 +1355,14 @@ fn touch_active_turn(active: &mut Option<ActiveTurn>, ms: i64, ts_str: &str) {
     }
 }
 
-/// 根据 Codex `session_meta` 的 `originator` 与 `source` 区分 `Codex Desktop` 和 `Codex CLI`。
+/// 兼容桌面端日志中的旧来源名 Codex Desktop。
 pub fn classify_agent(originator: &str, source: Option<&Value>) -> &'static str {
+    if let Some(name) = crate::harness::known(originator).filter(|name| *name != "Codex") {
+        return name;
+    }
     let orig = originator.trim().to_lowercase();
-    if orig.contains("desktop")
+    if orig == "chatgpt"
+        || orig.contains("desktop")
         || orig.contains("vscode")
         || orig.contains("codex_app")
         || orig.contains("codex-app")
@@ -1297,6 +1569,10 @@ mod tests {
 
     #[test]
     fn classifies_desktop_cli_and_subagents() {
+        assert_eq!(classify_agent("cursor/2.0", Some(&json!("cli"))), "Cursor");
+        assert_eq!(classify_agent("codeium", None), "Windsurf");
+        assert_eq!(classify_agent("codex_vscode", None), "Codex VS Code");
+        assert_eq!(classify_agent("ChatGPT", None), "ChatGPT");
         assert_eq!(
             classify_agent("Codex Desktop", Some(&json!("vscode"))),
             AGENT_DESKTOP
@@ -1320,6 +1596,137 @@ mod tests {
         );
         assert_eq!(classify_agent("", Some(&json!("vscode"))), AGENT_DESKTOP);
         assert_eq!(classify_agent("", Some(&json!("cli"))), AGENT_CLI);
+    }
+
+    #[test]
+    fn collects_step_ttft_across_restart_and_backfills_old_rows_once() {
+        let dir = temp_dir("ttft");
+        let sessions = dir.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join("rollout-ttft.jsonl");
+        let ledger = dir.join("usage.jsonl");
+        let cache = dir.join("cursor.json");
+        let collector = || {
+            CodexCollector::new(
+                CodexConfig {
+                    enabled: true,
+                    home_dir: Some(dir.clone()),
+                },
+                ledger.clone(),
+            )
+            .with_cursor_cache(cache.clone())
+        };
+        let t0 = parse_rfc3339_ms("2026-12-12T02:00:00Z").unwrap();
+        let event = |offset: i64, kind: &str, payload: Value| {
+            json!({"timestamp":format_utc_ms(t0 + offset),"type":kind,"payload":payload})
+                .to_string()
+        };
+        let item = |kind: &str, start: i64, end: i64| {
+            event(
+                end,
+                "event_msg",
+                json!({
+                    "type":"item_completed", "turn_id":"t1", "item":{"type":kind},
+                    "started_at_ms": t0 + start, "completed_at_ms": t0 + end
+                }),
+            )
+        };
+        let usage = |id: &str, end: i64| {
+            event(
+                end,
+                "token_usage_record",
+                json!({
+                    "turn_id":"t1", "response_id":id, "model":"gpt-6.3-astra",
+                    "usage":{"input_tokens":100,"output_tokens":60}
+                }),
+            )
+        };
+        append_lines(
+            &rollout,
+            &[
+                event(
+                    0,
+                    "session_meta",
+                    json!({"id":"s1","originator":"Codex Desktop"}),
+                ),
+                event(
+                    0,
+                    "event_msg",
+                    json!({"type":"task_started","turn_id":"t1"}),
+                ),
+                item("UserMessage", 100, 100),
+                item("CommandExecution", 200, 300),
+                item("Reasoning", 1100, 1600),
+                item("AgentMessage", 1700, 2050),
+            ],
+        )
+        .unwrap();
+        assert!(!collector().poll().ledger_updated);
+        append_lines(
+            &rollout,
+            &[
+                usage("a", 2100),
+                event(
+                    5000,
+                    "response_item",
+                    json!({"type":"function_call_output"}),
+                ),
+                item("AgentMessage", 5500, 6400),
+                usage("b", 6500),
+                item("Reasoning", 6100, 6600),
+                item("AgentMessage", 8000, 6800),
+                usage("c", 7500),
+                event(
+                    7600,
+                    "event_msg",
+                    json!({"type":"task_complete","time_to_first_token_ms":7000}),
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(collector().poll().ledger_updated);
+        let read_rows = || {
+            fs::read_to_string(&ledger)
+                .unwrap()
+                .lines()
+                .map(|s| serde_json::from_str::<Value>(s).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let mut rows = read_rows();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["ttft_ms"], 1000.0);
+        assert_eq!(rows[1]["ttft_ms"], 500.0);
+        assert_eq!(rows[2]["ttft_ms"], 0.0);
+        assert!(rows[2].get("ttft_exact").is_none());
+        let day = DateTime::from_timestamp_millis(t0)
+            .unwrap()
+            .with_timezone(&Local)
+            .date_naive();
+        let mut stats = crate::usage::UsageLedger::new(day);
+        for row in &rows {
+            stats.ingest(row.to_string().as_bytes());
+        }
+        let snap = stats.snapshot("local", "ready", None);
+        assert_eq!(snap.daily.ttft_samples, 2);
+        assert_eq!(snap.model_usage[0].ttft_ms_samples, [1000, 500]);
+        assert_eq!(snap.model_usage[0].speed_tps_x10, [600, 600, 600]);
+
+        // 模拟旧游标与占位值，保留已有真实值和无关字段。
+        let mut old_cache: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+        old_cache["version"] = json!(CURSOR_CACHE_VERSION - 1);
+        fs::write(&cache, old_cache.to_string()).unwrap();
+        rows[0].as_object_mut().unwrap().remove("ttft_exact");
+        rows[0]["ttft_ms"] = json!(0);
+        rows[0]["extra"] = json!("keep");
+        rows[1]["ttft_ms"] = json!(400);
+        fs::write(&ledger, format!("{}\n{}\n{}\n", rows[0], rows[1], rows[2])).unwrap();
+        assert!(collector().poll().ledger_updated);
+        rows[0]["ttft_exact"] = json!(true);
+        rows[0]["ttft_ms"] = json!(1000.0);
+        assert_eq!(read_rows(), rows);
+        assert!(!collector().poll().ledger_updated);
+        assert_eq!(read_rows(), rows);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1376,6 +1783,12 @@ mod tests {
                 "type": "event_msg",
                 "payload": {
                     "type": "token_count",
+                    "rate_limits": {
+                        "limit_id": "codex", "plan_type": "plus",
+                        "primary": {"used_percent": 13.5, "window_minutes": 300},
+                        "secondary": {"used_percent": 28, "window_minutes": 10080},
+                        "credits": {"has_credits": true, "balance": "123.45600"}
+                    },
                     "info": {
                         "total_token_usage": { "input_tokens": 21067, "cached_input_tokens": 15232, "output_tokens": 13 },
                         "last_token_usage": { "input_tokens": 21067, "cached_input_tokens": 15232, "output_tokens": 13 }
@@ -1425,6 +1838,14 @@ mod tests {
                 "payload": { "turn_id": "c1", "model": "gpt-6.2-astra", "effort": "medium" }
             }),
             json!({
+                "timestamp": "2026-12-11T07:20:14.000Z",
+                "type": "event_msg",
+                "payload": {
+                    "type":"item_completed", "turn_id":"c1", "item":{"type":"AgentMessage"},
+                    "started_at_ms":parse_rfc3339_ms("2026-12-11T07:20:11.100Z")
+                }
+            }),
+            json!({
                 "timestamp": "2026-12-11T07:20:14.100Z",
                 "type": "event_msg",
                 "payload": {
@@ -1441,6 +1862,7 @@ mod tests {
                 "type": "event_msg",
                 "payload": {
                     "type": "token_count",
+                    "rate_limits": {"primary": {"used_percent": 99, "window_minutes": 300}},
                     "info": {
                         "total_token_usage": { "input_tokens": 10000, "cached_input_tokens": 8000, "output_tokens": 500 },
                         "last_token_usage": { "input_tokens": 10000, "cached_input_tokens": 8000, "output_tokens": 500 }
@@ -1490,7 +1912,7 @@ mod tests {
         .unwrap();
 
         let ledger_path = dir.join("codex-usage.jsonl");
-        let cursor_path = dir.join("codex-cursors-v1.json");
+        let cursor_path = dir.join(cursor_cache_name());
         let mut collector = CodexCollector::new(
             CodexConfig {
                 enabled: true,
@@ -1509,6 +1931,13 @@ mod tests {
         assert_eq!(update.running.len(), 1);
         assert_eq!(update.running[0].agent, AGENT_DESKTOP);
         assert_eq!(update.running[0].conversation_id, "sess-desktop-1");
+        let quota = update.quota.as_ref().unwrap();
+        assert_eq!(quota.user, "ChatGPT");
+        assert_eq!(quota.plan, "plus");
+        assert_eq!(quota.balance.as_deref(), Some("123.46 积分"));
+        assert_eq!(quota.windows[0].name, "5h");
+        assert_eq!(quota.windows[0].used, Some(13.5));
+        assert_eq!(quota.windows[1].remaining, Some(72.0));
         assert_eq!(update.running[0].model, "gpt-6.2-sol");
 
         let text = fs::read_to_string(&ledger_path).unwrap();
@@ -1538,6 +1967,8 @@ mod tests {
         assert_eq!(c["cache_read"], 8000);
         assert_eq!(c["out"], 500);
         assert!((c["ms"].as_f64().unwrap() - 4000.0).abs() < 1.0);
+        assert_eq!(c["ttft_ms"], 1000.0);
+        assert_eq!(c["ttft_exact"], true);
 
         // 重启后从 cursor 缓存恢复，再次轮询不重复写入
         let mut collector2 = CodexCollector::new(
@@ -1550,6 +1981,12 @@ mod tests {
         .with_cursor_cache(cursor_path);
         let update2 = collector2.poll_at(now);
         assert!(!update2.ledger_updated);
+        assert_eq!(update2.quota, update.quota);
+        assert!(!collector2.poll_at(now).metadata_changed);
+        let after_reset = collector2.poll_at(now + chrono::Duration::hours(5));
+        assert_eq!(after_reset.quota.unwrap().windows[0].name, "每周");
+        let expired = collector2.poll_at(now + chrono::Duration::days(7));
+        assert!(expired.metadata_changed && expired.quota.is_none());
         let rows_after: Vec<Value> = fs::read_to_string(&ledger_path)
             .unwrap()
             .lines()

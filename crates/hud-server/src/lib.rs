@@ -588,7 +588,7 @@ async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
         json!({"protocolVersion":1,"instanceId":app.instance_id,"bootId":app.boot_id,
         "timezone":app.config.timezone.clone().unwrap_or_else(hud_core::paths::local_timezone),
         "serverNow":chrono::Local::now().to_rfc3339(),
-        "features":{"fullSnapshots":true,"history":true,"details":true,"detailsPaged":true,"sourceFilter":true},"collectors":health}),
+        "features":{"fullSnapshots":true,"history":true,"details":true,"detailsPaged":true,"sourceFilter":true,"harnessFilter":true},"collectors":health}),
     )
 }
 async fn snapshot(State(app): State<Arc<App>>) -> Response {

@@ -162,6 +162,7 @@ pub fn parse_agy_usage_json(raw: &str, read_at: &str) -> Result<Vec<Quota>, Stri
                 unit: None,
                 family: Some(display_name.clone()),
                 pool: None,
+                samples: Vec::new(),
             });
         }
         if group_windows.is_empty() {

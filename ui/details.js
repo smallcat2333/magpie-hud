@@ -4,7 +4,7 @@
   const { aggregate, group, filter, requestPage } = window.usageDetailsData;
   const metricNames = { tokens: 'Token', speed: 'TPS', cost: '费用估值', cache: '缓存命中', calls: '调用次数', average: '均次费用' };
   const units = { tokens: 'tok', speed: 'tok/s', cost: '$', cache: '%', calls: '次', average: '$/次' };
-  const filterNames = { sourceKey: 'Agent / 来源', model: '模型', provider: '供应商', accountKey: '账号', effort: '强度' };
+  const filterNames = { sourceKey: 'Harness / 来源', model: '模型', provider: '供应商', accountKey: '账号', effort: '强度' };
   const filters = Object.fromEntries(Object.keys(filterNames).map(k => [k, new Set()]));
   let data = null, metric = 'tokens', view = 'trend', mode = 'groups', session = '', cycle = null;
   let page = 0, request = 0, drill = null, sort = 'value', descending = true, loading = false;
@@ -52,6 +52,7 @@
   function serverNow() { return window.HudData.now ? window.HudData.now() : Date.now(); }
   function sourceLabel(r) { return `${r.agent} · ${r.callerKeyName && r.callerKeyName !== '本机' ? window.hudRedact.text(r.callerKeyName) : (r.callerKeyName || '本机')}`; }
   function rowLabel(key, value) {
+    if (key === 'sourceKey' && value.startsWith('harness:')) return value.slice(8) + ' · 全部来源';
     if (key === 'sourceKey') return labels.get(value) || '所选来源（此范围暂无记录）';
     if (key === 'accountKey') { try { const [p,a] = JSON.parse(value); return `${p || '供应商未记录'} · ${window.hudRedact.text(a) || '账号未记录'}`; } catch { return value; } }
     return value || '未记录';
@@ -101,6 +102,10 @@
           : key === 'accountKey' ? data.facets.accounts.filter(r=>!filters.provider.size||filters.provider.has(r.provider)).map(r=>r.value)
           : data.facets[{model:'models',provider:'providers',effort:'efforts'}[key]])
         : (data?.rows || []).filter(r => key !== 'accountKey' || !filters.provider.size || filters.provider.has(r.provider)).map(r=>r[key]);
+      if (key === 'sourceKey') {
+        const sources = data?.datasetId ? data.facets.sources : data?.rows || [];
+        for (const name of new Set(sources.map(r => r.agent))) candidates.push('harness:' + name);
+      }
       const values = [...new Set([...candidates, ...filters[key]])].sort((a,b) => rowLabel(key,a).localeCompare(rowLabel(key,b),'zh-CN'));
       for (const value of values) {
         const label = node('label'); const box = node('input'); box.type = 'checkbox'; box.checked = filters[key].has(value); box.value = value;

@@ -24,8 +24,10 @@ pub struct LiveRoute {
     pub id: i64,
     #[serde(default)]
     pub session: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "source_text")]
     pub agent: String,
+    #[serde(flatten)]
+    pub source: LiveSource,
 
     #[serde(default)]
     pub folder: String,
@@ -213,7 +215,10 @@ pub struct Active {
     pub id: i64,
     #[serde(default)]
     pub session: String,
+    #[serde(default, deserialize_with = "source_text")]
     pub agent: String,
+    #[serde(flatten)]
+    pub source: LiveSource,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
@@ -225,6 +230,69 @@ pub struct Active {
     pub phase: String,
     #[serde(default)]
     pub route: i64,
+}
+
+// Optional metadata from a client must not invalidate the whole trace/activity batch.
+fn source_text<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    Ok(match serde_json::Value::deserialize(de)? {
+        serde_json::Value::String(s) => s,
+        _ => String::new(),
+    })
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LiveSource {
+    #[serde(deserialize_with = "source_text")]
+    harness: String,
+    #[serde(deserialize_with = "source_text")]
+    client: String,
+    #[serde(alias = "client_name", deserialize_with = "source_text")]
+    client_name: String,
+    #[serde(deserialize_with = "source_text")]
+    originator: String,
+    #[serde(alias = "user_agent", deserialize_with = "source_text")]
+    user_agent: String,
+    #[serde(deserialize_with = "source_text")]
+    caller_key_id: String,
+    #[serde(deserialize_with = "source_text")]
+    caller_key_name: String,
+}
+
+impl LiveSource {
+    fn hints(&self) -> impl Iterator<Item = &str> {
+        [
+            self.client_name.as_str(),
+            self.client.as_str(),
+            self.originator.as_str(),
+            self.user_agent.as_str(),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+    }
+}
+
+impl Active {
+    fn harness<'a>(&'a self, route: &'a LiveRoute) -> &'a str {
+        let explicit = if self.source.harness.trim().is_empty() {
+            &route.source.harness
+        } else {
+            &self.source.harness
+        };
+        let agent = if self.agent.trim().is_empty() {
+            &route.agent
+        } else {
+            &self.agent
+        };
+        crate::harness::resolve(
+            explicit,
+            agent,
+            self.source
+                .hints()
+                .chain(route.source.hints())
+                .chain([route.agent.as_str()]),
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -593,9 +661,15 @@ impl LiveState {
                 continue;
             }
 
-            if route.is_none() {
-                continue;
-            }
+            let Some(trace) = route else { continue };
+            let harness = active.harness(trace);
+            let source = if active.source.caller_key_id.is_empty()
+                && active.source.caller_key_name.is_empty()
+            {
+                &trace.source
+            } else {
+                &active.source
+            };
             let child = route
                 .map(|r| r.subagent_id.trim())
                 .filter(|id| !id.is_empty());
@@ -780,7 +854,7 @@ impl LiveState {
                         label,
                         timestamp_ms: started.map(|t| t.timestamp_millis()).unwrap_or(0),
                         latest_sequence: 0,
-                        agent: display_agent(&active.agent),
+                        agent: harness.into(),
                         request: String::new(),
                         routes: Vec::new(),
                         subagents: vec![card],
@@ -789,8 +863,8 @@ impl LiveState {
                         quota_routes: Vec::new(),
                         notes: [note, second],
                         daily: DailyStats::default(),
-                        caller_key_id: String::new(),
-                        caller_key_name: String::new(),
+                        caller_key_id: source.caller_key_id.clone(),
+                        caller_key_name: source.caller_key_name.clone(),
                         via: String::new(),
                     });
                 }
@@ -799,7 +873,13 @@ impl LiveState {
             if let Some(session) = view.sessions.iter_mut().find(|s| s.id == session_id) {
                 if active_sessions.insert(session_id.to_owned()) {
                     session.routes.clear();
-                    session.agent = display_agent(&active.agent);
+                    if harness != crate::harness::UNKNOWN {
+                        session.agent = harness.into();
+                    }
+                    if !source.caller_key_id.is_empty() || !source.caller_key_name.is_empty() {
+                        session.caller_key_id.clone_from(&source.caller_key_id);
+                        session.caller_key_name.clone_from(&source.caller_key_name);
+                    }
                     session.request = active.model.clone();
                     session.notes = [note, second];
                 }
@@ -807,13 +887,12 @@ impl LiveState {
             } else {
                 active_sessions.insert(session_id.to_owned());
 
-                let (caller_key_id, caller_key_name) = known_caller(view, session_id);
                 view.sessions.push(SessionView {
                     id: session_id.into(),
                     label,
                     timestamp_ms: started.map(|t| t.timestamp_millis()).unwrap_or(0),
                     latest_sequence: 0,
-                    agent: display_agent(&active.agent),
+                    agent: harness.into(),
                     request: active.model.clone(),
                     routes: vec![card],
                     subagents: Vec::new(),
@@ -822,8 +901,8 @@ impl LiveState {
                     quota_routes: Vec::new(),
                     notes: [note, second],
                     daily: DailyStats::default(),
-                    caller_key_id,
-                    caller_key_name,
+                    caller_key_id: source.caller_key_id.clone(),
+                    caller_key_name: source.caller_key_name.clone(),
                     via: String::new(),
                 });
             }
@@ -999,7 +1078,7 @@ impl LiveState {
                 "运行中".into()
             };
             let time = crate::codex::format_running_time(codex.started_ms);
-            let detail = "Codex 运行中 · 完成后更新 TPS";
+            let detail = "运行中 · 完成后更新 TPS";
             let note = Note {
                 time: time.clone(),
                 kind: "进行中".into(),
@@ -1018,7 +1097,7 @@ impl LiveState {
                 text: if previous.is_some() {
                     "卡片数值为上轮已完成步骤；本步完成后事后更新 Token 与 TPS".into()
                 } else {
-                    "Codex 正在处理；本步完成后更新 Token 与 TPS".into()
+                    "正在处理；本步完成后更新 Token 与 TPS".into()
                 },
             };
             let card = RouteCard {
@@ -2018,7 +2097,10 @@ fn candidate_plan(route: &LiveRoute) -> Option<DecisionCandidatePlan> {
 }
 
 fn desktop_auxiliary(route: &LiveRoute) -> bool {
-    if route.agent != "claude-desktop" || !route.subagent_id.is_empty() {
+    if !route.subagent_id.is_empty()
+        || crate::harness::resolve(&route.source.harness, &route.agent, route.source.hints())
+            != "Claude Desktop"
+    {
         return false;
     }
     let folder = route.folder.replace('\\', "/");
@@ -2168,28 +2250,6 @@ fn updated_at(start: DateTime<chrono::FixedOffset>, elapsed_ms: u64) -> Option<S
 
 fn root_mark(card: &RouteCard) -> Option<DateTime<chrono::FixedOffset>> {
     DateTime::parse_from_rfc3339(card.updated_at.as_deref()?).ok()
-}
-
-fn known_caller(view: &RouteSnapshot, session_id: &str) -> (String, String) {
-    view.sessions
-        .iter()
-        .find(|session| session.id == session_id)
-        .filter(|session| !session.caller_key_id.is_empty() || !session.caller_key_name.is_empty())
-        .map(|session| {
-            (
-                session.caller_key_id.clone(),
-                session.caller_key_name.clone(),
-            )
-        })
-        .unwrap_or_default()
-}
-
-fn display_agent(agent: &str) -> String {
-    if agent == "claude-desktop" {
-        "Claude Desktop".into()
-    } else {
-        agent.into()
-    }
 }
 
 pub(crate) fn fallback_child_label(id: &str) -> String {
@@ -3509,6 +3569,35 @@ mod tests {
             assert!(json.get("liveOutputTokens").is_none());
         }
     }
+    #[test]
+    fn harness_from_trace_and_concurrency_uses_the_same_client_and_caller_as_usage() {
+        let now = Local::now();
+        let mut live = LiveState::default();
+        let trace: TraceUpdate = serde_json::from_value(serde_json::json!({
+            "seq":1,"pid":1,"routes":[
+                {"id":1,"session":"alpha","harness":"codeium","callerKeyId":"key-1"},
+                {"id":2,"session":"beta","agent":"claude-code"}
+            ]
+        }))
+        .unwrap();
+        live.routes
+            .extend(trace.routes.into_iter().map(|r| (r.id, r)));
+        live.activity = serde_json::from_value(serde_json::json!({"active":[
+            {"id":1,"route":1,"agent":"codex","ms":50,"started":now.to_rfc3339()},
+            {"id":2,"route":2,"harness":"Gemini_CLI","ms":10,"started":now.to_rfc3339()}
+        ]}))
+        .unwrap();
+        let mut view = UsageLedger::new(now.date_naive()).snapshot("h", "ready", None);
+        live.apply(&mut view);
+        let alpha = view.sessions.iter().find(|s| s.id == "alpha").unwrap();
+        assert_eq!(alpha.agent, "Windsurf");
+        assert_eq!(alpha.caller_key_id, "key-1");
+        assert!(view
+            .sessions
+            .iter()
+            .any(|s| s.id == "beta" && s.agent == "Gemini CLI"));
+    }
+
     #[test]
     fn live_request_keeps_known_caller_until_usage_arrives() {
         let now = Local::now();

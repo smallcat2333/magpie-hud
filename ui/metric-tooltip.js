@@ -206,13 +206,14 @@
   }
 
   function sourceNameFallback(agent) {
+    if (window.hudSourceIcons?.name) return window.hudSourceIcons.name(agent);
     const name = String(agent || '').trim();
     const key = name.toLowerCase().replace(/[\s_-]/g, '');
     if (key === 'claudedesktop') return 'Claude Desktop';
     if (key === 'claude' || key === 'claudecode') return 'Claude Code';
     if (key === 'antigravitydesktop') return 'Antigravity Desktop';
     if (key === 'antigravitycli' || key === 'agycli') return 'Antigravity CLI';
-    if (key === 'codexdesktop') return 'Codex Desktop';
+    if (key === 'codexdesktop' || key === 'chatgpt') return 'ChatGPT';
     if (key === 'codexcli') return 'Codex CLI';
     if (key === 'codex') return 'Codex';
     const known = {
@@ -532,7 +533,9 @@
       const agentDays = Array.isArray(raw.agentDays) ? raw.agentDays : [];
       const matching = typeof state?.filterAgent === 'function'
         ? state.filterAgent(agentDays)
-        : agentDays.filter(group => sourceKeyFallback(group) === agentScope);
+        : agentDays.filter(group => agentScope.startsWith('harness:')
+          ? 'harness:' + sourceNameFallback(group.agent) === agentScope
+          : sourceKeyFallback(group) === agentScope);
       projected = raw.days.map(day => mergeAgentDaysForDate(day.date, matching));
     }
 
@@ -614,13 +617,26 @@
     return bar;
   }
 
-  function renderBoxPlot(box, formatVal, { q1Label = 'Q1', meanLabel = '均值', q3Label = 'Q3' } = {}) {
+  function renderTaskBoxPlot(box, { compact = false } = {}) {
+    return renderBoxPlot(box, formatDuration, { q1Label: 'P25', meanLabel: '盒内均耗时', q3Label: 'P75', compact });
+  }
+
+  function renderBoxPlot(box, formatVal, { q1Label = 'Q1', meanLabel = '均值', q3Label = 'Q3', compact = false } = {}) {
     const wrap = node('div', 'mt-boxplot');
     const head = node('div', 'mt-section-head');
-    head.append(
-      node('span', 'mt-section-title', 'Q1–Q3 分布区间'),
-      node('span', 'mt-section-meta', `范围 ${formatVal(box.min)} – ${formatVal(box.max)}`),
-    );
+    if (compact) {
+      wrap.setAttribute('role', 'group');
+      wrap.setAttribute('aria-label', 'Q1–Q3 分布区间');
+      head.append(
+        node('span', 'mt-section-meta', `最短 ${formatVal(box.min)}`),
+        node('span', 'mt-section-meta', `最长 ${formatVal(box.max)}`),
+      );
+    } else {
+      head.append(
+        node('span', 'mt-section-title', 'Q1–Q3 分布区间'),
+        node('span', 'mt-section-meta', `范围 ${formatVal(box.min)} – ${formatVal(box.max)}`),
+      );
+    }
     const track = node('div', 'mt-box-track');
     track.append(node('span', 'mt-box-rail'));
 
@@ -1269,7 +1285,7 @@
         }
         if (agg.taskBox) {
           const boxSec = node('div', 'mt-section');
-          boxSec.append(renderBoxPlot(agg.taskBox, formatDuration, { q1Label: 'P25', meanLabel: '盒内均耗时', q3Label: 'P75' }));
+          boxSec.append(renderTaskBoxPlot(agg.taskBox));
           parts.push(boxSec);
         }
       } else {
@@ -1564,6 +1580,7 @@
   }
 
   const api = {
+    renderTaskBoxPlot,
     update,
     show,
     hide,

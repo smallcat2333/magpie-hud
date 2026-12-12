@@ -626,7 +626,18 @@ impl UsageLedger {
             .zip(ttft)
             .map(|(ms, ttft)| ms - ttft)
             .filter(|ms| *ms > 0.0);
-        let agent = raw.agent.as_str().unwrap_or("Agent 未提供");
+        let agent = crate::harness::resolve(
+            raw.harness.as_str().unwrap_or_default(),
+            raw.agent.as_str().unwrap_or_default(),
+            [
+                raw.client_name.as_str(),
+                raw.client.as_str(),
+                raw.originator.as_str(),
+                raw.user_agent.as_str(),
+            ]
+            .into_iter()
+            .flatten(),
+        );
         let cache_unknown = raw.cache_unknown.as_bool().unwrap_or(false);
         let time = std::str::from_utf8(&time_bytes)
             .unwrap_or("00:00:00")
@@ -641,20 +652,11 @@ impl UsageLedger {
             sequence: self.records.len() as u64,
             time,
             session: session.into(),
-            agent: if agent == "claude-desktop" {
-                "Claude Desktop".into()
-            } else {
-                agent.into()
-            },
+            agent: agent.into(),
             caller_key_id: raw.caller_key_id.as_str().unwrap_or("").into(),
             caller_key_name: raw.caller_key_name.as_str().unwrap_or("").into(),
             request: raw.req.as_str().unwrap_or("请求模型未提供").into(),
-            account: raw
-                .provider_account
-                .as_str()
-                .or_else(|| raw.host.as_str())
-                .unwrap_or("账号未提供")
-                .into(),
+            account: raw.display_account().into(),
             served: raw.served.as_str().map(str::to_owned),
             via: raw.via.as_str().unwrap_or("").into(),
             model: raw
@@ -1067,13 +1069,14 @@ impl UsageLedger {
                 if session.is_some_and(|s| s != canonical) {
                     return false;
                 }
-                let agent = canonical_agent(&r.agent);
-                let (id, name, _) = source_of(&r.caller_key_id, &r.caller_key_name, &r.via);
-                let key = composed_source_key(&agent, &id, &name);
-                !source_key.is_some_and(|wanted| wanted != key)
+                source_key.is_none_or(|wanted| {
+                    let (id, name, _) = source_of(&r.caller_key_id, &r.caller_key_name, &r.via);
+                    let key = composed_source_key(&r.agent, &id, &name);
+                    crate::harness::matches(wanted, &r.agent, &key)
+                })
             })
             .map(|r| {
-                let agent = canonical_agent(&r.agent);
+                let agent = r.agent.clone();
                 let (id, name, via) = source_of(&r.caller_key_id, &r.caller_key_name, &r.via);
                 UsageDetailRow {
                     id: r.identity.clone(),
@@ -1114,7 +1117,7 @@ impl UsageLedger {
                 .tokens_known
                 .then(|| pricing.price(&r.model, r.input, r.output, r.cache_read))
                 .flatten();
-            summary.record(&r.session, &canonical_agent(&r.agent), r.hour, cost);
+            summary.record(&r.session, &r.agent, r.hour, cost);
         }
         summary
     }
@@ -1141,7 +1144,7 @@ impl UsageLedger {
             let (id, name, _) =
                 source_of(&record.caller_key_id, &record.caller_key_name, &record.via);
             let name_key = if id.is_empty() { name } else { String::new() };
-            let key = (canonical_agent(&record.agent), id, name_key);
+            let key = (record.agent.clone(), id, name_key);
             let day = groups
                 .entry(key)
                 .or_default()
@@ -1220,7 +1223,7 @@ fn session_source_tuple(session: &SessionView) -> (String, String, String) {
         &session.caller_key_name,
         &session.via,
     );
-    (canonical_agent(&session.agent), id, name)
+    (session.agent.clone(), id, name)
 }
 
 impl RouteSnapshot {
@@ -1594,7 +1597,7 @@ pub fn scan_detail_rows_many(
         .records
         .iter()
         .map(|r| {
-            let agent = canonical_agent(&r.agent);
+            let agent = r.agent.clone();
             let (id, mut name, via) = source_of(&r.caller_key_id, &r.caller_key_name, &r.via);
             if !id.is_empty() {
                 if let Some((_, latest)) = ledger.caller_key_names.get(&id) {
@@ -2398,20 +2401,6 @@ pub fn scan_month_scoped_usage_many(
     Ok((days, ledger.scoped_days_in_range(), earliest))
 }
 
-fn canonical_agent(agent: &str) -> String {
-    let key = agent.to_lowercase().replace([' ', '_', '-'], "");
-    match key.as_str() {
-        "claudedesktop" => "Claude Desktop".into(),
-        "claude" | "claudecode" => "Claude Code".into(),
-        "codex" => "Codex".into(),
-        "codexdesktop" => crate::codex::AGENT_DESKTOP.into(),
-        "codexcli" => crate::codex::AGENT_CLI.into(),
-        "antigravitydesktop" => crate::agy::AGENT_DESKTOP.into(),
-        "antigravitycli" | "agycli" => crate::agy::AGENT_CLI.into(),
-        _ => agent.into(),
-    }
-}
-
 pub(crate) fn local_date_time(
     timestamp: &DateTime<chrono::FixedOffset>,
 ) -> (NaiveDate, usize, [u8; 8]) {
@@ -2633,6 +2622,16 @@ struct RawUsageLine<'a> {
     #[serde(default, borrow)]
     agent: JsonScalar<'a>,
     #[serde(default, borrow)]
+    harness: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    client: JsonScalar<'a>,
+    #[serde(default, borrow, rename = "clientName", alias = "client_name")]
+    client_name: JsonScalar<'a>,
+    #[serde(default, borrow)]
+    originator: JsonScalar<'a>,
+    #[serde(default, borrow, rename = "userAgent", alias = "user_agent")]
+    user_agent: JsonScalar<'a>,
+    #[serde(default, borrow)]
     req: JsonScalar<'a>,
     #[serde(default, borrow, rename = "providerAccount")]
     provider_account: JsonScalar<'a>,
@@ -2684,6 +2683,22 @@ struct RawUsageLine<'a> {
     turn: JsonScalar<'a>,
     #[serde(default, borrow)]
     turn_start_ms: JsonScalar<'a>,
+}
+
+impl RawUsageLine<'_> {
+    // 旧直采账本用来源名代替账号。仅转换显示值，保留原始请求身份。
+    fn display_account(&self) -> &str {
+        let account = self
+            .provider_account
+            .as_str()
+            .or_else(|| self.host.as_str());
+        match account {
+            Some("Codex Desktop") if self.provider.as_str() == Some(crate::codex::PROVIDER) => {
+                crate::codex::AGENT_DESKTOP
+            }
+            _ => account.unwrap_or("账号未提供"),
+        }
+    }
 }
 
 fn raw_record_identity(raw: &RawUsageLine<'_>, timestamp_ms: i64) -> String {
@@ -2915,12 +2930,7 @@ fn build_history_record(
         model: raw.model.as_str().unwrap_or("").into(),
         served: raw.served.as_str().map(str::to_owned),
         provider: raw.provider.as_str().unwrap_or("").into(),
-        account: raw
-            .provider_account
-            .as_str()
-            .or_else(|| raw.host.as_str())
-            .unwrap_or("账号未提供")
-            .into(),
+        account: raw.display_account().into(),
         effort: raw.effort.as_str().unwrap_or("").into(),
         status: raw
             .status
@@ -2962,6 +2972,79 @@ mod tests {
                 .with_timezone(&Local)
                 .date_naive(),
         )
+    }
+
+    #[test]
+    fn harness_normalizes_ledger_month_model_and_caller_scopes() {
+        let mut ledger = ledger();
+        for (id, caller, source) in [
+            (1, "a", json!({"harness":"codeium", "agent":"claude"})),
+            (2, "a", json!({"agent":"Wind_surf"})),
+            (3, "b", json!({"userAgent":"Windsurf/1.2.3 (test)"})),
+            (4, "a", json!({"clientName":"cursor"})),
+            (5, "a", json!({"harness":"My Custom Client"})),
+            (
+                6,
+                "a",
+                json!({"userAgent":"private/1.0", "provider":"codex"}),
+            ),
+        ] {
+            let mut row = fixture(id, &format!("s{id}"), 200);
+            row.as_object_mut().unwrap().remove("agent");
+            row.as_object_mut()
+                .unwrap()
+                .extend(source.as_object().unwrap().clone());
+            row["callerKeyId"] = json!(caller);
+            ledger.ingest(row.to_string().as_bytes());
+        }
+        let snapshot = ledger.snapshot("h", "ready", None);
+        assert_eq!(snapshot.daily.requests, 6);
+        assert_eq!(snapshot.agent_stats.len(), 5);
+        assert!(snapshot
+            .agent_stats
+            .iter()
+            .any(|g| g.agent == "Windsurf" && g.daily.requests == 2));
+        for name in ["Cursor", "My Custom Client", crate::harness::UNKNOWN] {
+            assert!(snapshot.sessions.iter().any(|s| s.agent == name));
+        }
+        assert_eq!(
+            snapshot
+                .model_usage
+                .iter()
+                .filter(|r| r.agent == "Windsurf")
+                .count(),
+            3
+        );
+        assert_eq!(
+            ledger
+                .scoped_days_in_range()
+                .iter()
+                .filter(|g| g.0 == "Windsurf")
+                .count(),
+            2
+        );
+        let rows = ledger.model_cost_rows(None, Some("harness:Windsurf"), &HashMap::new());
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.iter().map(|r| r.tokens).sum::<u64>(), 3000);
+        let rows = ledger.model_cost_rows(None, Some(r#"["Windsurf","a"]"#), &HashMap::new());
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn legacy_codex_desktop_and_chatgpt_share_source_and_account() {
+        let mut ledger = ledger();
+        for (id, name) in [(1, "Codex Desktop"), (2, "ChatGPT")] {
+            let mut row = fixture(id, "desktop", 200);
+            row["agent"] = json!(name);
+            row["provider"] = json!("codex");
+            row["providerAccount"] = json!(name);
+            ledger.ingest(row.to_string().as_bytes());
+        }
+        let view = ledger.snapshot("h", "ready", None);
+        assert_eq!(view.agent_stats.len(), 1);
+        assert_eq!(view.agent_stats[0].agent, "ChatGPT");
+        assert_eq!(view.sessions[0].quota_routes.len(), 1);
+        assert_eq!(view.sessions[0].quota_routes[0].account, "ChatGPT");
     }
 
     #[test]
@@ -4121,7 +4204,7 @@ mod tests {
             recent[0],
             RecentRequest {
                 session: "s".into(),
-                agent: "codex".into(),
+                agent: "Codex".into(),
                 caller_key_id: "k1".into(),
                 caller_key_name: "Key".into(),
                 start,

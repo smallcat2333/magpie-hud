@@ -1,6 +1,6 @@
 [package]
 name = "magpie-hud"
-version = "1.0.47"
+version = "1.0.51"
 description = "只读监视 Magpie 路由结果的桌面悬浮窗"
 authors = ["smallcat_SY"]
 edition = "2021"
@@ -17,6 +17,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hud-core = { package = "magpie-hud-core", path = "../crates/hud-core" }
 tauri = { version = "2.11.3", features = ["tray-icon", "macos-private-api"] }
+auto-launch = "0.6.1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 url = "2"
 chrono = { version = "0.4", features = ["serde"] }

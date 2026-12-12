@@ -7,6 +7,7 @@
   const agentSelector = byId('agent-select');
   const agentOptions = byId('agent-options');
   let selectedAgent = '*';
+  let historicalSources = null;
   let agentOptionsKey = '';
   const routeList = byId('routes');
   const lineLayer = byId('route-lines');
@@ -256,6 +257,7 @@
   }
   let snapshot = null;
   let selectedCard = null;
+  let expandedSession = null;
   let renderedIds = new Set();
   let frame = 0;
   const branchViews = new Map();
@@ -625,7 +627,20 @@
       const currentCard = button._card || card;
       const currentSession = button._session || session;
       selectedCard = currentCard.id;
-      routeList.querySelectorAll('.route-card,.subagent-row').forEach(element => element.classList.toggle('selected', element === button));
+      routeList.querySelectorAll('.route-card').forEach(element => {
+        element.classList.toggle('selected', element === button);
+        element.setAttribute('aria-pressed', String(element === button));
+      });
+      if (routeList.classList.contains('compact') && !button.classList.contains('subagent-row')) {
+        expandedSession = expandedSession === currentSession.id ? null : currentSession.id;
+        // aria-expanded 由会话履历弹窗维护，单行布局单独记录。
+        routeList.querySelectorAll('.session-group > .route-card').forEach(element => {
+          element.classList.toggle('compact-row', element !== button || expandedSession === null);
+        });
+        fitRouteGroups();
+        if (expandedSession !== null) button.scrollIntoView({ block: 'nearest' });
+        requestDraw();
+      }
       renderNotes([currentCard.note], [currentSession]);
     });
     attachCardHistory(button, {
@@ -989,7 +1004,7 @@
     activeTrendKey = key;
     const requests = (snapshot.recentRequests || []).filter(request =>
       (!activeTrendSession || request.session === activeTrendSession) &&
-      (selectedAgent === '*' || sourceKey(request) === selectedAgent));
+      matchesSource(request));
     window.hudLiveTrend.update(window.hudLiveSpeed.recentTrend(requests, activeTrendWindow.points, clock, hasLog));
     requestDraw();
   }
@@ -1100,18 +1115,7 @@
   }
 
   function sourceName(agent) {
-    const name = String(agent || '').trim();
-    const key = name.toLowerCase().replace(/[\s_-]/g, '');
-    if (key === 'claudedesktop') return 'Claude Desktop';
-    if (key === 'claude' || key === 'claudecode') return 'Claude Code';
-    if (key === 'antigravitydesktop') return 'Antigravity Desktop';
-    if (key === 'antigravitycli' || key === 'agycli') return 'Antigravity CLI';
-    if (key === 'codexdesktop') return 'Codex Desktop';
-    if (key === 'codexcli') return 'Codex CLI';
-    if (key === 'codex') return 'Codex';
-    const known = { kiro: 'Kiro', cursor: 'Cursor', windsurf: 'Windsurf', codeium: 'Windsurf', trae: 'Trae', qoder: 'Qoder', codebuddy: 'CodeBuddy', roocode: 'Roo Code', roo: 'Roo Code', goose: 'Goose', kilocode: 'Kilo Code', kilo: 'Kilo Code', cline: 'Cline', opencode: 'OpenCode', cherrystudio: 'Cherry Studio', copilot: 'GitHub Copilot', geminicli: 'Gemini CLI', antigravity: 'Antigravity' };
-    if (known[key]) return known[key];
-    return name || 'Agent 未提供';
+    return window.hudSourceIcons.name(agent);
   }
 
   function sourceIcon(agent, className = 'source-icon') {
@@ -1142,13 +1146,15 @@
     return [sourceName(source.agent), callerName(source)].join(' · ');
   }
 
-  function selectedSource() {
-    return sessionsForView().find(source => sourceKey(source) === selectedAgent)
-      || (snapshot.agentStats || []).find(source => sourceKey(source) === selectedAgent);
+  function matchesSource(source) {
+    if (selectedAgent === '*') return true;
+    return selectedAgent.startsWith('harness:')
+      ? selectedAgent === 'harness:' + sourceName(source.agent)
+      : selectedAgent === sourceKey(source);
   }
 
   function filterAgent(sessions) {
-    return selectedAgent === '*' ? sessions : sessions.filter(session => sourceKey(session) === selectedAgent);
+    return selectedAgent === '*' ? sessions : sessions.filter(matchesSource);
   }
 
   function scopedDaily(groups) {
@@ -1184,14 +1190,35 @@
   }
 
   function statsScope() {
-    return selectedAgent === '*' ? '全部会话' : sourceLabel(selectedSource() || { agent: 'Agent 未提供' });
+    if (selectedAgent === '*') return '全部会话';
+    if (selectedAgent.startsWith('harness:')) return selectedAgent.slice(8);
+    const source = sessionsForView().find(matchesSource) || (snapshot.agentStats || []).find(matchesSource)
+      || historicalSources?.find(matchesSource);
+    return source ? sourceLabel(source) : '未知客户端';
   }
 
   function updateAgentSelector(sessions) {
     const sources = new Map();
-    [...sessions, ...(snapshot.agentStats || [])].forEach(source => sources.set(sourceKey(source), source));
-    const agents = [...sources.keys()].sort((a, b) => sourceLabel(sources.get(a)).localeCompare(sourceLabel(sources.get(b))));
-    if (!sources.has(selectedAgent)) selectedAgent = '*';
+    [...(historicalSources || []), ...sessions, ...(snapshot.agentStats || [])].forEach(source => sources.set(sourceKey(source), source));
+    const groups = new Map();
+    for (const [key, source] of sources) {
+      const name = sourceName(source.agent);
+      if (!groups.has(name)) groups.set(name, []);
+      groups.get(name).push(key);
+    }
+    const agents = [];
+    for (const name of [...groups.keys()].sort((a, b) => a.localeCompare(b))) {
+      const keys = groups.get(name);
+      const all = 'harness:' + name;
+      const only = sources.get(keys[0]);
+      const split = Boolean(keys.length > 1 || only.callerKeyId || only.callerKeyName);
+      sources.set(all, { agent: name, allCallers: true, split });
+      agents.push(all);
+      if (split) {
+        agents.push(...keys.sort((a, b) => callerName(sources.get(a)).localeCompare(callerName(sources.get(b)))));
+      }
+    }
+    if (!agents.includes(selectedAgent)) selectedAgent = '*';
     const key = JSON.stringify([selectedAgent, agents.map(key => [key, callerName(sources.get(key))]), window.hudRedact.enabled]);
     if (key === agentOptionsKey) return;
     const focusedAgent = agentOptions.contains(document.activeElement) ? document.activeElement.dataset.agent : null;
@@ -1210,15 +1237,16 @@
       label.className = 'agent-option-name';
       const source = sources.get(agent);
       const name = agent === '*' ? '全部' : sourceName(source.agent);
-      const caller = source ? callerName(source) : '本机';
+      const caller = source?.allCallers ? '全部来源' : source ? callerName(source) : '';
       label.textContent = name;
-      option.title = agent === '*' ? '全部 Agent 的统计、实时路由与额度' : `${name}\n网关密钥：${caller}`;
+      option.title = agent === '*' ? '全部 Harness 的统计、实时路由与额度' : `${name} · ${caller}`;
       const check = document.createElement('span');
       check.className = 'agent-check';
       check.setAttribute('aria-hidden', 'true');
       check.textContent = agent === selectedAgent ? '✓' : '';
       option.append(sourceIcon(agent === '*' ? '*' : name, 'agent-icon'), label);
-      if (agent !== '*') {
+      if (source && (!source.allCallers || source.split)) {
+        if (!source.allCallers) option.classList.add('agent-caller');
         const address = document.createElement('small');
         address.className = 'agent-option-address';
         address.textContent = caller;
@@ -1229,8 +1257,9 @@
     }));
     const selected = sources.get(selectedAgent);
     agentSelector.querySelector('.agent-icon').replaceWith(sourceIcon(selected ? sourceName(selected.agent) : '*', 'agent-icon'));
-    agentSelector.querySelector('.agent-value').textContent = selected ? sourceLabel(selected) : '全部';
-    agentSelector.title = selected ? sourceLabel(selected) : 'Agent：全部';
+    const selectedLabel = selected?.allCallers ? selected.agent : selected ? sourceLabel(selected) : '全部';
+    agentSelector.querySelector('.agent-value').textContent = selectedLabel;
+    agentSelector.title = 'Harness：' + selectedLabel;
     if (focusedAgent !== null && !agentOptions.hidden) {
       const option = [...agentOptions.children].find(element => element.dataset.agent === focusedAgent)
         || agentOptions.querySelector('[aria-selected="true"]');
@@ -1240,7 +1269,7 @@
 
   function positionAgentOptions() {
     const bounds = agentSelector.getBoundingClientRect();
-    agentOptions.style.width = `${Math.min(Math.max(224, bounds.width), innerWidth - 16)}px`;
+    agentOptions.style.width = `${Math.min(Math.max(264, bounds.width), innerWidth - 16)}px`;
     agentOptions.style.left = `${Math.max(8, Math.min(bounds.left, innerWidth - agentOptions.offsetWidth - 8))}px`;
     agentOptions.style.top = `${bounds.bottom + 5}px`;
     agentOptions.style.maxHeight = `${Math.max(40, innerHeight - bounds.bottom - 13)}px`;
@@ -1503,7 +1532,7 @@
 
   function updateQuotaClocks() {
     if (document.hidden) return;
-    const now = Date.now();
+    const now = window.HudData.now();
     for (const view of quotaViews.values()) {
       const { periodMs, resetAt } = view;
       const hidden = !Number.isFinite(periodMs) || periodMs <= 0 || !Number.isFinite(resetAt);
@@ -1519,10 +1548,10 @@
       slideQuota(view.marker, 'left', elapsed);
       view.marker.dataset.pace = pace;
       const comparison = pace === 'ahead' ? '用量高于时间进度超过 5 个百分点' : pace === 'within' ? '用量低于时间进度超过 5 个百分点' : pace === 'balanced' ? '用量与时间进度相差不超过 5 个百分点' : '用量未知';
-      const hint = `细竖线：周期已过 ${elapsed.toFixed(1)}%${view.monthEstimated ? '（按一个月估算：从下次重置时间倒推一个日历月）' : ''}；色条：已用额度；${comparison}`;
+      const hint = `细竖线表示周期已过 ${elapsed.toFixed(1)}%${view.monthEstimated ? '（按一个月估算）' : ''}，色条表示已用额度，${comparison}`;
       view.track.setAttribute('aria-description', hint);
     }
-    if (!quotaTooltip.hidden) {
+    if (quotaTooltipView) {
       for (const marker of quotaTooltip.querySelectorAll('.quota-time-marker')) {
         const elapsed = Math.min(100, Math.max(0, (1 - (Number(marker.dataset.resetAt) - now) / Number(marker.dataset.periodMs)) * 100));
         const used = Number(marker.dataset.used);
@@ -1532,13 +1561,17 @@
         marker.dataset.clockKey = key;
         marker.style.left = `${elapsed}%`;
         marker.dataset.pace = pace;
-        marker.parentElement.setAttribute('aria-description', `预测标线：周期已过 ${elapsed.toFixed(1)}%${marker.dataset.monthEstimated === 'true' ? '（月周期估算）' : ''}；与已用额度对照`);
+        marker.parentElement.setAttribute('aria-description', `当前时间，周期已过 ${elapsed.toFixed(1)}%${marker.dataset.monthEstimated === 'true' ? '（月周期估算）' : ''}`);
       }
     }
   }
 
+  function isChatGPTQuota(quota) {
+    return quota?.provider === 'codex' && quota.user === 'ChatGPT';
+  }
+
   function isLocalQuota(quota) {
-    return /^antigravity(?:\/|$)/i.test(String(quota?.provider || ''));
+    return isChatGPTQuota(quota) || /^antigravity(?:\/|$)/i.test(String(quota?.provider || ''));
   }
 
   function quotaIcon(provider) {
@@ -1601,7 +1634,8 @@
     icon.className = 'quota-tooltip-icon';
     icon.setAttribute('aria-hidden', 'true');
     const titleText = window.hudRedact.scrub(quota.name || quota.provider);
-    const accountText = isLocalQuota(quota) && !quota.user ? 'Antigravity 当前账号' : maskAccount(card.account);
+    const accountText = isChatGPTQuota(quota) ? '本机 Codex 额度'
+      : isLocalQuota(quota) && !quota.user ? 'Antigravity 当前账号' : maskAccount(card.account);
     identity.append(icon, node('strong', '', titleText));
     if (accountText && accountText !== titleText) {
       identity.append(node('span', 'quota-tooltip-account', accountText));
@@ -1761,7 +1795,7 @@
     return view;
   }
 
-  function resetRemaining(resetTime, now = Date.now()) {
+  function resetRemaining(resetTime, now = window.HudData.now()) {
     if (!resetTime) return '—';
     const remaining = resetTime.getTime() - now;
     if (remaining <= 0) return '已到期';
@@ -1934,7 +1968,7 @@
     window.hudHistory?.beforeRender();
     const forceQuotaOrder = !quotaOrderTimer;
     if (!quotaOrderTimer) quotaOrderTimer = setTimeout(() => { quotaOrderTimer = 0; render(false); }, 60_000);
-    hud.dataset.layout = innerWidth < 680 ? 'tall' : 'wide';
+    hud.dataset.layout = innerWidth < 520 ? 'tall' : 'wide';
     if (!snapshot) return;
     const allSessions = filterAgent(sessionsForView().filter(hasSessionContent));
     const visibleSessions = allSessions.filter(item => item.routes.length || subagentsForView(item).length);
@@ -1949,7 +1983,12 @@
     hud.dataset.scope = session ? 'session' : 'all';
     window.hudDecision?.update(snapshot.decisions || [], session ? [session] : allSessions, !session && selectedAgent === '*');
     const { protectedSessions, recent } = orderedSessions(visibleSessions);
-    const chooseSessions = () => session ? [session] : [...protectedSessions, ...recent.slice(0, Math.max(0, visibleSessionCapacity() - protectedSessions.length))];
+    let available;
+    const chooseSessions = () => {
+      available = routeHeight();
+      const capacity = Math.max(3, Math.floor((available + 9) / (hud.dataset.layout === 'tall' ? 105 : 77)));
+      return session ? [session] : [...protectedSessions, ...recent.slice(0, Math.max(0, capacity - protectedSessions.length))];
+    };
     let sessions = chooseSessions();
     hud.dataset.state = linkStale() ? 'disconnected' : snapshot.state;
     text('watch-label', watchText(snapshot));
@@ -1966,7 +2005,7 @@
       modelRows = cachedModelRows;
     } else {
       modelRows = rawModelUsage.filter(row =>
-        (!session || row.session === session.id) && (selectedAgent === '*' || sourceKey(row) === selectedAgent));
+        (!session || row.session === session.id) && matchesSource(row));
       cachedModelRowsKey = nextModelRowsKey;
       cachedModelRowsSource = rawModelUsage;
       cachedModelRows = modelRows;
@@ -2009,6 +2048,9 @@
       renderSources(sessions);
     }
 
+    const density = session ? null : compactLayout(protectedSessions, available);
+    const single = density?.single === true;
+    if (!single || !sessions.some(item => item.id === expandedSession)) expandedSession = null;
     // 预检可见卡片结构是否与当前 DOM 完全一致：一致则原地更新读数，避免重建 DOM 导致线条卡顿和闪烁。
     const displayedGroups = [...routeList.children];
     const displayedIds = displayedGroups.map(el => el.dataset.sessionId);
@@ -2016,7 +2058,7 @@
       ? displayedIds.map(id => sessions.find(item => item.id === id)).filter(Boolean)
       : [];
     const buildStructKey = list => [
-      hud.dataset.layout, hud.dataset.sources, Boolean(session),
+      hud.dataset.layout, hud.dataset.sources, Boolean(session), density?.height, density?.gap,
       ...list.map(item => {
         const card = primaryCard(item);
         const children = subagentsForView(item, Boolean(session));
@@ -2080,6 +2122,12 @@
 
     const before = window.hudMotion.capture(routeList.querySelectorAll('.route-card'), node => node.dataset.motionKey);
     const oldScroll = routeList.scrollTop;
+    routeList.classList.toggle('compact', single);
+    routeList.classList.toggle('snug', Boolean(density) && !single);
+    if (density) {
+      routeList.style.setProperty('--compact-height', density.height + 'px');
+      routeList.style.setProperty('--compact-gap', density.gap + 'px');
+    }
     const fragment = document.createDocumentFragment();
     const newIds = [];
     const currentIds = new Set();
@@ -2087,6 +2135,11 @@
       currentIds.add(card.id);
       if (!renderedIds.has(card.id)) newIds.push(card.id);
     };
+    const labelCounts = new Map();
+    if (density) {
+      for (const item of sessions) labelCounts.set(item.label, (labelCounts.get(item.label) || 0) + 1);
+    }
+    const ordinals = new Map();
     sessions.forEach(item => {
       const group = document.createElement('div');
       group.className = 'session-group';
@@ -2095,6 +2148,12 @@
       const children = subagentsForView(item, Boolean(session));
       const card = primaryCard(item);
       const node = createCard(card, item);
+      if (single && item.id !== expandedSession) node.classList.add('compact-row');
+      if (labelCounts.get(item.label) > 1) {
+        const ordinal = (ordinals.get(item.label) || 0) + 1;
+        ordinals.set(item.label, ordinal);
+        node.querySelector('.session-title').dataset.ordinal = '#' + String(ordinal).padStart(2, '0');
+      }
       node.dataset.motionKey = JSON.stringify([item.id, 'parent', 'current']);
       group.append(node);
       rememberCard(card);
@@ -2154,16 +2213,34 @@
     window.hudHistory?.reconcile();
   }
 
-  function visibleSessionCapacity() {
+  function routeHeight() {
+    if (hud.dataset.layout === 'wide') return byId('route-area').clientHeight - 2;
     const content = document.querySelector('.content');
     const style = getComputedStyle(content);
-    let available = content.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
-    const tall = hud.dataset.layout === 'tall';
-    if (tall) {
-      available -= document.querySelector('.sidebar').offsetHeight + parseFloat(style.rowGap)
-        + document.querySelector('.transit').offsetHeight + parseFloat(getComputedStyle(document.querySelector('.routing')).rowGap);
+    return content.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
+      - document.querySelector('.sidebar').offsetHeight - parseFloat(style.rowGap)
+      - document.querySelector('.transit').offsetHeight - parseFloat(getComputedStyle(document.querySelector('.routing')).rowGap) - 2;
+  }
+
+  // 只根据需要保留的会话判断密度，补位的历史卡片不会触发压缩。
+  function compactLayout(sessions, available) {
+    const count = sessions.length;
+    if (count < 2) return null;
+    const normal = hud.dataset.layout === 'tall' ? 96 : 68;
+    let children = 0, groups = 0;
+    for (const session of sessions) {
+      const n = subagentsForView(session).length;
+      children += n;
+      if (n) groups++;
     }
-    return Math.max(3, Math.floor((available + 9) / (tall ? 105 : 77)));
+    // 子任务行高 30px，间隔 4px。父卡与子列表之间使用会话间隔。
+    const space = available - children * 30 - (children - groups) * 4;
+    const gaps = count - 1 + groups;
+    if (space >= count * normal + gaps * 9) return null;
+    // 先逐步减小间距和卡片留白，至少留出两行文字和边框，最后才收成小条。
+    const gap = Math.max(2, Math.min(9, Math.floor(space / (count * 9)), Math.floor((space - count * 26) / gaps)));
+    const height = Math.max(26, Math.min(normal, Math.floor((space - gaps * gap) / count)));
+    return { height, gap, single: height < 46 };
   }
 
   function drawSourceLines() {
@@ -2552,6 +2629,7 @@
 
   function resetForSourceChange() {
     snapshot = null;
+    historicalSources = null;
     childPresence.clear();
     childSessions.clear();
     subagentNumbers.clear();
@@ -2613,9 +2691,47 @@
     });
   }
 
-  function bindConnectionSettings() {
-    const dialog = byId('connection-dialog');
+  function bindDesktopToggle(id, read, write) {
+    const button = byId(id);
+    const message = byId(id + '-error');
+    let pending = false;
+    const refresh = async requested => {
+      if (pending) return;
+      pending = true;
+      const focused = document.activeElement === button;
+      button.disabled = true;
+      message.textContent = '';
+      try {
+        const actual = requested === undefined ? await read() : await write(requested);
+        button.setAttribute('aria-pressed', String(actual));
+        if (requested !== undefined && actual !== requested) message.textContent = '设置未生效，请检查系统设置。';
+        button.disabled = false;
+      } catch (error) {
+        message.textContent = (requested === undefined ? '读取失败：' : '修改失败：') + (error?.message || String(error));
+        button.disabled = requested === undefined;
+      } finally {
+        pending = false;
+        if (focused && document.activeElement === document.body) button.focus();
+      }
+    };
+    button.addEventListener('click', () => refresh(button.getAttribute('aria-pressed') !== 'true'));
+    return refresh;
+  }
+
+  function bindSettings() {
+    const dialog = byId('settings-dialog');
     const opener = byId('settings');
+    const tabs = [byId('general-tab'), byId('connection-tab')];
+    const refreshGeneral = [];
+    if (window.HudData.shell) {
+      const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
+      refreshGeneral.push(
+        bindDesktopToggle('autostart', () => invoke('autostart'), enabled => invoke('autostart', { enabled })),
+        bindDesktopToggle('pin', () => window.__TAURI__.webviewWindow.getCurrentWebviewWindow().isAlwaysOnTop(),
+          pinned => invoke('set_pinned', { pinned })),
+      );
+    }
+    byId('redact').addEventListener('click', () => window.hudRedact.toggle());
     const form = byId('connection-form');
     const url = byId('connection-url');
     const key = byId('connection-key');
@@ -2694,34 +2810,70 @@
       key.value = '';
       opener.focus();
     };
-    const openDialog = async () => {
-      dialog.hidden = false;
-      opener.setAttribute('aria-expanded', 'true');
+    let connectionLoaded = false;
+    const loadConnection = async () => {
+      if (connectionLoaded || busy) return;
+      connectionLoaded = true;
       status.textContent = '';
       if (!window.HudData.shell) {
         byId('connection-desktop').hidden = true;
         byId('connection-browser').hidden = false;
         renderInstance();
-        byId('connection-close').focus();
         return;
       }
       byId('connection-desktop').hidden = false;
       byId('connection-browser').hidden = true;
       status.textContent = '正在读取连接…';
+      setBusy(true);
       try {
         const current = await window.HudData.connectionSettings();
         applySettings(current);
         status.textContent = current?.credentialError || '';
       } catch (error) {
         status.textContent = error?.message || String(error);
-      }
-      byId('connection-close').focus();
+        connectionLoaded = false;
+      } finally { setBusy(false); syncMode(); }
     };
-    opener.addEventListener('click', () => dialog.hidden ? openDialog() : closeDialog());
-    byId('connection-close').addEventListener('click', closeDialog);
+    const selectTab = selected => {
+      for (const tab of tabs) {
+        const active = tab === selected;
+        tab.setAttribute('aria-selected', String(active));
+        tab.tabIndex = active ? 0 : -1;
+        byId(tab.getAttribute('aria-controls')).hidden = !active;
+      }
+      selected.focus();
+      if (selected === tabs[1]) loadConnection();
+    };
+    tabs.forEach(tab => {
+      tab.addEventListener('click', () => selectTab(tab));
+      tab.addEventListener('keydown', event => {
+        if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        if (event.key === 'Home') selectTab(tabs[0]);
+        else if (event.key === 'End') selectTab(tabs[1]);
+        else selectTab(tab === tabs[0] ? tabs[1] : tabs[0]);
+      });
+    });
+    opener.addEventListener('click', () => {
+      dialog.hidden = false;
+      opener.setAttribute('aria-expanded', 'true');
+      connectionLoaded = false;
+      selectTab(tabs[0]);
+      refreshGeneral.forEach(refresh => refresh());
+    });
+    byId('settings-close').addEventListener('click', closeDialog);
     dialog.addEventListener('pointerdown', event => { if (event.target === dialog) closeDialog(); });
     document.addEventListener('keydown', event => {
-      if (event.key === 'Escape' && !dialog.hidden) { event.preventDefault(); closeDialog(); }
+      if (dialog.hidden) return;
+      if (event.key === 'Escape') { event.preventDefault(); closeDialog(); }
+      if (event.key !== 'Tab') return;
+      const controls = [...dialog.querySelectorAll('button:enabled,input:enabled')]
+        .filter(control => control.tabIndex >= 0 && control.getClientRects().length);
+      const first = controls[0], last = controls[controls.length - 1];
+      if (!dialog.contains(document.activeElement) || document.activeElement === (event.shiftKey ? first : last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      }
     });
     form.elements.mode.forEach(input => input.addEventListener('change', syncMode));
     test.addEventListener('click', async () => {
@@ -2773,6 +2925,8 @@
         await window.HudData.logout();
       } catch (error) {
         dialog.hidden = false;
+        opener.setAttribute('aria-expanded', 'true');
+        tabs[1].focus();
         status.textContent = error?.message || String(error);
       } finally { setBusy(false); }
     });
@@ -2886,7 +3040,6 @@
     forcedColors.addEventListener?.('change', () => { refreshFlowPalette(); requestDraw(); });
     document.addEventListener('visibilitychange', syncVisibility);
     window.addEventListener('hud-visibility-change', syncVisibility);
-    byId('redact').addEventListener('click', () => window.hudRedact.toggle());
     window.addEventListener('hud-redact-change', () => {
       agentOptionsKey = '';
       selectorOptionsKey = '';
@@ -2908,20 +3061,6 @@
     await window.HudData.listen('stale', applyStreamState);
     const initial = await window.HudData.startup();
     if (initial?.snapshot) acceptSnapshot(initial.snapshot, false);
-    if (!window.HudData.shell) return;
-    const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
-    const pin = byId('pin');
-    pin.setAttribute('aria-pressed', String(initial.pinned));
-    pin.title = initial.pinned ? '置顶已开启' : '置顶已关闭';
-    pin.addEventListener('click', async () => {
-      pin.disabled = true;
-      try {
-        const actual = await invoke('set_pinned', { pinned: pin.getAttribute('aria-pressed') !== 'true' });
-        pin.setAttribute('aria-pressed', String(actual));
-        pin.title = actual ? '置顶已开启' : '置顶已关闭';
-      } catch (error) { reportError(error); }
-      finally { pin.disabled = false; }
-    });
   }
 
   let detailsPreview = null;
@@ -2961,6 +3100,17 @@
 
   window.addEventListener('hud-stats-view', event => {
     const { daily, scope, date, costError, historical, modelUsage, modelPrices, session, sourceKey: viewSourceKey, revision } = event.detail;
+    const sources = historical ? event.detail.agentStats || null : null;
+    if (snapshot && historicalSources !== sources) {
+      historicalSources = sources;
+      const previous = selectedAgent;
+      updateSelector(sessionsForView());
+      if (previous !== selectedAgent) {
+        // The selected client only existed on the previous date. Recompute the new scope.
+        queueMicrotask(() => render(false));
+        return;
+      }
+    }
     renderStats(daily, scope, costError, historical, modelUsage);
     window.dispatchEvent(new CustomEvent('hud-hourly-update', { detail: {
       hourly: daily.hourly, date, scope, error: costError,
@@ -2994,6 +3144,6 @@
   });
 
   bindShellChrome();
-  bindConnectionSettings();
+  bindSettings();
   start().catch(reportError);
 })();

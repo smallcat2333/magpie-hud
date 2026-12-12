@@ -16,6 +16,9 @@ pub struct QuotaWindow {
     pub unit: Option<String>,
     pub family: Option<String>,
     pub pool: Option<String>,
+    /// 有效观测点 (Unix 秒，已用百分比)，由 HUD 采集端生成。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub samples: Vec<(i64, f64)>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -79,6 +82,7 @@ pub struct SessionCost {
 pub struct Telemetry {
     pub quotas: Vec<Quota>,
     pub local_quotas: Vec<Quota>,
+    pub codex_quota: Option<Quota>,
     pub quota_error: Option<String>,
     pub usage: Option<Usage>,
     pub cost_error: Option<String>,
@@ -170,7 +174,7 @@ impl Telemetry {
 
     pub fn apply(&self, view: &mut RouteSnapshot) {
         view.quotas = self.quotas.clone();
-        for local in &self.local_quotas {
+        for local in self.local_quotas.iter().chain(&self.codex_quota) {
             let duplicate = view.quotas.iter().any(|existing| {
                 existing.provider.eq_ignore_ascii_case(&local.provider)
                     && existing.user == local.user
@@ -693,14 +697,19 @@ mod tests {
             }],
             ..Default::default()
         };
+        telemetry.codex_quota = Some(Quota {
+            user: "ChatGPT".into(),
+            name: "ChatGPT".into(),
+            ..gw.clone()
+        });
         assert!(telemetry.update_local_quotas(vec![local.clone()]));
         assert!(telemetry.update_quotas(vec![gw.clone()]));
 
         let now = chrono::Local::now();
         let mut view = UsageLedger::new(now.date_naive()).snapshot("h", "ready", None);
         telemetry.apply(&mut view);
-        assert_eq!(view.quotas.len(), 2);
-        assert!(view.quotas.iter().any(|q| q.provider == "codex"));
+        assert_eq!(view.quotas.len(), 3);
+        assert!(view.quotas.contains(&gw));
         assert!(view
             .quotas
             .iter()
@@ -709,6 +718,10 @@ mod tests {
         assert!(telemetry.mark_local_quotas_error("agy timeout".into()));
         let mut view_err = UsageLedger::new(now.date_naive()).snapshot("h", "ready", None);
         telemetry.apply(&mut view_err);
+        assert!(view_err
+            .quotas
+            .iter()
+            .any(|q| q.user == "ChatGPT" && q.error.is_none()));
         let agy_q = view_err
             .quotas
             .iter()

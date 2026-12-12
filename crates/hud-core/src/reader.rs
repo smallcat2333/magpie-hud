@@ -1,5 +1,5 @@
 use crate::{
-    tail::LogCursor,
+    tail::{CursorUpdate, LogCursor},
     usage::{RouteSnapshot, UsageLedger},
 };
 use chrono::NaiveDate;
@@ -68,16 +68,31 @@ impl LogReader {
         host: &str,
         config_error: Option<String>,
     ) -> ReadUpdate {
-        let error = self.cursor.update(path, &mut self.ledger).err();
-        let mut extra_present = false;
-        for extra in extra_paths {
-            let cursor = self.extra_cursors.entry(extra.clone()).or_default();
-            let _ = cursor.update(extra, &mut self.ledger);
-            if !cursor.missing {
-                extra_present = true;
+        let day = chrono::Local::now().date_naive();
+        loop {
+            let primary = self.cursor.read_for_day(path, &mut self.ledger, day);
+            let mut extra_present = false;
+            let mut replaced = matches!(primary, Ok(CursorUpdate::Replaced));
+            for extra in extra_paths {
+                if replaced {
+                    break;
+                }
+                let cursor = self.extra_cursors.entry(extra.clone()).or_default();
+                replaced = matches!(
+                    cursor.read_for_day(extra, &mut self.ledger, day),
+                    Ok(CursorUpdate::Replaced)
+                );
+                extra_present |= !cursor.missing;
             }
+            if !replaced {
+                return self.finish_update(path, host, config_error, primary.err(), extra_present);
+            }
+            // 任一来源轮转或回填时，共享账本和全部读取位置必须同步重建。
+            // 新游标的偏移为 0，重读不会再次触发替换检测。
+            self.ledger.reset();
+            self.cursor = LogCursor::default();
+            self.extra_cursors.clear();
         }
-        self.finish_update(path, host, config_error, error, extra_present)
     }
 
     #[cfg(test)]
@@ -139,6 +154,61 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn rewriting_one_source_reloads_all_sources_without_losing_or_duplicating_usage() {
+        let dir = std::env::temp_dir().join(format!("hud-reader-extras-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usage.jsonl");
+        let extras = [dir.join("agy-usage.jsonl"), dir.join("codex-usage.jsonl")];
+        let now = chrono::Local::now();
+        let row = |id: &str, model: &str, first: u64| {
+            let value = json!({
+                "rid":id, "t":now.to_rfc3339(), "session":model, "model":model, "turn":1,
+                "status":200, "in":100, "out":60, "ms":2000, "ttft_ms":first,
+                "ttft_exact":first > 0
+            });
+            format!("{value}\n")
+        };
+        std::fs::write(&path, row("gw", "gateway", 500)).unwrap();
+        std::fs::write(&extras[0], row("agy:a:1", "gemini", 700)).unwrap();
+        std::fs::write(&extras[1], row("codex:b", "gpt", 0)).unwrap();
+        let mut reader = LogReader::new(now.date_naive());
+        let mut read = || reader.update_with_extras(&path, &extras, "h", None).base;
+        assert_eq!(read().daily.requests, 3);
+
+        // TTFT 回填改写最后一个文件，前面的来源没有任何新增字节。
+        std::fs::write(&extras[1], row("codex:b", "gpt", 300)).unwrap();
+        let updated = read();
+        assert_eq!(updated.daily.requests, 3);
+        assert_eq!(updated.daily.ttft_samples, 3);
+        let gemini = updated
+            .model_usage
+            .iter()
+            .find(|m| m.model == "gemini")
+            .unwrap();
+        assert_eq!(gemini.tokens, 160);
+        assert_eq!(gemini.speed_samples, 1);
+        assert_eq!(gemini.task_duration_samples, 1);
+        assert!(Arc::ptr_eq(&updated, &read()));
+
+        // 多个文件同时轮转时要移除旧行，并继续支持增量追加。
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(&extras[0], row("agy:a:2", "gemini", 900)).unwrap();
+        let rotated = read();
+        assert_eq!(rotated.daily.requests, 2);
+        assert_eq!(rotated.daily.ttft_total_ms, 1200.0);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&extras[1])
+            .unwrap();
+        write!(file, "{}", row("codex:c", "gpt", 100)).unwrap();
+        drop(file);
+        let appended = read();
+        assert_eq!(appended.daily.requests, 3);
+        assert_eq!(appended.daily.ttft_total_ms, 1300.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn cache_tracks_metadata_errors_rollover_and_replacements() {

@@ -37,6 +37,7 @@
   const EMPTY_MODEL_PRICES = Object.freeze({});
   let rows = [], scope = '', pinnedMode = readPinned(), mode = pinnedMode || 'tokens';
   let selected = null, hideTimer = 0, carouselTimer = 0, interacting = false, layoutFrame = 0, lastRender = '', currentRanges = null;
+  let tooltipView = '';
   let context = { date: '', session: null, sourceKey: null, revision: 0, historical: false, modelPrices: EMPTY_MODEL_PRICES };
   let costState = { key: '', status: 'idle', hasData: false, rows: [], warnings: [] };
   let updateInitialized = false, lastRowsLength = -1, lastRenderSig = null;
@@ -105,7 +106,7 @@
         pairedSecondMean = validSecond.reduce((sum, [, , p2]) => sum + p2, 0) / validSecond.length;
       }
     }
-    return { mean, pairedMean, pairedSecondMean, q1, q3, kept: kept.length, total: pairs.length };
+    return { mean, pairedMean, pairedSecondMean, min: sorted[0], q1, q3, max: sorted[sorted.length - 1], kept: kept.length, total: pairs.length };
   };
   const speedStats = item => {
     if (item._speedStats !== undefined) return item._speedStats;
@@ -113,7 +114,7 @@
     if (item.speedTpsX10?.length) {
       const stats = iqrStats(item.speedTpsX10);
       if (stats) {
-        result = { ...stats, mean: stats.mean / 10, q1: stats.q1 / 10, q3: stats.q3 / 10 };
+        result = { ...stats, mean: stats.mean / 10, min: stats.min / 10, q1: stats.q1 / 10, q3: stats.q3 / 10, max: stats.max / 10 };
       }
     } else if (item.generationMs > 0) {
       result = {
@@ -352,12 +353,9 @@
       const rects = rectangles(displayed, 0, 0, width, height);
       const tiny = rects.filter(rect => rect.width < 20 || rect.height < 20);
       if (!tiny.length) return rects;
-      let smallest = tiny.filter(rect => rect.item.name !== '其他')
+      // “其他”可保留为窄色条，不能为了放大它而继续合并已能独立显示的模型。
+      const smallest = tiny.filter(rect => rect.item.name !== '其他')
         .sort((a, b) => measure(a.item) - measure(b.item))[0];
-      if (!smallest && visible.length > 1) {
-        const candidate = visible[visible.length - 1];
-        smallest = rects.find(rect => rect.item === candidate);
-      }
 
       if (!smallest || visible.length <= 1) return rects;
       visible = visible.filter(item => item !== smallest.item);
@@ -434,6 +432,8 @@
   function closeTooltip() {
     clearTimeout(hideTimer);
     selected = null;
+    tooltipView = '';
+    tooltip.style.minHeight = '';
     tooltip.hidden = true;
     plot.querySelectorAll('[aria-describedby]').forEach(cell => cell.removeAttribute('aria-describedby'));
     scheduleCarousel();
@@ -634,6 +634,9 @@
         split.append(bar, legend);
         taskBox.append(split);
       }
+      if (Number.isFinite(durStats?.q1) && window.hudMetricTooltip?.renderTaskBoxPlot) {
+        taskBox.append(window.hudMetricTooltip.renderTaskBoxPlot(durStats, { compact: true }));
+      }
       summaryBox.append(taskBox);
     }
     if (!model.members.length) {
@@ -694,6 +697,7 @@
         return (x < 0 ? 99 : x) - (y < 0 ? 99 : y) || a.name.localeCompare(b.name);
       });
       const breakdown = node('div', 'model-usage-breakdown');
+      if (mode === 'taskTime') breakdown.dataset.mode = mode;
       const wrap = node('div', 'model-usage-donut-wrap');
       const svg = document.createElementNS(ns, 'svg'); svg.classList.add('model-usage-donut'); svg.setAttribute('viewBox', '0 0 84 84'); svg.setAttribute('aria-hidden', 'true');
       const background = document.createElementNS(ns, 'circle'); background.setAttribute('cx', '42'); background.setAttribute('cy', '42'); background.setAttribute('r', '31'); background.setAttribute('fill', 'none'); background.setAttribute('stroke', '#525862'); background.setAttribute('stroke-width', '10'); svg.append(background);
@@ -732,7 +736,14 @@
     if (mode === 'taskTime') content.push(node('p', 'model-usage-outcomes', model.name === '其他'
       ? `「其他」为其余满 ${MIN_STAT_TASKS} 个任务模型的单轮墙钟耗时 Q1–Q3 均值（双色拆分为模型净耗时与工具/等待耗时）。`
       : `单任务耗时 = 单轮首末墙钟跨度 Q1–Q3 均值；双色条按合并去重后的模型净耗时与工具/等待耗时拆分，满 ${MIN_STAT_TASKS} 个任务后进入统计。`));
+    // 同一次悬停中，明细暂缺或文案换行时不让卡片反复收缩、重新定位。
+    const view = JSON.stringify([scopeKey(), mode, model.name, innerWidth, innerHeight]);
+    const refreshing = !tooltip.hidden && tooltipView === view;
+    const scroll = refreshing ? tooltip.scrollTop : 0;
+    tooltip.style.minHeight = refreshing ? `${tooltip.offsetHeight}px` : '';
+    tooltipView = view;
     tooltip.replaceChildren(...content);
+    tooltip.scrollTop = scroll;
   }
   function openTooltip(cell, model, total) {
     clearTimeout(hideTimer);
@@ -825,9 +836,13 @@
     if (isBarMode()) {
       plot.dataset.chart = 'bars';
       const bars = layoutBars(sorted, plot.clientHeight);
+      // 排名未变时保留触发悬浮卡的按钮，避免刷新触发失焦或重复进入。
+      const reuseRows = bars.length === plot.children.length && bars.every(({ item }, i) =>
+        plot.children[i].dataset.dual === mode && plot.children[i].dataset.model === item.name);
       const rendered = [];
       for (const { item, value, percent: barPct, ttftVal, ttftPct, modelDur, modelRatio } of bars) {
-        const row = node('button', 'model-usage-bar-row');
+        const row = reuseRows ? plot.children[rendered.length] : node('button', 'model-usage-bar-row');
+        if (reuseRows) row.replaceChildren();
         row.type = 'button';
         row.dataset.model = item.name;
         row.dataset.dual = mode;
@@ -891,17 +906,23 @@
             : '';
           row.setAttribute('aria-label', `${item.name}，${metricText(item)}${splitNote}`);
         }
-        row.addEventListener('pointerenter', () => openTooltip(row, row._model, row._total));
-        row.addEventListener('focus', () => openTooltip(row, row._model, row._total));
-        row.addEventListener('pointerleave', scheduleClose);
-        row.addEventListener('blur', scheduleClose);
+        if (!reuseRows) {
+          row.addEventListener('pointerenter', () => openTooltip(row, row._model, row._total));
+          row.addEventListener('focus', () => openTooltip(row, row._model, row._total));
+          row.addEventListener('pointerleave', scheduleClose);
+          row.addEventListener('blur', scheduleClose);
+        }
         rendered.push(row);
       }
-      plot.replaceChildren(...rendered);
+      if (!reuseRows) plot.replaceChildren(...rendered);
       if (selected) {
         const current = bars.find(bar => bar.item.name === selected)?.item;
         const anchor = rendered.find(row => row.dataset.model === selected);
-        if (current && anchor) { renderTooltip(current, total, currentRanges); positionTooltip(anchor); }
+        if (current && anchor) {
+          anchor.setAttribute('aria-describedby', tooltip.id);
+          renderTooltip(current, total, currentRanges);
+          positionTooltip(anchor);
+        }
         else closeTooltip();
       }
       return;
@@ -934,6 +955,7 @@
       const labelHeight = Math.max(0, height - 8);
       cell.dataset.small = String(labelHeight < 14 || labelWidth < 8);
       cell.dataset.singleLine = String(labelHeight < 28);
+      cell.dataset.inlineValue = String(labelHeight >= 14 && labelHeight < 28 && labelWidth >= 100);
       cell.dataset.compact = String(labelHeight < 56);
       const label = cell.firstElementChild;
       label.style.width = `${labelWidth}px`;

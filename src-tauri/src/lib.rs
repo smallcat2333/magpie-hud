@@ -272,6 +272,7 @@ pub fn run() {
             query_model_costs,
             query_route_history,
             set_pinned,
+            autostart,
             reset_window_position,
             reset_config_to_default,
             open_config_dir,
@@ -643,6 +644,26 @@ async fn query_recent_days(
 #[tauri::command]
 async fn query_month_usage(app: AppHandle, month: String) -> Result<Value, String> {
     desktop_data::query(app, "query_month_usage", json!({"month":month})).await
+}
+
+#[tauri::command]
+fn autostart(enabled: Option<bool>) -> Result<bool, String> {
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    let launcher = auto_launch::AutoLaunchBuilder::new()
+        .set_app_name("Magpie HUD")
+        .set_app_path(exe.to_str().ok_or("无法识别程序路径")?)
+        .set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser)
+        .build()
+        .map_err(|err| err.to_string())?;
+    if let Some(enabled) = enabled {
+        let result = if enabled {
+            launcher.enable()
+        } else {
+            launcher.disable()
+        };
+        result.map_err(|err| err.to_string())?;
+    }
+    launcher.is_enabled().map_err(|err| err.to_string())
 }
 
 #[tauri::command]

@@ -71,6 +71,7 @@ function panel(options = {}) {
   const helper = path.join(__dirname, '../ui/model-costs.js');
   if (fs.existsSync(helper)) vm.runInContext(fs.readFileSync(helper, 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../ui/model-usage.js'), 'utf8'), context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../ui/metric-tooltip.js'), 'utf8'), context);
   const update = (revision, session = null, extra = {}, rows = []) => window.hudModelUsage.update(rows, '测试范围', {
     date: '2026-11-06', revision, session, sourceKey: null, ...extra,
   });
@@ -93,6 +94,22 @@ const result = (revision = 1, cost = 1.25, date = '2026-11-06') => ({ date, ledg
 const summary = app => app.elements.get('model-usage-summary').textContent;
 const modelColors = app => Object.fromEntries(app.elements.get('model-usage-plot').children
   .filter(cell => cell.dataset.model).map(cell => [cell.dataset.model, cell.style.backgroundColor]));
+
+// 小模型合并后，“其他”本身过窄也不能把能正常显示的次大模型吞掉。
+{
+  const app = panel();
+  const plot = app.elements.get('model-usage-plot');
+  plot.clientWidth = 140;
+  plot.clientHeight = 310;
+  app.update(1, null, {}, [
+    { model: 'gpt-6.3-astra', tokens: 46_000_000, requests: 400 },
+    { model: 'gemini-4-neon', tokens: 4_378_699, requests: 55 },
+    { model: 'gpt-6.2-sol', tokens: 402_493, requests: 3 },
+  ]);
+  assert.deepEqual(plot.children.map(cell => cell.dataset.model), ['gpt-6.3-astra', 'gemini-4-neon', '其他']);
+  assert.match(plot.children[1].attrs['aria-label'], /4\.4M Token/);
+  assert.equal(plot.children[2]._model.tokens, 402_493);
+}
 
 // 首次出现的顺序、历史范围和累计出现过的模型数都不影响颜色。
 {
@@ -310,6 +327,9 @@ const modelColors = app => Object.fromEntries(app.elements.get('model-usage-plot
   // 剩余两项合并样本 [50,100,350,400,450,550,600,650,3000,4000] => Q1=362.5, Q3=637.5 => 保留 [400,450,550,600] => 50.0 TPS
   assert.match(collectText(speedPlot.children[2]), /50\.0/, '「其他」应展示其余满 5 任务模型的 Q1-Q3 均值 TPS');
 
+  const barsTooltip = barsApp.elements.get('model-usage-tooltip');
+  speedPlot.children[0].handlers.pointerenter();
+  assert.equal(findAll(barsTooltip, el => el.className === 'mt-boxplot').length, 1, '非耗时页签有单任务样本时也应同步展示箱线图');
   barsApp.clickTaskTime();
   await flush();
   assert.equal(speedPlot.dataset.chart, 'bars', '单任务耗时模式应使用水平柱状图');
@@ -330,6 +350,50 @@ const modelColors = app => Object.fromEntries(app.elements.get('model-usage-plot
   assert.match(taskTip, /并发 1\.5x/, '悬浮卡应展示模型并发倍率');
   assert.match(taskTip, /工具\/等待 5\.0s \(50%\)/, '悬浮卡应展示工具/等待耗时');
   assert.match(taskTip, /Token\s+4\.0k/, '悬浮卡应展示单任务均 Token');
+  assert.match(taskTip, /工具\/等待 5\.0s \(50%\) 最短 1\.0s 最长 3m00s P25 8\.0s 盒内均耗时 10\.0s P75 12\.0s 定价\/1M/);
+  const [meanTick] = findAll(barsTooltip, el => el.className === 'mt-box-mean');
+  assert.equal(meanTick.style.left, '5.03%', '均值标记应按完整样本范围定位');
+  speedPlot.children[2].handlers.pointerenter();
+  assert.match(collectText(barsTooltip), /最短 1\.0s 最长 10m00s .*盒内均耗时 48\.8s/, '其他模型使用合并后的样本分布');
+  barsApp.update(2, null, {}, [
+    { model: 'summary-only', tokens: 1000, taskCount: 5, taskDurationSamples: 5, taskDurationMs: 50_000 },
+  ]);
+  speedPlot.children[0].handlers.pointerenter();
+  assert.equal(findAll(barsTooltip, el => el.className === 'mt-boxplot').length, 0, '只有汇总值时不显示分布');
+
+  // 同一悬停期间模拟刷新和明细暂缺，卡片不能来回收缩，数值仍须更新。
+  const live = panel();
+  const livePlot = live.elements.get('model-usage-plot');
+  const liveTip = live.elements.get('model-usage-tooltip');
+  const refresh = (revision, details, session = null) => live.update(revision, session, {}, [
+    { model: 'live', requests: revision, tokens: 1000, taskCount: 5, taskDurationSamples: 5,
+      taskDurationMs: 60_000, taskDurations: details ? [1000, 8000, 10000, 12000, 180000] : [] },
+    { model: 'other', tokens: 500, taskCount: 5, taskDurationSamples: 5, taskDurationMs: 100_000 },
+  ]);
+  refresh(1, true);
+  live.clickTaskTime();
+  const anchor = livePlot.firstElementChild;
+  anchor.handlers.focus();
+  liveTip.offsetHeight = 540;
+  liveTip.scrollTop = 30;
+  refresh(2, false);
+  assert.equal(livePlot.firstElementChild, anchor, '保留焦点按钮');
+  assert.equal(liveTip.style.minHeight, '540px');
+  assert.equal(liveTip.scrollTop, 30);
+  assert.match(collectText(liveTip), /均耗时 12\.0s/);
+  refresh(3, true);
+  assert.match(collectText(liveTip), /盒内均耗时 10\.0s/);
+  assert.equal(liveTip.style.minHeight, '540px');
+  livePlot.children[1].handlers.pointerenter();
+  assert.equal(liveTip.style.minHeight, '', '换模型重新测量');
+  assert.equal(liveTip.scrollTop, 0);
+  refresh(4, true);
+  // 切会话会同步触发费用状态更新及二次渲染，模拟新内容的自然高度。
+  Object.defineProperty(liveTip, 'offsetHeight', { get: () => Math.max(300, parseFloat(liveTip.style.minHeight) || 0) });
+  liveTip.scrollTop = 25;
+  refresh(5, true, 'other-session');
+  assert.equal(liveTip.offsetHeight, 300, '切换会话不继承旧高度');
+  assert.equal(liveTip.scrollTop, 0);
 
   // 所有模型任务数均不足 5 个时，TPS 与耗时页签应明确提示门槛。
   const emptyThreshold = panel();

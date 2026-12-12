@@ -97,8 +97,12 @@ pub struct DetailFilters {
 }
 
 impl DetailFilters {
-    fn matches(&self, row: &usage::UsageDetailRow, account_key: &str) -> bool {
-        (self.source_keys.is_empty() || self.source_keys.contains(&row.source_key))
+    pub(crate) fn matches(&self, row: &usage::UsageDetailRow, account_key: &str) -> bool {
+        (self.source_keys.is_empty()
+            || self
+                .source_keys
+                .iter()
+                .any(|key| crate::harness::matches(key, &row.agent, &row.source_key)))
             && (self.models.is_empty() || self.models.contains(&row.model))
             && (self.providers.is_empty() || self.providers.contains(&row.provider))
             && (self.account_keys.is_empty() || self.account_keys.iter().any(|k| *k == account_key))
