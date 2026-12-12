@@ -92,6 +92,7 @@
           baseOpacity: spec.baseOpacity || 0,
           dash: spec.dash || FLOW_DASH_ACTIVE,
           speedPxPerSec: spec.speedPxPerSec || 28,
+          lineWidth: spec.lineWidth || 2,
           bornAt: spec.isEntrance ? performance.now() : 0,
         };
         this.items.set(key, item);
@@ -107,6 +108,7 @@
       item.baseOpacity = spec.baseOpacity || 0;
       item.dash = spec.dash || FLOW_DASH_ACTIVE;
       item.speedPxPerSec = spec.speedPxPerSec || 28;
+      item.lineWidth = spec.lineWidth || 2;
     }
 
     prune(activeKeys) {
@@ -155,8 +157,10 @@
       const list = this.list;
       for (let i = 0; i < list.length; i += 1) {
         const item = list[i];
+        const baseWidth = item.lineWidth || 2;
+        const pulseExtra = baseWidth * 0.5;
         let alpha = 1;
-        let width = 2;
+        let width = baseWidth;
         if (!isReduced && item.bornAt > 0) {
           const age = now - item.bornAt;
           if (age >= 320) {
@@ -166,16 +170,16 @@
             if (t < 0.4) {
               const p = t / 0.4;
               alpha = 0.3 + 0.7 * p;
-              width = 2 + p;
+              width = baseWidth + pulseExtra * p;
             } else {
               const p = (t - 0.4) / 0.6;
               alpha = 1 - 0.14 * p;
-              width = 3 - p;
+              width = baseWidth + pulseExtra * (1 - p);
             }
           }
         }
         if (item.baseColor && item.baseOpacity > 0) {
-          ctx.lineWidth = 2;
+          ctx.lineWidth = baseWidth;
           ctx.setLineDash(FLOW_DASH_SOLID);
           ctx.lineDashOffset = 0;
           ctx.globalAlpha = item.baseOpacity * alpha;
@@ -713,19 +717,24 @@
     clearTimeout(sessionOrderTimer);
     const now = performance.now();
     let remaining = Infinity;
+    const activeSessions = [];
     const protectedSessions = [];
     const recent = [];
     for (const session of sessions) {
+      const active = sessionIsActive(session);
       const entry = sessionOrder.get(session.id);
       const delay = entry?.idleAt === null ? Infinity : (entry?.idleAt ?? -Infinity) + sessionGraceMs - now;
-      if (sessionIsActive(session) || delay > 0) {
+      if (active) activeSessions.push(session);
+      if (active || delay > 0) {
         protectedSessions.push(session);
         if (Number.isFinite(delay)) remaining = Math.min(remaining, delay);
       } else recent.push(session);
     }
-    protectedSessions.sort((a, b) => (sessionOrder.get(a.id)?.rank ?? Infinity) - (sessionOrder.get(b.id)?.rank ?? Infinity));
+    const byRank = (a, b) => (sessionOrder.get(a.id)?.rank ?? Infinity) - (sessionOrder.get(b.id)?.rank ?? Infinity);
+    activeSessions.sort(byRank);
+    protectedSessions.sort(byRank);
     if (Number.isFinite(remaining)) sessionOrderTimer = setTimeout(() => render(false), remaining + 1);
-    return { protectedSessions, recent };
+    return { activeSessions, protectedSessions, recent };
   }
 
   function updateChildPresence(next) {
@@ -1982,12 +1991,26 @@
     byId('active-sessions').setAttribute('aria-label', activeHint);
     hud.dataset.scope = session ? 'session' : 'all';
     window.hudDecision?.update(snapshot.decisions || [], session ? [session] : allSessions, !session && selectedAgent === '*');
-    const { protectedSessions, recent } = orderedSessions(visibleSessions);
+    const { activeSessions, protectedSessions, recent } = orderedSessions(visibleSessions);
     let available;
+    let effectiveProtected = protectedSessions;
     const chooseSessions = () => {
       available = routeHeight();
       const capacity = Math.max(3, Math.floor((available + 9) / (hud.dataset.layout === 'tall' ? 105 : 77)));
-      return session ? [session] : [...protectedSessions, ...recent.slice(0, Math.max(0, capacity - protectedSessions.length))];
+      if (session) {
+        effectiveProtected = [session];
+        return [session];
+      }
+      // 展示得开时保留 10 分钟稳定留存；展示不开时取消 10 分钟强制留存，仅强制置顶当前运行中会话，其余按最新时间补齐正常容量。
+      const overflowed = protectedSessions.length > capacity || Boolean(compactLayout(protectedSessions, available));
+      if (!overflowed) {
+        effectiveProtected = protectedSessions;
+        return [...protectedSessions, ...recent.slice(0, Math.max(0, capacity - protectedSessions.length))];
+      }
+      effectiveProtected = activeSessions;
+      const activeIds = new Set(activeSessions.map(item => item.id));
+      const latestCompleted = visibleSessions.filter(item => !activeIds.has(item.id));
+      return [...activeSessions, ...latestCompleted.slice(0, Math.max(0, capacity - activeSessions.length))];
     };
     let sessions = chooseSessions();
     hud.dataset.state = linkStale() ? 'disconnected' : snapshot.state;
@@ -2048,7 +2071,7 @@
       renderSources(sessions);
     }
 
-    const density = session ? null : compactLayout(protectedSessions, available);
+    const density = session ? null : compactLayout(effectiveProtected, available);
     const single = density?.single === true;
     if (!single || !sessions.some(item => item.id === expandedSession)) expandedSession = null;
     // 预检可见卡片结构是否与当前 DOM 完全一致：一致则原地更新读数，避免重建 DOM 导致线条卡顿和闪烁。
@@ -2388,6 +2411,7 @@
       const id = isChild
         ? JSON.stringify([group.dataset.sessionId, card.dataset.subagentId]) : card.dataset.cardId;
       const state = states.find(name => card.classList.contains(name)) || 'unknown';
+      const isThin = card.classList.contains('compact-row');
       const isFlowing = state === 'running' || state === 'waiting';
       const isNew = !branchViews.has(id) && !routeFlowCanvas.has(id);
       let d;
@@ -2411,6 +2435,7 @@
           baseOpacity: 0.35,
           dash: FLOW_DASH_ACTIVE,
           speedPxPerSec: 28,
+          lineWidth: isThin ? 1.35 : 2,
           isEntrance: isNew && newIds.includes(id) && !reduced.matches && !isSuspended(),
         });
         const existingSvg = branchViews.get(id);
@@ -2439,7 +2464,7 @@
           view.base = document.createElementNS(namespace, 'path');
           view.baseClass = '';
         }
-        const nextBaseClass = `branch-base ${state}`;
+        const nextBaseClass = `branch-base ${state}${isThin ? ' thin' : ''}`;
         if (view.baseClass !== nextBaseClass) {
           view.base.setAttribute('class', nextBaseClass);
           view.baseClass = nextBaseClass;
@@ -2454,13 +2479,16 @@
         view.base = null;
         view.baseClass = '';
       }
-      if (view.state !== state) {
-        path.setAttribute('class', `branch ${state}`);
-        view.state = state;
+      const stateKey = `${state}${isThin ? '|thin' : ''}`;
+      if (view.state !== stateKey) {
+        path.setAttribute('class', `branch ${state}${isThin ? ' thin' : ''}`);
+        view.state = stateKey;
       }
       place(path);
       if (isNew && newIds.includes(id) && !reduced.matches && !isSuspended()) {
-        path.animate([{ opacity: .3, strokeWidth: 2 }, { opacity: 1, strokeWidth: 3, offset: .4 }, { opacity: .86, strokeWidth: 2 }], { duration: 320 });
+        const baseW = isThin ? 1.25 : 2;
+        const peakW = isThin ? 2 : 3;
+        path.animate([{ opacity: .3, strokeWidth: baseW }, { opacity: 1, strokeWidth: peakW, offset: .4 }, { opacity: isThin ? .8 : .86, strokeWidth: baseW }], { duration: 320 });
       }
     }
     for (const [id, view] of branchViews) {
