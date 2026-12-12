@@ -9,6 +9,7 @@ pub mod history;
 pub mod hourly;
 pub mod http;
 pub mod live;
+mod local_cycles;
 pub mod paths;
 pub mod query;
 mod quota_history;

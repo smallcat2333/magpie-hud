@@ -453,6 +453,7 @@ impl Core {
 }
 
 pub struct Service {
+    local_cycles: Mutex<crate::local_cycles::History>,
     inner: Mutex<Core>,
     power: Arc<PowerSignal>,
     agy_quota_signal: Arc<AgyQuotaSignal>,
@@ -472,6 +473,7 @@ impl Service {
             core.health.usage.fail(message);
         }
         let service = Arc::new(Self {
+            local_cycles: Mutex::new(crate::local_cycles::History::load(&config.cache_dir)),
             inner: Mutex::new(core),
             power: Arc::new(PowerSignal::new()),
             agy_quota_signal: Arc::new(AgyQuotaSignal::new()),
@@ -487,6 +489,10 @@ impl Service {
         service.spawn_agy_quota();
         service.spawn_codex();
         service
+    }
+
+    fn local_cycles(&self) -> std::sync::MutexGuard<'_, crate::local_cycles::History> {
+        self.local_cycles.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn power_mode(&self) -> PowerMode {
@@ -618,46 +624,28 @@ impl Service {
                 serde_json::to_value(self.route_history(args)?)
             }
 
-            "query_usage_details" => {
+            "query_usage_details" | "query_usage_details_overview" => {
                 let args: DetailArgs = parse_args(args)?;
-                let (path, extra_paths, pricing, host, include) = {
+                let (path, extra_paths, pricing, host, include, agy, codex, quotas) = {
                     let core = self.lock();
+                    let mut quotas = core.telemetry.local_quotas.clone();
+                    quotas.extend(core.telemetry.codex_quota.clone());
                     (
                         core.usage_path.clone(),
                         core.extra_usage_paths(),
                         core.agy_pricing.clone(),
                         core.magpie_host.clone(),
                         core.include_unassociated,
+                        core.agy_config.has_sources(),
+                        core.codex_config.has_sources(),
+                        quotas,
                     )
                 };
-                serde_json::to_value(details::query_mode_with_extras(
-                    &path,
-                    &extra_paths,
-                    &pricing,
-                    &host,
-                    &args.start,
-                    &args.end,
-                    &args.filters.unwrap_or_default(),
-                    include,
-                    true,
-                )?)
-            }
-
-            "query_usage_details_overview" => {
-                let args: DetailArgs = parse_args(args)?;
-                let (path, extra_paths, pricing, host, include) = {
-                    let core = self.lock();
-                    (
-                        core.usage_path.clone(),
-                        core.extra_usage_paths(),
-                        core.agy_pricing.clone(),
-                        core.magpie_host.clone(),
-                        core.include_unassociated,
-                    )
-                };
+                let cycles = self.local_cycles().snapshot(agy, codex, &quotas);
                 let data = details::query_mode_with_extras(
                     &path,
                     &extra_paths,
+                    cycles,
                     &pricing,
                     &host,
                     &args.start,
@@ -666,9 +654,13 @@ impl Service {
                     include,
                     true,
                 )?;
-                let store = self.detail_store();
-                let epoch = store.epoch()?;
-                serde_json::to_value(store.insert_at_epoch(data, epoch)?)
+                if command == "query_usage_details" {
+                    serde_json::to_value(data)
+                } else {
+                    let store = self.detail_store();
+                    let epoch = store.epoch()?;
+                    serde_json::to_value(store.insert_at_epoch(data, epoch)?)
+                }
             }
             "query_usage_details_view" => {
                 let args: DetailViewArgs = parse_args(args)?;
@@ -1312,6 +1304,7 @@ impl Service {
         let mut has_cached_quota = false;
         if let Some(path) = cache_path.as_deref() {
             if let Some(mut cached) = agy_quota::load_cached(path) {
+                self.local_cycles().record(&cached.quotas);
                 history.update("agy", &mut cached.quotas);
                 has_cached_quota = !cached.quotas.is_empty();
                 let age_secs =
@@ -1415,6 +1408,7 @@ impl Service {
                             if let Some(path) = cache_path.as_deref() {
                                 agy_quota::save_cached(path, agy_quota::now_unix_secs(), &quotas);
                             }
+                            shared.local_cycles().record(&quotas);
                             history.update("agy", &mut quotas);
                             let mut core = shared.lock();
                             if core.telemetry.update_local_quotas(quotas) {
@@ -1452,6 +1446,9 @@ impl Service {
         if !codex_config.has_sources() {
             return;
         }
+        if let Some(quota) = codex::cached_quota(&cache_dir) {
+            self.local_cycles().record(&[quota]);
+        }
         let shared = self.clone_handle();
         let power = Arc::clone(&self.power);
         self.spawn(move || {
@@ -1462,6 +1459,9 @@ impl Service {
             while !power.is_stopped() {
                 let update = collector.poll();
                 let background = power.is_background();
+                if let Some(quota) = &update.quota {
+                    shared.local_cycles().record(std::slice::from_ref(quota));
+                }
                 if update.metadata_changed {
                     let mut core = shared.lock();
                     core.live.codex_names = update.titles;
@@ -2828,6 +2828,83 @@ mod tests {
     }
 
     #[test]
+    fn local_cycles_available_immediately_from_caches_in_both_detail_queries() {
+        let dir = std::env::temp_dir().join(format!("hud-cycle-upgrade-{}", std::process::id()));
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let now = chrono::Utc::now();
+        let end = now + chrono::Duration::hours(2);
+        let mut cfg = config(dir.join("usage.jsonl"), false);
+        cfg.cache_dir = cache.clone();
+        cfg.agy = agy::AgyConfig {
+            enabled: true,
+            desktop_dir: Some(dir.join("agy")),
+            cli_dir: None,
+        };
+        cfg.codex = codex::CodexConfig {
+            enabled: true,
+            home_dir: Some(dir.join("codex")),
+        };
+        let gateway = json!({"route_id":1,"t":now.to_rfc3339(),"session":"s","provider":"codex","providerAccount":"Codex CLI","model":"gpt-6.2-sol","status":200,"in":100,"out":10});
+        std::fs::write(&cfg.usage_path, format!("{gateway}\n")).unwrap();
+        let mut local = gateway.clone();
+        local["route_id"] = 2.into();
+        local["local_source"] = true.into();
+        local["agent"] = "Codex CLI".into();
+        std::fs::write(cache.join("codex-usage.jsonl"), format!("{local}\n")).unwrap();
+        agy_quota::save_cached(
+            &cache.join("agy-quota-v1.json"),
+            now.timestamp() as u64,
+            &[telemetry::Quota {
+                provider: "antigravity/account".into(),
+                read_at: Some(now.to_rfc3339()),
+                windows: vec![telemetry::QuotaWindow {
+                    name: "weekly".into(),
+                    family: Some("Gemini".into()),
+                    resets_at: Some(end.to_rfc3339()),
+                    remaining: Some(75.0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        );
+        let cursors = json!({"version":1,"cursors":{"rollout":{"quota":{
+        "timestamp_ms":now.timestamp_millis(),"plan":"test","windows":[
+            {"window_minutes":300,"resets_at":end.timestamp(),"used_percent":20.0},
+            {"window_minutes":10080,"resets_at":end.timestamp(),"used_percent":42.0}
+        ]}}}});
+        std::fs::write(cache.join("codex-cursors-v1.json"), cursors.to_string()).unwrap();
+        let service = Service::start(cfg);
+        let day = now.with_timezone(&Local).date_naive().to_string();
+        let args = json!({"start":day,"end":day,"filters":{"localOnly":true}});
+        let full = service.query("query_usage_details", args.clone()).unwrap();
+        assert_eq!(full["warnings"], json!([]));
+        assert_eq!(full["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(full["rows"][0]["localSource"], true);
+        assert_eq!(full["cycles"].as_array().unwrap().len(), 3);
+        assert_eq!(full["cycles"][0]["window"], "5h");
+        assert_eq!(full["cycles"][0]["remaining"], 80.0);
+        assert!(full["cycles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["window"] == "Gemini · 7 days" && c["modelPool"] == "gemini"));
+        let gw = json!({"codex|test@example.com":{"5h":[{"start":(now-chrono::Duration::hours(4)).to_rfc3339(),"resetsAt":(now+chrono::Duration::hours(1)).to_rfc3339(),"at":now.to_rfc3339(),"left":50}]}});
+        std::fs::write(dir.join("quota-history.json"), gw.to_string()).unwrap();
+        let overview = service.query("query_usage_details_overview", args).unwrap();
+        let cycles = overview["cycles"].as_array().unwrap();
+        assert_eq!(cycles.len(), 4);
+        assert!(cycles
+            .windows(2)
+            .all(|pair| pair[0]["start"].as_i64() >= pair[1]["start"].as_i64()));
+        assert_eq!(cycles[1]["account"], "test@example.com");
+        assert!(cycles[1].get("localSource").is_none());
+        assert!(cache.join("local-quota-cycles-v1.json").is_file());
+        service.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn service_collects_local_codex_desktop_and_cli_sources() {
         let dir = std::env::temp_dir().join(format!("hud-service-codex-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3017,6 +3094,20 @@ mod tests {
                     .any(|r| r.provider == quota.provider && r.account == quota.user)
         }));
         assert_eq!(snapshot.daily.cache_read_tokens, 9000 + 5000);
+        let overview = service
+            .query(
+                "query_usage_details_overview",
+                json!({"start":today,"end":today}),
+            )
+            .unwrap();
+        let cycle = &overview["cycles"][0];
+        assert_eq!(cycle["localSource"], true);
+        assert_eq!(cycle["window"], "7 days");
+        let view = service.query("query_usage_details_view",json!({"query":{
+            "datasetId":overview["datasetId"],"cycle":cycle,"view":"cycles","mode":"requests"
+        }})).unwrap();
+        assert_eq!(view["stats"]["calls"], 2);
+        assert_eq!(view["rows"].as_array().unwrap().len(), 2);
 
         service.stop();
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["src-tauri", "crates/hud-core", "crates/hud-server"]
+members = ["src-tauri", "crates/hud-core", "crates/hud-server", "crates/hud-embed"]
 default-members = ["src-tauri"]
 
 [profile.release]

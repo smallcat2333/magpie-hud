@@ -2137,7 +2137,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "magpie-hud"
-version = "1.0.53"
+version = "1.0.54"
 dependencies = [
  "auto-launch",
  "chrono",
@@ -2156,7 +2156,7 @@ dependencies = [
 
 [[package]]
 name = "magpie-hud-core"
-version = "1.0.53"
+version = "1.0.54"
 dependencies = [
  "chrono",
  "iana-time-zone",
@@ -2168,8 +2168,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "magpie-hud-embed"
+version = "1.0.54"
+dependencies = [
+ "chrono",
+ "magpie-hud-core",
+ "mime_guess",
+ "rust-embed",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "magpie-hud-server"
-version = "1.0.53"
+version = "1.0.54"
 dependencies = [
  "async-stream",
  "axum",

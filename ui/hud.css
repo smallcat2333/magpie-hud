@@ -391,3 +391,10 @@ html[data-hud-shell="desktop"] .setting-row~.setting-row{border-top:1px solid va
 html[data-hud-shell="desktop"] .hud{backdrop-filter:none}
 html[data-hud-suspended="true"] *,html[data-hud-suspended="true"] *::before,html[data-hud-suspended="true"] *::after{animation-play-state:paused!important;transition-duration:0s!important}
 html[data-hud-suspended="true"] .hud{backdrop-filter:none}
+html[data-hud-embed="1"],html[data-hud-embed="1"] body{background:transparent!important}
+html[data-hud-embed="1"] .hud{background:rgb(15 19 26/.66);backdrop-filter:blur(16px);border:0}
+html[data-hud-embed="1"][data-hud-glass="true"] .hud{background:rgb(18 22 30/.46)}
+html[data-hud-embed="1"] #connection-tab,html[data-hud-embed="1"] #connection-panel{display:none!important}
+html[data-hud-embed="1"] .brand-name .app-version,html[data-hud-embed="1"] .brand-subtitle{display:none}
+html[data-hud-embed="1"] .window-bar{padding-inline:12px}
+html[data-hud-embed="1"] .brand-name{font-size:15px}

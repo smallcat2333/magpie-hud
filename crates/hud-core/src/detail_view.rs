@@ -61,9 +61,13 @@ fn default_slots() -> usize {
     MIN_CHART_SLOTS
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CycleFilter {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_pool: Option<String>,
     pub provider: String,
     pub account: String,
     pub start: i64,
@@ -705,10 +709,31 @@ fn account_key(provider: &str, account: &str) -> String {
 }
 
 fn cycle_match(cycle: &CycleFilter, row: &UsageDetailRow) -> bool {
-    row.provider == cycle.provider
-        && row.account == cycle.account
-        && row.timestamp >= cycle.start
-        && row.timestamp < cycle.end
+    if row.local_source != cycle.local_source
+        || row.provider != cycle.provider
+        || row.timestamp < cycle.start
+        || row.timestamp >= cycle.end
+    {
+        return false;
+    }
+    if !cycle.local_source {
+        return row.account == cycle.account;
+    }
+    let Some(pool) = cycle.model_pool.as_deref() else {
+        return true;
+    };
+    let third_party = ["claude", "gpt", "o1", "o3", "o4", "codex"]
+        .iter()
+        .any(|prefix| {
+            row.model
+                .get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        });
+    match pool {
+        "claude-gpt" => third_party,
+        "gemini" => !third_party,
+        _ => false,
+    }
 }
 
 fn normalize(request: &mut ViewRequest) -> Result<(), String> {
@@ -1630,6 +1655,82 @@ mod tests {
     }
 
     #[test]
+    fn local_cycles_split_pools_combine_clients_and_exclude_gateway() {
+        let local = |id, account: &str, model| UsageDetailRow {
+            provider: "antigravity".into(),
+            account: account.into(),
+            local_source: true,
+            ..row(id, 100, 0, model)
+        };
+        let desktop = local("a", "Antigravity Desktop", "Gemini-4");
+        let cli = local("b", "Antigravity CLI", "Orchestrator");
+        let claude = local("c", "Antigravity CLI", "CLAUDE-sonnet");
+        let gpt = local("d", "Antigravity Desktop", "GpT-6");
+        let mut gateway = desktop.clone();
+        gateway.local_source = false;
+        gateway.id = "gateway".into();
+        let mut end = cli.clone();
+        end.id = "end".into();
+        end.timestamp = 200;
+        let store = DetailStore::default();
+        let overview = store
+            .insert(data_on(
+                "2026-11-06",
+                "2026-11-06",
+                vec![desktop, cli, claude, gpt, gateway, end],
+                vec![
+                    cost(&["a"], 1.0, 1),
+                    cost(&["b"], 2.0, 1),
+                    cost(&["c"], 3.0, 1),
+                    cost(&["d"], 4.0, 1),
+                ],
+            ))
+            .unwrap();
+        let mut cycle: CycleFilter = serde_json::from_value(serde_json::json!({
+            "provider":"antigravity","account":"Antigravity 本机","start":100,"end":200,
+            "localSource":true,"modelPool":"gemini"
+        }))
+        .unwrap();
+        for (pool, amount) in [("gemini", 3.0), ("claude-gpt", 7.0)] {
+            cycle.model_pool = Some(pool.into());
+            let view = view_of(&store, overview.dataset_id, |req| {
+                req.cycle = Some(cycle.clone());
+                req.view = "cycles".into();
+                req.mode = "requests".into();
+            });
+            assert_eq!(view.stats.calls, 2);
+            assert_eq!(view.stats.cost, Some(amount));
+            assert_eq!(view.rows.len(), 2);
+        }
+        for model in ["o1", "O3-mini", "o4-high", "Codex-mini"] {
+            assert!(cycle_match(&cycle, &local("id", "Antigravity CLI", model)));
+        }
+
+        let mut codex = CycleFilter {
+            provider: "codex".into(),
+            account: "ChatGPT (本机)".into(),
+            model_pool: None,
+            ..cycle
+        };
+        let mut request = UsageDetailRow {
+            provider: "codex".into(),
+            ..local("id", "Codex CLI", "gpt")
+        };
+        assert!(cycle_match(&codex, &request));
+        request.account = "ChatGPT".into();
+        assert!(cycle_match(&codex, &request));
+        codex.account = request.account.clone();
+        request.local_source = false;
+        assert!(!cycle_match(&codex, &request));
+        codex.local_source = false;
+        assert!(cycle_match(&codex, &request));
+        request.local_source = true;
+        assert!(!cycle_match(&codex, &request));
+        let legacy = serde_json::to_value(&codex).unwrap();
+        assert!(legacy.get("localSource").is_none() && legacy.get("modelPool").is_none());
+    }
+
+    #[test]
     fn weighted_stats_keep_zero_unknown_and_complete_multirow_costs() {
         let mut zero = row("zero", 10, 0, "priced");
         zero.input = 100;
@@ -1663,6 +1764,7 @@ mod tests {
             end: 2,
             observed_at: 3,
             remaining: Some(40.0),
+            ..Default::default()
         });
         data.warnings.push("部分未定价".into());
         let store = DetailStore::default();
@@ -1768,6 +1870,7 @@ mod tests {
             account: "acc".into(),
             start: 100,
             end: 200,
+            ..Default::default()
         };
         let narrowed = view_of(&store, overview.dataset_id, |req| {
             req.view = "cycles".into();

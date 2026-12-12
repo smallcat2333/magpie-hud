@@ -2,10 +2,13 @@
 
 (() => {
   const shell = Boolean(window.__TAURI__?.core?.invoke);
-  const preview = !shell && new URLSearchParams(location.search).get('preview') === '1';
+  const embed = !shell && new URLSearchParams(location.search).get('embed') === '1' && window.parent !== window;
+  const preview = !shell && !embed && new URLSearchParams(location.search).get('preview') === '1';
   const handlers = new Map();
   const shellBound = new Map();
   const forwardEvents = new Set(['route-update', 'config-error', 'usage-details-context']);
+  const embedPending = new Map();
+  let embedReqSeq = 0;
   let generation = 0;
   let sourceKey = '';
   let forcedSource = 0;
@@ -33,6 +36,7 @@
 
   document.documentElement.dataset.hudShell = shell ? 'desktop' : 'browser';
   document.documentElement.dataset.hudSuspended = suspended ? 'true' : 'false';
+  if (embed) document.documentElement.dataset.hudEmbed = '1';
   if (preview) document.documentElement.dataset.hudPreview = '1';
 
   function syncSuspended() {
@@ -245,6 +249,66 @@
       : window.__TAURI__.core.invoke(command, args);
   }
 
+  function embedRequest(kind, payload) {
+    return new Promise((resolve, reject) => {
+      const id = ++embedReqSeq;
+      const timer = setTimeout(() => {
+        if (!embedPending.delete(id)) return;
+        reject(fail('宿主响应超时'));
+      }, 30000);
+      embedPending.set(id, {
+        resolve: value => { clearTimeout(timer); resolve(value); },
+        reject: error => { clearTimeout(timer); reject(error); },
+      });
+      window.parent.postMessage({ type: `magpie-hud-bridge:${kind}`, id, ...(payload || {}) }, '*');
+    });
+  }
+
+  function embedInvoke(command, args) {
+    return embedRequest('invoke', { command, args: args ?? {} });
+  }
+
+  function openDetails(context) {
+    if (!embed) return false;
+    window.parent.postMessage({ type: 'magpie-hud-bridge:open-details', context }, '*');
+    return true;
+  }
+
+  function closeDetails() {
+    if (!embed) return false;
+    window.parent.postMessage({ type: 'magpie-hud-bridge:close-details' }, '*');
+    return true;
+  }
+
+  if (embed) {
+    window.addEventListener('message', event => {
+      if (event.source !== window.parent) return;
+      const msg = event.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'magpie-hud-bridge:reply') {
+        const entry = embedPending.get(msg.id);
+        if (!entry) return;
+        embedPending.delete(msg.id);
+        if (msg.ok) entry.resolve(msg.result);
+        else entry.reject(fail(String(msg.error || '查询失败')));
+        return;
+      }
+      if (msg.type === 'magpie-hud-bridge:event') {
+        if (msg.event === 'route-update') {
+          emit('route-update', hydrateSnapshot(msg.payload));
+        } else if (msg.event === 'hud-visibility') {
+          noteVisibility(msg.payload);
+        } else if (msg.event === 'hud-glass') {
+          document.documentElement.dataset.hudGlass = msg.payload?.glass ? 'true' : 'false';
+        } else if (msg.event === 'source-change') {
+          noteSource(msg.payload);
+        } else if (msg.event === 'config-error') {
+          emit('config-error', msg.payload);
+        }
+      }
+    });
+  }
+
   function browserInvoke(command, args) {
     if (!/^[a-z][a-z0-9_]*$/.test(command)) throw fail('未知查询');
 
@@ -434,7 +498,7 @@
   }
 
   async function ensureSession() {
-    if (shell || preview) return capabilities;
+    if (shell || embed || preview) return capabilities;
     try {
       noteCapabilities(await getJson('/api/v1/capabilities'));
     } catch (error) {
@@ -448,13 +512,15 @@
   async function invoke(command, args) {
     if (preview) throw fail('预览模式不查询数据', { hudPreview: true });
     const gen = generation;
-    const run = () => shell ? desktopInvoke(command, args) : browserInvoke(command, args);
+    const run = () => shell
+      ? desktopInvoke(command, args)
+      : (embed ? embedInvoke(command, args) : browserInvoke(command, args));
     try {
       const result = await run();
       if (gen !== generation) throw staleError();
       return result;
     } catch (error) {
-      if (shell || !error?.hudAuth) throw error;
+      if (shell || embed || !error?.hudAuth) throw error;
       await requireLogin();
       if (gen !== generation) throw staleError();
       const result = await run();
@@ -493,11 +559,15 @@
   }
 
   async function serverTodayValue() {
-    if (!shell && !preview && !capabilities) await ensureSession();
+    if (!shell && !embed && !preview && !capabilities) await ensureSession();
     if (serverToday) return serverToday;
     if (preview) return '';
     if (shell) {
       const state = await desktopInvoke('startup_state');
+      return noteDesktopState(state);
+    }
+    if (embed) {
+      const state = await embedRequest('startup');
       return noteDesktopState(state);
     }
     try {
@@ -513,6 +583,11 @@
     if (preview) return { snapshot: null, pinned: false, preview: true };
     if (shell) {
       const state = hydrateDesktopState(await desktopInvoke('startup_state'));
+      noteDesktopState(state);
+      return state;
+    }
+    if (embed) {
+      const state = hydrateDesktopState(await embedRequest('startup'));
       noteDesktopState(state);
       return state;
     }
@@ -538,6 +613,17 @@
   }
 
   async function connectionSettings() {
+    if (embed) {
+      return {
+        mode: 'embed',
+        remoteUrl: '',
+        hasCredential: false,
+        instanceId: '',
+        bootId: '',
+        revision: null,
+        collectedAt: '',
+      };
+    }
     if (!shell) {
       return {
         mode: 'browser',
@@ -598,6 +684,7 @@
 
   window.HudData = {
     get shell() { return shell; },
+    get embed() { return embed; },
     get preview() { return preview; },
     get generation() { return generation; },
     get stale() { return stale; },
@@ -621,5 +708,7 @@
     saveConnection,
     forgetConnection,
     logout,
+    openDetails,
+    closeDetails,
   };
 })();

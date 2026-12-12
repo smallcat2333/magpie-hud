@@ -76,5 +76,71 @@ history.cycles.push({...history.cycles[1],window:'OtherWindow'});
   cycles.get('cycle-window').value='["sample","account","OtherWindow"]';cycles.get('cycle-window').handlers.change();await flush();
   for(let round=0;round<5;round++){for(const pending of cycles.calls.filter(c=>!finished.has(c))){finished.add(pending);assert.equal(pending.command,'query_usage_details_view','same date/account reuses dataset even across quota windows');pending.resolve(result(pending.args.query));}await flush();}
   assert.equal(cycles.calls.filter(c=>c.command==='query_usage_details').length,2);
+  const agyCycle={provider:'antigravity',account:'Antigravity 本机',window:'Gemini · 5h',
+    localSource:true,modelPool:'gemini',start:midnight-3600000,end:midnight+4*3600000,remaining:75,observedAt:midnight};
+  const account='["antigravity","Antigravity Desktop"]';
+  for(const remote of [true,false]){
+    const local=panel();await flush();
+    const initial=overview(20);
+    initial.cycles=[agyCycle];
+    initial.facets.accounts=[{value:account,provider:'antigravity',account:'Antigravity Desktop'}];
+    const row={id:'desktop',provider:'antigravity',account:'Antigravity Desktop',agent:'Antigravity Desktop',
+      model:'Gemini',sourceKey:'desktop',effort:'',date:'2026-11-06',hour:0,localSource:true,timestamp:midnight,input:1,output:2,cacheRead:0,tokens:3,outcome:'success'};
+    if(!remote){delete initial.datasetId;initial.rows=[row];initial.costs=[];}
+    local.calls[0].resolve(initial);await flush();
+    const accountFilter=local.get('filter-controls').children.find(el=>el.dataset.filter==='accountKey');
+    assert.ok(accountFilter,local.get('load-status').textContent);
+    const checkbox=accountFilter.children[1].children[1].children[0].children[0];
+    checkbox.checked=true;checkbox.handlers.change();await flush();
+    local.views[2].handlers.click();await flush();
+    assert.equal(local.get('cycle-window').options.length,1);
+    const range=local.calls.find(c=>c.args.start==='2026-11-05');
+    assert.equal(range.args.end,'2026-11-06');
+    assert.match(local.get('row-count').textContent,/正在读取完整周期/);
+    assert.equal(local.get('table').children.length,0,'partial day must not be displayed as a complete cycle');
+    assert.ok(!local.calls.some(c=>c.args.query?.cycle && c.args.query.datasetId===20));
+    assert.equal(range.args.filters.localOnly,true);
+    assert.deepEqual([...range.args.filters.accountKeys],[account]);
+    assert.deepEqual([...range.args.filters.providers],['antigravity']);
+    if(remote){
+      range.resolve({...overview(21),start:'2026-11-05'});await flush();
+      const summary=local.calls.at(-1);
+      assert.equal(summary.args.query.datasetId,21);
+      assert.equal(summary.args.query.cycle.localSource,true);
+      assert.equal(summary.args.query.cycle.modelPool,'gemini');
+      summary.resolve({...result(summary.args.query),stats:{...stats,cost:3}});await flush();
+      const groups=local.calls.at(-1);
+      assert.equal(groups.args.query.view,'cycles');
+      assert.equal(groups.args.query.datasetId,21);
+      assert.equal(groups.args.query.cycle.modelPool,'gemini');
+      groups.resolve(result(groups.args.query));await flush();
+    }else{
+      const rows=[row,{...row,id:'prior',timestamp:agyCycle.start},{...row,id:'other',model:'Claude'},
+        {...row,id:'cli',account:'Antigravity CLI'},{...row,id:'gateway',localSource:false}];
+      range.resolve({start:'2026-11-05',end:'2026-11-06',rows,costs:rows.map((r,i)=>({rowIds:[r.id],cost:i+1,priced:1}))});
+      await flush();
+      assert.match(local.get('row-count').textContent,/2 次请求/);
+    }
+    const cells=local.get('cycle-list').children[0].children[1].children[0].children;
+    assert.equal(cells[2].textContent,'12.00 $');
+    assert.equal(cells[3].textContent,'3.00 $');
+    local.modes[2].handlers.click();await flush();
+    if(remote){
+      const requests=local.calls.at(-1).args.query;
+      assert.equal(requests.mode,'requests');
+      assert.equal(requests.datasetId,21);
+      assert.equal(requests.cycle.localSource,true);
+      assert.equal(requests.cycle.modelPool,'gemini');
+    }else assert.equal(local.get('table').children[0].children[1].children.length,2);
+    local.get('cycle-full').handlers.click();await flush();
+    const expanded=local.calls.at(-1);
+    assert.equal(expanded.command,'query_usage_details');
+    assert.equal(expanded.args.start,'2026-11-05');
+    assert.equal(expanded.args.filters.localOnly,true);
+    expanded.resolve({...initial,start:'2026-11-05'});await flush();
+    local.views[0].handlers.click();await flush();
+    assert.equal(local.calls.at(-1).command,'query_usage_details');
+    assert.ok(!local.calls.at(-1).args.filters.localOnly,'restore all sources on return to the trend');
+  }
   console.log('Detail paging UI: bounded rows, page cache, stale-response isolation, errors, refresh, drill and cycle ranges passed.');
 })().catch(error=>{console.error(error);process.exitCode=1;});

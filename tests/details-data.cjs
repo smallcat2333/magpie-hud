@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('node:assert/strict');
-const { aggregate, group, filter, requestPage } = require('../ui/details-data.js');
+const { aggregate, group, filter, requestPage, cycleEstimate, cycleVisible } = require('../ui/details-data.js');
 const rows = [
   { id:'a', session:'s', sourceKey:'one', model:'A', provider:'p', account:'u', timestamp:1000, input:100, output:100, cacheRead:900, tokens:1100, generationMs:1000, outcome:'success' },
   { id:'b', session:'s', sourceKey:'two', model:'B', provider:'p', account:'u', timestamp:2000, input:900, output:900, cacheRead:100, tokens:1900, generationMs:9000, outcome:'success' },
@@ -22,6 +22,46 @@ assert.deepEqual(filter(rows,{},'',{provider:'p',account:'u',start:1000,end:2000
 assert.equal(filter(rows,{sourceKey:new Set(['one'])},'s').length,1);
 assert.equal(aggregate([],costs).cost,0);assert.equal(aggregate([],costs).speed,null);assert.equal(aggregate([],costs).cache,null);
 assert.equal(aggregate([rows[2]],costs).speed,null,'cancelled request excluded from TPS');
+const agy = {provider:'antigravity',account:'Antigravity 本机',start:1000,end:3000,localSource:true,modelPool:'gemini'};
+const codex = {provider:'codex',account:'ChatGPT (本机)',start:1000,end:3000,localSource:true};
+const gateway = {provider:'codex',account:'example@example.com',start:1000,end:3000};
+const localRow = (id,provider,account,model,timestamp=1000) => ({
+  ...rows[0],id,provider,account,model,timestamp,localSource:true,accountKey:JSON.stringify([provider,account])
+});
+const clients = [
+  localRow('a','antigravity','Antigravity Desktop','Gemini-4'),
+  localRow('b','antigravity','Antigravity CLI','Orchestrator',2999),
+  localRow('c','antigravity','Antigravity CLI','Gemini-4',3000),
+  localRow('d','antigravity','Antigravity Desktop','Gemini-4',999),
+  ...['CLAUDE-sonnet','gPt-6','O1-mini','o3','O4','Codex'].map((model,i)=>
+    localRow(model,'antigravity',i%2?'Antigravity CLI':'Antigravity Desktop',model)),
+  localRow('chat','codex','ChatGPT','gpt'),
+  localRow('cli','codex','Codex CLI','gpt'),
+  {...localRow('gw','codex',gateway.account,'gpt'),localSource:false},
+];
+const gemini = filter(clients,{},'',agy);
+assert.deepEqual(gemini.map(r=>r.id),['a','b']);
+const thirdParty = filter(clients,{},'',{...agy,modelPool:'claude-gpt'});
+assert.deepEqual(thirdParty.map(r=>r.id),['CLAUDE-sonnet','gPt-6','O1-mini','o3','O4','Codex']);
+assert.deepEqual(filter(clients,{},'',codex).map(r=>r.id),['chat','cli']);
+assert.deepEqual(filter(clients,{},'',gateway).map(r=>r.id),['gw']);
+assert.deepEqual(filter(clients,{},'',{...gateway,account:'ChatGPT'}),[]);
+assert.deepEqual(filter(clients,{},'',{...agy,modelPool:'unknown'}),[]);
+const visible = (cycle,provider,account) => cycleVisible(cycle,{
+  provider:new Set([provider]),accountKey:new Set(account?[JSON.stringify([provider,account])]:[])
+});
+assert.ok(visible(agy,'antigravity') && visible(agy,'antigravity','Antigravity Desktop'));
+for (const account of ['ChatGPT','Codex Desktop','Codex CLI']) assert.ok(visible(codex,'codex',account));
+assert.ok(!visible(codex,'codex',gateway.account) && !visible(agy,'codex') && visible(gateway,'codex',gateway.account));
+const cliOnly = filter(clients,{accountKey:new Set([gemini[1].accountKey])},'',agy);
+assert.equal(aggregate(cliOnly,costs).cost,2);
+const actual = aggregate(gemini,costs);
+assert.equal(actual.cost,3);
+assert.deepEqual(cycleEstimate(75,actual),{used:25,estimate:12});
+for (const remaining of [null,100,99.5]) assert.equal(cycleEstimate(remaining,actual).estimate,null);
+assert.equal(cycleEstimate(10,aggregate(thirdParty,costs)).estimate,null);
+assert.equal(cycleEstimate(50,aggregate([],costs)).estimate,0);
+
 const many=Array.from({length:75},(_,i)=>({...rows[0],id:'row-'+i,timestamp:i,tokens:i}));
 const paged=requestPage(many,[],{sort:'value',metric:'tokens',page:1,pageSize:30,descending:true});
 assert.equal(paged.rows.length,30);assert.equal(paged.rows[0].tokens,44);assert.equal(paged.rows.at(-1).tokens,15);

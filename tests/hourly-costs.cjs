@@ -10,11 +10,12 @@ function panel(options = {}) {
 
   class Clock extends Date { static now() { return now; } getHours() { return this.getUTCHours(); } }
   class Element {
-    constructor() { this.children = []; this.hidden = false; }
+    constructor() { this.children = []; this.hidden = false; this.attrs = {}; }
     append(...values) { this.children.push(...values); }
     replaceChildren(...values) { this.children = values; }
     addEventListener() {}
-    setAttribute() {}
+    setAttribute(name, value) { this.attrs[name] = String(value); }
+    removeAttribute(name) { delete this.attrs[name]; if (name === 'title') delete this.title; }
     getContext() { return {}; }
   }
   const element = name => {
@@ -50,6 +51,7 @@ function panel(options = {}) {
     } }); },
     row(hour = 0) { return element('#hourly-table tbody').children[hour].children.map(cell => cell.textContent).join('|'); },
     title: () => element('hourly-plot').title,
+    ariaLabel: () => element('hourly-plot').attrs['aria-label'] || '',
     tick(ms) {
       now += ms;
       for (const [id, timer] of [...timers]) {
@@ -75,7 +77,8 @@ const prices = (date, cost, partial = false) => ({ date, fetchFailed: false, hou
   assert.equal(app.calls.length, 2);
   app.calls[1].reject(new Error('offline')); await flush();
   assert.match(app.row(), /1\.250000/, '更新失败保留原来源费用');
-  assert.match(app.title(), /更新失败/);
+  assert.match(app.ariaLabel(), /更新失败/);
+  assert.equal(app.title(), undefined, '24h 图表已有自定义浮窗，不应设置原生 title');
   app.update('B'); app.update('C');
   app.calls[3].resolve(prices(app.today, 3)); await flush();
   app.calls[2].resolve(prices(app.today, 999)); await flush();

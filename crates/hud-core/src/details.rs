@@ -37,9 +37,13 @@ pub struct CostGroup {
     pub unpriced: u64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Cycle {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_pool: Option<String>,
     pub provider: String,
     pub account: String,
     pub window: String,
@@ -82,6 +86,8 @@ pub fn parse_range(start: &str, end: &str) -> Result<(NaiveDate, NaiveDate), Str
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DetailFilters {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
     #[serde(default)]
     pub source_keys: Vec<String>,
     #[serde(default)]
@@ -98,11 +104,12 @@ pub struct DetailFilters {
 
 impl DetailFilters {
     pub(crate) fn matches(&self, row: &usage::UsageDetailRow, account_key: &str) -> bool {
-        (self.source_keys.is_empty()
-            || self
-                .source_keys
-                .iter()
-                .any(|key| crate::harness::matches(key, &row.agent, &row.source_key)))
+        (!self.local_only || row.local_source)
+            && (self.source_keys.is_empty()
+                || self
+                    .source_keys
+                    .iter()
+                    .any(|key| crate::harness::matches(key, &row.agent, &row.source_key)))
             && (self.models.is_empty() || self.models.contains(&row.model))
             && (self.providers.is_empty() || self.providers.contains(&row.provider))
             && (self.account_keys.is_empty() || self.account_keys.iter().any(|k| *k == account_key))
@@ -167,6 +174,7 @@ pub fn query_mode_with_extra(
     query_mode_with_extras(
         path,
         &extras,
+        Vec::new(),
         pricing,
         host,
         start,
@@ -181,6 +189,7 @@ pub fn query_mode_with_extra(
 pub fn query_mode_with_extras(
     path: &Path,
     extra_paths: &[std::path::PathBuf],
+    local_cycles: Vec<Cycle>,
     pricing: &crate::agy::AgyPricing,
     host: &str,
     start: &str,
@@ -207,7 +216,7 @@ pub fn query_mode_with_extras(
         end: end.into(),
         rows,
         costs: vec![],
-        cycles: vec![],
+        cycles: local_cycles,
         warnings: vec![],
     };
     let period = format!("{a}..{b}");
@@ -247,9 +256,12 @@ pub fn query_mode_with_extras(
             }
         }
     }
-    match read_cycles(&path.with_file_name("quota-history.json")) {
+    match read_cycles(
+        &path.with_file_name("quota-history.json"),
+        !data.cycles.is_empty(),
+    ) {
         Ok((cycles, missing)) => {
-            data.cycles = cycles;
+            data.cycles.extend(cycles);
             if missing {
                 data.warnings
                     .push("部分额度历史未记录周期边界，未推算为重置周期".into());
@@ -257,6 +269,7 @@ pub fn query_mode_with_extras(
         }
         Err(e) => data.warnings.push(e),
     }
+    data.cycles.sort_by_key(|c| std::cmp::Reverse(c.start));
     Ok(data)
 }
 
@@ -774,20 +787,60 @@ fn fetch_cost_matches_with_pricing(
     (found, warnings, fetch_failed)
 }
 
-fn stamp(value: &str) -> Option<i64> {
+pub(crate) fn stamp(value: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|v| v.timestamp_millis())
 }
 
-fn read_cycles(path: &Path) -> Result<(Vec<Cycle>, bool), String> {
-    let meta =
-        std::fs::metadata(path).map_err(|_| "未找到额度历史，暂时无法列出重置周期".to_string())?;
+fn read_cycles(path: &Path, has_local: bool) -> Result<(Vec<Cycle>, bool), String> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if has_local {
+                return Ok((Vec::new(), false));
+            }
+            return Err("未找到额度历史，暂时无法列出重置周期".into());
+        }
+        Err(_) => return Err("无法读取额度历史".into()),
+    };
     if meta.len() > 32 * 1024 * 1024 {
         return Err("额度历史过大，未加载周期".into());
     }
     let bytes = std::fs::read(path).map_err(|_| "无法读取额度历史".to_string())?;
     parse_cycles(&bytes)
+}
+
+// 同一账号、窗口的读数按观测时间合并。重置时间轻微修正不另开周期。
+pub(crate) fn merge_observation(windows: &mut Vec<Cycle>, next: Cycle) -> bool {
+    if let Some(previous) = windows.last_mut() {
+        if next.observed_at < previous.observed_at || *previous == next {
+            return false;
+        }
+        let same = previous.start == next.start && previous.end == next.end;
+        let overlap = next.start < previous.end && next.end > previous.start;
+        let replenished = previous
+            .remaining
+            .zip(next.remaining)
+            .is_some_and(|(before, after)| after > before + 1.0);
+        let nearby = next.start.abs_diff(previous.start) <= 10 * 60 * 1000
+            && next.end.abs_diff(previous.end) <= 10 * 60 * 1000;
+        if same || overlap && !replenished && nearby {
+            *previous = next;
+            return true;
+        }
+        if next.start < previous.start {
+            return false;
+        }
+    }
+    windows.push(next);
+    true
+}
+
+pub(crate) fn close_overlaps(windows: &mut [Cycle]) {
+    for index in 1..windows.len() {
+        windows[index - 1].end = windows[index - 1].end.min(windows[index].start);
+    }
 }
 
 fn parse_cycles(bytes: &[u8]) -> Result<(Vec<Cycle>, bool), String> {
@@ -820,43 +873,21 @@ fn parse_cycles(bytes: &[u8]) -> Result<(Vec<Cycle>, bool), String> {
                     continue;
                 }
                 let remaining = o.left.filter(|v| v.is_finite() && *v >= 0.0 && *v <= 100.0);
-                if let Some(previous) = windows.last_mut() {
-                    let same = previous.start == start && previous.end == end;
-                    let overlap = start < previous.end && end > previous.start;
-                    let replenished = previous
-                        .remaining
-                        .zip(remaining)
-                        .is_some_and(|(before, after)| after > before + 1.0);
-                    let nearby = (start - previous.start).abs() <= 10 * 60 * 1000
-                        && (end - previous.end).abs() <= 10 * 60 * 1000;
-
-                    if same || overlap && !replenished && nearby {
-                        previous.start = start;
-                        previous.end = end;
-                        previous.observed_at = at;
-                        previous.remaining = remaining;
-                        continue;
-                    }
-
-                    if start < previous.start {
-                        continue;
-                    }
-                }
-                windows.push(Cycle {
-                    provider: provider.into(),
-                    account: account.into(),
-                    window: window.clone(),
-                    start,
-                    end,
-                    observed_at: at,
-                    remaining,
-                });
+                merge_observation(
+                    &mut windows,
+                    Cycle {
+                        provider: provider.into(),
+                        account: account.into(),
+                        window: window.clone(),
+                        start,
+                        end,
+                        observed_at: at,
+                        remaining,
+                        ..Default::default()
+                    },
+                );
             }
-            for index in 1..windows.len() {
-                if windows[index - 1].end > windows[index].start {
-                    windows[index - 1].end = windows[index].start;
-                }
-            }
+            close_overlaps(&mut windows);
             for cycle in windows {
                 cycles.insert(
                     (

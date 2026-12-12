@@ -247,7 +247,6 @@
       button.setAttribute('aria-pressed', String(selected));
       if (date === latestDate()) button.setAttribute('aria-current', 'date');
       const detail = readDay(date);
-      button.title = detail;
       button.setAttribute('aria-label', `${detail}${selected ? '，已选中' : ''}${date === latestDate() ? '，今天（截至当前）' : ''}`);
       button.addEventListener('pointerenter', () => { byId('calendar-readout').textContent = detail; });
       button.addEventListener('focus', () => { byId('calendar-readout').textContent = detail; });
@@ -271,7 +270,7 @@
     const description = calendarLoading ? '正在读取本月用量…' : calendarError ? calendarError
       : `Token 越多颜色越深，无调用无底色；最高 ${shortTokens(maximum)}，今天截至当前`;
     byId('calendar-readout').textContent = description;
-    daysGrid.title = description;
+    daysGrid.removeAttribute('title');
     if (focused) daysGrid.querySelector(`[data-date="${focused}"]`)?.focus({ preventScroll: true });
     positionCalendar();
   }

@@ -447,10 +447,7 @@
   }
 
   function attachCardHistory(button, scope) {
-    const metrics = button.querySelector('.card-metrics[data-live]');
-    const title = metrics?.title;
     window.hudHistory?.attach(button, scope);
-    if (metrics) metrics.title = title;
   }
   function createCard(card, session) {
     const button = document.createElement('button');
@@ -1470,11 +1467,13 @@
     const quotaFailed = Boolean(snapshot.quotaError) && (hasGatewayEntry || !entries.length);
     const listError = quotaFailed ? snapshot.quotaError : '';
     const staleRows = [...quotaViews.values()].filter(view => view.item.dataset.stale === 'true').length;
-    list.title = [quotaFailed ? '旧读数' : staleRows ? `${staleRows} 个账号读数失败` : '',
+    const quotaStatusText = [quotaFailed ? '旧读数' : staleRows ? `${staleRows} 个账号读数失败` : '',
       listError || (readings.length ? `最近读数 ${new Date(Math.min(...readings)).toLocaleString('zh-CN')}` : '暂无额度读数')].filter(Boolean).join('\n');
+    list.removeAttribute('title');
+    list.setAttribute('aria-label', quotaStatusText.replaceAll('\n', '，'));
     const freshness = byId('quota-freshness');
     freshness.hidden = !quotaFailed;
-    freshness.title = list.title;
+    freshness.title = quotaStatusText;
     list.scrollTop = scroll;
     updateQuotaClocks();
     if (orderChanged && before) {
@@ -1926,10 +1925,11 @@
     const tooltip = `${maskAccount(card.account)}\n${session.label}: ${session.id || '日志未提供会话 ID'}\n${card.model} · ${card.effort}\n${card.time} · ${card.detail}${card.error ? `\n${card.error}` : ''}`;
     const groups = Array.isArray(card.routeGroups) ? card.routeGroups.filter(group => typeof group === 'string' && group) : [];
     const fullTooltip = groups.length ? `${tooltip}\n路由 ${[...groups, card.model].join(' → ')}` : tooltip;
-    if (button.title !== fullTooltip) {
-      button.title = fullTooltip;
-      button.setAttribute('aria-label', fullTooltip.replaceAll('\n', '，'));
-    }
+    const ariaLabel = button.classList.contains('subagent-row')
+      ? `${subagentName(card, session)}，子 Agent ID: ${card.subagentId || card.id}，${fullTooltip.replaceAll('\n', '，')}`
+      : fullTooltip.replaceAll('\n', '，');
+    if (button.getAttribute('aria-label') !== ariaLabel) button.setAttribute('aria-label', ariaLabel);
+    if (button.hasAttribute('title')) button.removeAttribute('title');
     const metrics = button.querySelector('.card-metrics');
     if (metrics) {
       const { value, live, text: speedText } = window.hudLiveSpeed.cardSpeed(card, isLiveState(card.state));
@@ -1940,31 +1940,22 @@
       if (tokensEl && tokensEl.textContent !== nextTokens) tokensEl.textContent = nextTokens;
       const tpsEl = metrics.querySelector('.card-tps');
       if (tpsEl && tpsEl.textContent !== speedText) tpsEl.textContent = speedText;
-      const previous = Boolean(card.metricsArePrevious);
-      let metricsTitle = [card.tokens == null ? '' : `${Number(card.tokens).toLocaleString('zh-CN')} Token`, previous
-        ? '进行中请求尚无精确用量；这里显示该会话上一轮已完成请求。Token = 输入 + 输出 + 缓存读取；TPS = 输出 / (总耗时 − 首字耗时)。'
-        : '本次请求 Token = 输入 + 输出 + 缓存读取；TPS = 输出 / (总耗时 − 首字耗时)。暂无上轮记录时，进行中等待最终用量。'].filter(Boolean).join('\n');
       if (live) {
         const fallback = window.hudLiveSpeed.cardSpeed(card, false);
         metrics.dataset.live = 'true';
         metrics.dataset.fallbackSpeed = fallback.value === null ? '' : speedBucket(fallback.value);
         metrics.dataset.fallbackText = fallback.text;
-        metrics.dataset.fallbackTitle = metricsTitle;
-        const output = Number.isInteger(card.liveOutputTokens) && card.liveOutputTokens >= 0
-          ? `；本轮已输出 ≈${card.liveOutputTokens.toLocaleString('zh-CN')} Token` : '';
-        const tokenDetail = card.tokens == null ? '暂无上一轮 Token 记录。' : 'Token 为上一轮已完成请求。';
-        metricsTitle = `TPS 为本轮实时估算（网关按已输出 Token 推算）${output}。${tokenDetail}完成后更新为精确值。`;
       } else {
         delete metrics.dataset.live;
       }
-      if (metrics.title !== metricsTitle) metrics.title = metricsTitle;
+      if (metrics.hasAttribute('title')) metrics.removeAttribute('title');
     }
     const clock = button.querySelector('.card-time');
     if (clock && clock.dataset.updatedAt !== (card.updatedAt || '')) {
       clock.dataset.updatedAt = card.updatedAt || '';
       const timeEl = clock.querySelector('time');
       if (timeEl) timeEl.dateTime = card.updatedAt || '';
-      clock.title = card.updatedAt ? `最近请求活动 ${new Date(card.updatedAt).toLocaleString('zh-CN', { hour12: false })}` : '更新时间未提供';
+      if (clock.hasAttribute('title')) clock.removeAttribute('title');
     }
   }
 
@@ -2636,11 +2627,11 @@
     }
     // 连同退场动画内的卡片一起恢复上一轮读数。
     hud.querySelectorAll('.card-metrics[data-live]').forEach(metrics => {
-      const { fallbackSpeed, fallbackText, fallbackTitle } = metrics.dataset;
+      const { fallbackSpeed, fallbackText } = metrics.dataset;
       if (fallbackSpeed) metrics.dataset.speed = fallbackSpeed;
       else delete metrics.dataset.speed;
       metrics.querySelector('.card-tps').textContent = fallbackText;
-      metrics.title = fallbackTitle;
+      metrics.removeAttribute('title');
       delete metrics.dataset.live;
     });
     routeList.querySelectorAll('.route-card.running, .route-card.waiting').forEach(card => {
@@ -3102,6 +3093,7 @@
     };
     try {
       if (window.HudData.shell) await window.__TAURI__.core.invoke('open_usage_details', { context });
+      else if (window.HudData.embed) window.HudData.openDetails(context);
       else {
         const params = new URLSearchParams();
         for (const [key, value] of Object.entries(context)) if (value) params.set(key, value);

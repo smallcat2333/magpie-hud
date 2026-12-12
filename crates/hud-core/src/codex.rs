@@ -176,6 +176,32 @@ impl DesktopQuota {
     }
 }
 
+// 首次轮询完成前只读取额度，不把旧版游标偏移量导入采集器。
+pub(crate) fn cached_quota(dir: &Path) -> Option<Quota> {
+    #[derive(Deserialize)]
+    struct Cache {
+        cursors: HashMap<String, Reading>,
+    }
+    #[derive(Deserialize)]
+    struct Reading {
+        quota: Option<DesktopQuota>,
+    }
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    [cursor_cache_name(), "codex-cursors-v1.json".into()]
+        .into_iter()
+        .find_map(|name| {
+            let cache: Cache = serde_json::from_slice(&fs::read(dir.join(name)).ok()?).ok()?;
+            cache
+                .cursors
+                .into_values()
+                .filter_map(|entry| entry.quota)
+                .max_by_key(|q| q.timestamp_ms)?
+                .current(Utc::now())
+        })
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FileStamp {
     modified: Option<SystemTime>,

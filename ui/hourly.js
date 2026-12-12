@@ -319,7 +319,7 @@
     });
     const priceNote = sourceKey ? '来源金额按逐请求定价及请求开始小时汇总，部分覆盖只显示已知金额' : '全局金额使用网关小时历史';
     context = `${date} ${scope}，24 小时 Token 柱状图与金额折线图，分别缩放，范围为最值外留百分之五；${priceNote}，缺失时段留空${priceStatus ? `，${priceStatus}` : ''}${error && !priceStatus ? '，金额为上次读数' : ''}`;
-    plot.title = context;
+    plot.removeAttribute('title');
     plot.setAttribute('aria-label', `${context}，左右方向键查看每小时数值`);
     const rows = series.map((item, hour) => {
       const row = document.createElement('tr');

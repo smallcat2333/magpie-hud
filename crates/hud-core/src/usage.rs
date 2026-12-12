@@ -1553,8 +1553,8 @@ pub struct UsageDetailRow {
 
     #[serde(skip)]
     pub cost_matchable: bool,
-    /// 本地直采（AGY）记录标记；仅后端内部用于走官方定价而不是查询 Magpie 逐请求接口。
-    #[serde(skip)]
+    /// 本机周期按来源隔离，完整明细也需要透传此标记。
+    #[serde(default, skip_serializing_if = "is_false")]
     pub local_source: bool,
 }
 

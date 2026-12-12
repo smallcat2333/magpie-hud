@@ -28,6 +28,13 @@ assert.equal(/button\.setAttribute\('role',\s*'listitem'\)/.test(hudJs), false, 
 assert.ok(/group\.setAttribute\('role',\s*'listitem'\)/.test(hudJs), 'session-group 应作为 role="list" 下的 listitem');
 assert.ok(/aria-activedescendant/.test(hudJs), 'Agent 选择器应同步 aria-activedescendant');
 assert.ok(/event\.key === 'Enter' \|\| event\.key === ' '/.test(hudJs), '指标容器键盘操作应同时支持 Enter 与 Space');
+const updateCardBlock = hudJs.match(/function updateCardInPlace\([\s\S]*?\n  \}/)?.[0] || '';
+assert.ok(updateCardBlock, 'ui/hud.js 应存在 updateCardInPlace');
+assert.equal(/\b(?:button|metrics|clock)\.title\s*=/.test(updateCardBlock), false, 'updateCardInPlace 不应给已绑定请求履历卡片的路由卡重新写入原生 title');
+const hourlyJs = fs.readFileSync(path.join(uiDir, 'hourly.js'), 'utf8');
+assert.equal(/\bplot\.title\s*=/.test(hourlyJs), false, 'hourly.js 已有自定义浮窗，不应设置 plot.title');
+const datesJs = fs.readFileSync(path.join(uiDir, 'dates.js'), 'utf8');
+assert.equal(/\b(?:button|daysGrid)\.title\s*=/.test(datesJs), false, 'dates.js 日历已有实时读数条，不应重复设置日期格子与网格原生 title');
 
 const hudCss = fs.readFileSync(path.join(uiDir, 'hud.css'), 'utf8');
 const reducedLine = hudCss.split(/\r?\n/).find(line => line.includes('@media(prefers-reduced-motion:reduce)')) || '';

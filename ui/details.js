@@ -1,7 +1,7 @@
 'use strict';
 (() => {
   const $ = id => document.getElementById(id);
-  const { aggregate, group, filter, requestPage } = window.usageDetailsData;
+  const { aggregate, group, filter, requestPage, cycleVisible, cycleEstimate } = window.usageDetailsData;
   const metricNames = { tokens: 'Token', speed: 'TPS', cost: '费用估值', cache: '缓存命中', calls: '调用次数', average: '均次费用' };
   const units = { tokens: 'tok', speed: 'tok/s', cost: '$', cache: '%', calls: '次', average: '$/次' };
   const filterNames = { sourceKey: 'Harness / 来源', model: '模型', provider: '供应商', accountKey: '账号', effort: '强度' };
@@ -136,6 +136,7 @@
   async function windowAction(action) {
     try {
       if (window.__TAURI__) await window.__TAURI__.window.getCurrentWindow()[action]();
+      else if (action === 'close' && window.HudData.embed) window.HudData.closeDetails();
       else if (action === 'close') window.close();
     } catch (error) {
       $('load-status').hidden=false; $('load-status').dataset.error='true';
@@ -153,7 +154,7 @@
   }
   document.addEventListener('pointerdown', e => { document.querySelectorAll('.filter[open]').forEach(d => { if (!d.contains(e.target)) d.open = false; }); });
   document.addEventListener('keydown', e => {
-    if(e.key === 'Escape' && window.HudData.shell && !e.isComposing) { e.preventDefault(); windowAction('close'); }
+    if(e.key === 'Escape' && (window.HudData.shell || window.HudData.embed) && !e.isComposing) { e.preventDefault(); windowAction('close'); }
   });
 
   function renderChips() {
@@ -181,7 +182,12 @@
     return result;
   }
 
-  function cycleKey(c) { return c ? JSON.stringify([c.provider,c.account,c.window,c.start,c.end]) : ''; }
+  function windowKey(c) {
+    const key = [c.provider,c.account,c.window];
+    if (c.localSource) key.push(true,c.modelPool);
+    return JSON.stringify(key);
+  }
+  function cycleKey(c) { return c ? JSON.stringify([windowKey(c),c.start,c.end]) : ''; }
 
   function loadingCell(kind, title) {
     const td=node('td',kind==='error'?'读取失败':'加载中','num cycle-usage-loading');
@@ -243,12 +249,20 @@
 
   function cycleUsageEntry(c) {
 
-    const coveredLocally = localDate(new Date(c.start)) >= data.start
-      && (localDate(new Date(serverNow())) <= data.end || localDate(new Date(c.end - 1)) <= data.end);
+    const start = localDate(new Date(c.start));
+    const endDay = localDate(new Date(Math.min(serverNow(), c.end - 1)));
+    const payload = filterPayload();
+    const coveredLocally = start >= data.start && endDay <= data.end
+      && (!data.localOnly || c.localSource)
+      && Object.entries(data.loadedFilters).every(([key,values]) => {
+        if (key === 'session') return !values || values === payload.session;
+        return !values.length || (payload[key].length && payload[key].every(value => values.includes(value)));
+      });
     if (coveredLocally && !data.datasetId) return {status:'ready', data};
-    const end = c.end > serverNow() ? new Date(serverNow()) : new Date(c.end);
-    const start = localDate(new Date(c.start)), endDay = localDate(end);
-    const payload = {...filterPayload(),providers:[c.provider],accountKeys:[JSON.stringify([c.provider,c.account])]};
+    // 本机周期的展示名不在账本中。保留用户选中的客户端，由来源标记隔离网关。
+    payload.providers = [c.provider];
+    if (c.localSource) payload.localOnly = true;
+    else payload.accountKeys = [JSON.stringify([c.provider,c.account])];
     const key = `${data.datasetId||'local'}|${start}|${endDay}|${JSON.stringify(payload)}${data.datasetId?'|'+cycleKey(c):''}`;
     let entry = cycleUsageMap.get(key);
     if (!entry) {
@@ -288,12 +302,9 @@
     }
   }
 
-  function renderCycles(baseRows) {
+  function renderCycles() {
     const control = $('cycle-window'), selectedWindow = control.value;
-    const keys = [...new Set(data.cycles.filter(c =>
-      (!filters.provider.size || filters.provider.has(c.provider)) &&
-      (!filters.accountKey.size || filters.accountKey.has(JSON.stringify([c.provider,c.account]))))
-      .map(c=>JSON.stringify([c.provider,c.account,c.window])))];
+    const keys = [...new Set(data.cycles.filter(c => cycleVisible(c,filters)).map(windowKey))];
 
     if(JSON.stringify([...control.options].map(o=>o.value))!==JSON.stringify(keys)) {
       control.replaceChildren();
@@ -302,7 +313,7 @@
     }
     const selected=control.value, previousCycle=cycleKey(cycle);
 
-    cycleRows=data.cycles.filter(c => JSON.stringify([c.provider,c.account,c.window])===selected);
+    cycleRows=data.cycles.filter(c => windowKey(c)===selected);
     cycle=cycleRows.find(c=>cycleKey(c)===previousCycle)||cycleRows[0]||null;
     const monetary=metric==='cost'||metric==='average';
     const cols=['周期（本地时间）',`${metricNames[metric]}（${units[metric]}）`,'窗口估值（$）','实际使用估值（$）','调用',...(monetary?['费用覆盖']:[]),'最近额度读数','状态'];
@@ -319,8 +330,7 @@
       button.addEventListener('click',select);
       tr.addEventListener('click',e=>{if(!e.target.closest('button'))select();});
       cell.append(button); tr.append(cell);
-      const used=c.remaining==null?null:Math.min(100,Math.max(0,100-c.remaining));
-      const estimate=s&&s.cost!=null&&used!==null&&used>=1?s.cost*100/used:null;
+      const {used,estimate}=cycleEstimate(c.remaining,s);
       const estimateCell = s
         ? node('td',`${valueText(estimate,'cost')} $`,'num')
         : loadingCell(entry.status==='error'?'error':'loading');
@@ -393,7 +403,7 @@
       hit.addEventListener('click',drillDown);hit.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();drillDown();}});svg.append(hit);
     });
     if(line){let path='';let connected=false;points.forEach(p=>{if(!p){connected=false;return;}path+=`${connected?'L':'M'}${p[0]} ${p[1]} `;connected=true;}); const p=svgNode('path',{d:path,class:'data-line','pointer-events':'none'});svg.append(p);points.filter(Boolean).forEach(p=>svg.append(svgNode('circle',{cx:p[0],cy:p[1],r:3,class:'data-mark','pointer-events':'none'})));}
-    if(!bins.length || !(data.datasetId ? remoteView?.stats.calls : data.rows.length))svg.append(svgNode('text',{x:left+w/2,y:top+h/2,'text-anchor':'middle'},'所选范围暂无请求'));
+    if(!bins.length || !(data.datasetId ? remoteView?.stats.calls : displayRows.length))svg.append(svgNode('text',{x:left+w/2,y:top+h/2,'text-anchor':'middle'},'所选范围暂无请求'));
     $('chart').append(svg);
     $('chart-caption').textContent=view==='trend'?`${data.start} — ${data.end}${plotted.length<bins.length?' · 相邻时段合并显示':''}`:`按${$('group').selectedOptions[0].textContent}${bins.length>16?' · 图示前16组，表格含全部':''}`;
   }
@@ -403,17 +413,32 @@
     groupRows=bins;
     $('chart-title').textContent=`${metricNames[metric]} · ${view==='trend'?'时间趋势':view==='cycles'?'周期内分组':'分组对比'}`;
     chart(groupRows);
-    const notes={tokens:`输入 ${valueText(stats.input,'tokens',true)} + 输出 ${valueText(stats.output,'tokens',true)} + 缓存读取 ${valueText(stats.cacheRead,'tokens',true)} Token`,speed:`${stats.samples} 个有效成功样本 · 有效生成时间 ${(stats.generation/1000).toFixed(2)} 秒；不平均各请求速度`,cache:`缓存读取 /（输入 + 缓存读取），按 Token 加权`,calls:`成功 ${stats.success} · 失败 ${stats.failed} · 取消 ${stats.cancelled} · 未知 ${stats.unknown}`,cost:`费用覆盖 ${stats.priced}/${stats.calls} 次；按 Magpie 逐请求金额汇总，未覆盖部分不计入已知金额`,average:`已知费用 / ${stats.priced} 次已定价调用；未定价调用不参与均值`};
+    const notes={tokens:`输入 ${valueText(stats.input,'tokens',true)} + 输出 ${valueText(stats.output,'tokens',true)} + 缓存读取 ${valueText(stats.cacheRead,'tokens',true)} Token`,speed:`${stats.samples} 个有效成功样本 · 有效生成时间 ${(stats.generation/1000).toFixed(2)} 秒；不平均各请求速度`,cache:`缓存读取 /（输入 + 缓存读取），按 Token 加权`,calls:`成功 ${stats.success} · 失败 ${stats.failed} · 取消 ${stats.cancelled} · 未知 ${stats.unknown}`,cost:`费用覆盖 ${stats.priced}/${stats.calls} 次；按逐请求金额汇总，本机直采按模型定价估算，未覆盖部分不计入已知金额`,average:`已知费用 / ${stats.priced} 次已定价调用；未定价调用不参与均值`};
     $('metric-note').textContent=notes[metric]+(cycle&&view==='cycles'?' · 统计所选完整周期':'');
+  }
+
+  function cyclePending(entry) {
+    if (!entry || entry.status === 'ready') return false;
+    // 补查期间不能将当前日期范围的小计当成完整周期。
+    const pending = entry.status === 'loading';
+    displayRows = []; groupRows = [];
+    $('chart').replaceChildren();
+    $('table').replaceChildren();
+    $('table').setAttribute('aria-busy',String(pending));
+    $('row-count').textContent = pending ? '正在读取完整周期…' : '完整周期读取失败';
+    $('metric-note').textContent = $('page-label').textContent = '';
+    document.querySelectorAll('.metric-value').forEach(v=>v.textContent='—');
+    return true;
   }
 
   async function renderRemote() {
     const sourceData=data;
     if(!sourceData?.datasetId)return;
-    if(view==='cycles')renderCycles([]);
+    if(view==='cycles')renderCycles();
     const entry=view==='cycles'&&cycle?cycleUsageEntry(cycle):null;
-    const source=entry?.status==='ready'?entry.data:sourceData;
     const id=++viewRequest;
+    if(cyclePending(entry))return;
+    const source=entry?entry.data:sourceData;
     $('table').setAttribute('aria-busy','true');
     try {
       const result=await queryDetailView(source,{cycle:view==='cycles'?cycle:null,drill:drill?.remote||null,empty:view==='cycles'&&!cycle});
@@ -436,6 +461,7 @@
   function renderTable() {
     if (!data) return;
     if (data.datasetId) { renderRemote(); return; }
+    if (view==='cycles' && cycle && cyclePending(cycleUsageEntry(cycle))) return;
     const rows=drill?displayRows.filter(r=>drill.ids.has(r.id)):displayRows;
     const requestMode=mode==='requests';
     if(requestMode) {
@@ -488,13 +514,13 @@
     $('grain-label').hidden=view!=='trend';$('group-label').hidden=false;
     if(!data)return;
     if(data.datasetId){renderRemote();return;}
-    const base=filter(data.rows,filters,session);
-    if(view==='cycles')renderCycles(base);
-
+    if(view==='cycles')renderCycles();
     const selEntry=view==='cycles'&&cycle?cycleUsageEntry(cycle):null;
-    const cycleSource=selEntry?.status==='ready'?selEntry.data:null;
-    displayRows=view==='cycles'?(cycle?filter((cycleSource||data).rows,filters,session,cycle):[]):base;
-    viewCosts=(cycleSource||data).costs;
+    if(cyclePending(selEntry))return;
+    $('table').setAttribute('aria-busy','false');
+    const source=selEntry?selEntry.data:data;
+    displayRows=view==='cycles'&&!cycle?[]:filter(source.rows,filters,session,selEntry?cycle:null);
+    viewCosts=source.costs;
     const stats=aggregate(displayRows,viewCosts);
     paintAnalysis(stats,makeBins(displayRows));
     renderTable();
@@ -513,13 +539,15 @@
       document.querySelectorAll('.metric-value').forEach(v=>v.textContent='—');
     }
     try {
+      const loadedFilters = filterPayload();
+      const localOnly = typeof fullCycle === 'string' && !!cycle?.localSource;
       const result=window.HudData.preview
         ?await (window.hudDetailsPreviewQuery?window.hudDetailsPreviewQuery(start,end):Promise.reject(new Error('预览尚未注入数据，请从 HUD 打开详情')))
-        :await window.HudData.invoke('query_usage_details',{start,end,filters:filterPayload()});
+        :await window.HudData.invoke('query_usage_details',{start,end,filters:localOnly?{...loadedFilters,localOnly}:loadedFilters});
       if(id!==request)return;
       if(result.start!==start||result.end!==end)throw new Error('返回的统计日期与所选范围不一致');
-      data=prepareData(result);updateLabels();cycleUsageMap.clear();viewCache.clear();cycleRangeCache.clear();remoteView=null;
-      if (Array.isArray(fullCycle)) cycle=data.cycles.find(c=>JSON.stringify([c.provider,c.account,c.window,c.start,c.end])===JSON.stringify(fullCycle))||null;
+      data=prepareData(result);data.loadedFilters=loadedFilters;data.localOnly=localOnly;updateLabels();cycleUsageMap.clear();viewCache.clear();cycleRangeCache.clear();remoteView=null;
+      if (typeof fullCycle === 'string') cycle=data.cycles.find(c=>cycleKey(c)===fullCycle)||null;
       $('load-status').hidden=true;$('warnings').textContent=data.warnings.join('；');
       $('updated').textContent=`更新于 ${new Date(serverNow()).toLocaleTimeString('zh-CN',{hour12:false})} · ${data.start} — ${data.end}`;
       buildFilters();render();
@@ -539,14 +567,19 @@
   window.addEventListener('hud-redact-change',()=>{if(data){updateLabels();for(const o of $('cycle-window').options){const [p,a,w]=JSON.parse(o.value);o.textContent=[p||'未记录',window.hudRedact.text(a)||'未记录',w||'未记录'].join(' · ');}buildFilters();render();}});
   document.querySelectorAll('[data-days]').forEach(b=>b.addEventListener('click',()=>{const days=Number(b.dataset.days);const end=days===-1?offset(localDate(),-1):localDate();$('end').value=end;$('start').value=days>0?offset(end,1-days):end;$('grain').value=days>1?'day':'hour';cycle=null;load();}));
   $('clear').addEventListener('click',()=>{resetFilters();buildFilters();render();});
-  document.querySelectorAll('[data-view]').forEach(b=>b.addEventListener('click',()=>{view=b.dataset.view;clearDrill();render();}));
+  function switchView(next) {
+    view=next;clearDrill();
+    if(view!=='cycles' && data?.localOnly) load();
+    else render();
+  }
+  document.querySelectorAll('[data-view]').forEach(b=>b.addEventListener('click',()=>switchView(b.dataset.view)));
   document.querySelectorAll('[data-mode]').forEach(b=>b.addEventListener('click',()=>{mode=b.dataset.mode;page=0;if(data)renderTable();}));
   $('group').addEventListener('change',()=>{clearDrill();render();});$('grain').addEventListener('change',()=>{clearDrill();render();});
   $('cycle-window').addEventListener('change',()=>{cycle=null;clearDrill();render();});
   $('cycle-prev').addEventListener('click',()=>{cycle=cycleRows[cycleRows.indexOf(cycle)+1]||cycle;clearDrill();render();});
   $('cycle-next').addEventListener('click',()=>{cycle=cycleRows[cycleRows.indexOf(cycle)-1]||cycle;clearDrill();render();});
-  $('cycle-clear').addEventListener('click',()=>{cycle=null;view='trend';clearDrill();render();});
-  $('cycle-full').addEventListener('click',()=>{if(!cycle)return;$('start').value=localDate(new Date(cycle.start));$('end').value=localDate(new Date(Math.min(serverNow(),cycle.end-1)));const identity=[cycle.provider,cycle.account,cycle.window,cycle.start,cycle.end];load(identity);});
+  $('cycle-clear').addEventListener('click',()=>{cycle=null;switchView('trend');});
+  $('cycle-full').addEventListener('click',()=>{if(!cycle)return;$('start').value=localDate(new Date(cycle.start));$('end').value=localDate(new Date(Math.min(serverNow(),cycle.end-1)));load(cycleKey(cycle));});
   $('drill-clear').addEventListener('click',()=>{clearDrill();renderTable();});
   $('page-prev').addEventListener('click',()=>{page--;renderTable();});$('page-next').addEventListener('click',()=>{page++;renderTable();});
   let resizeFrame;new ResizeObserver(()=>{cancelAnimationFrame(resizeFrame);resizeFrame=requestAnimationFrame(()=>{if(data){if(data.datasetId)renderRemote();else chart(groupRows);}});}).observe($('chart'));
