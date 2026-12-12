@@ -135,8 +135,8 @@
   }
   async function windowAction(action) {
     try {
-      if (window.__TAURI__) await window.__TAURI__.window.getCurrentWindow()[action]();
-      else if (action === 'close' && window.HudData.embed) window.HudData.closeDetails();
+      if (action === 'close' && window.HudData.embed) window.HudData.closeDetails();
+      else if (window.HudData.shell && window.__TAURI__) await window.__TAURI__.window.getCurrentWindow()[action]();
       else if (action === 'close') window.close();
     } catch (error) {
       $('load-status').hidden=false; $('load-status').dataset.error='true';

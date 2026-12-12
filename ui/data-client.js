@@ -1,8 +1,8 @@
 'use strict';
 
 (() => {
-  const shell = Boolean(window.__TAURI__?.core?.invoke);
-  const embed = !shell && new URLSearchParams(location.search).get('embed') === '1' && window.parent !== window;
+  const embed = new URLSearchParams(location.search).get('embed') === '1' && window.parent !== window;
+  const shell = !embed && Boolean(window.__TAURI__?.core?.invoke);
   const preview = !shell && !embed && new URLSearchParams(location.search).get('preview') === '1';
   const handlers = new Map();
   const shellBound = new Map();
