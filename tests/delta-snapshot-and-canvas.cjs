@@ -231,6 +231,91 @@ async function testDesktopDeltaHydration() {
   assert.equal(updates[1].modelUsage, undefined, 'desktop source-change must clear cached ledger fields');
 }
 
+async function testEmbedDeltaLedgerRevisionGuard() {
+  let messageHandler = null;
+  let startupCalls = 0;
+  const fullV1 = {
+    date: '2026-12-14',
+    revision: 1,
+    ledgerRevision: 1,
+    modelUsage: [{ model: 'm1', tokens: 100 }],
+    recentRequests: [{ id: 'r1' }],
+    callerKeyNames: { k: 'v1' },
+    modelPrices: {},
+    sessions: [],
+  };
+  const fullV2 = {
+    date: '2026-12-14',
+    revision: 3,
+    ledgerRevision: 2,
+    modelUsage: [{ model: 'm2', tokens: 200 }],
+    recentRequests: [{ id: 'r2' }],
+    callerKeyNames: { k: 'v2' },
+    modelPrices: {},
+    sessions: [],
+  };
+  const parent = {
+    postMessage(msg) {
+      if (msg.type === 'magpie-hud-bridge:startup') {
+        startupCalls += 1;
+        const snapshot = startupCalls === 1 ? fullV1 : fullV2;
+        Promise.resolve().then(() => {
+          messageHandler({
+            source: parent,
+            data: { type: 'magpie-hud-bridge:reply', id: msg.id, ok: true, result: { snapshot, visible: true } },
+          });
+        });
+      }
+    },
+  };
+  const window = {
+    parent,
+    addEventListener(name, fn) { if (name === 'message') messageHandler = fn; },
+    dispatchEvent() {},
+  };
+  const document = { hidden: false, documentElement: { dataset: {} }, addEventListener() {} };
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'ui/data-client.js'), 'utf8'), {
+    window,
+    document,
+    Date,
+    URLSearchParams,
+    location: { search: '?embed=1' },
+    setTimeout,
+    clearTimeout,
+    console,
+  });
+
+  const data = window.HudData;
+  const updates = [];
+  await data.listen('route-update', snap => updates.push(snap));
+  const init = await data.startup();
+  assert.equal(init.snapshot.ledgerRevision, 1);
+
+  // 模拟 SSE 漏掉 ledgerRevision=2 的全量，IPC 推来 ledgerRevision=2 的增量：
+  // 必须拒绝将旧账本 v1 拼接到 rev=3，并自动触发 startup 全量补齐。
+  messageHandler({
+    source: parent,
+    data: {
+      type: 'magpie-hud-bridge:event',
+      event: 'route-update',
+      payload: {
+        date: '2026-12-14',
+        revision: 3,
+        ledgerRevision: 2,
+        ledgerUnchanged: true,
+        sessions: [],
+      },
+    },
+  });
+  assert.equal(updates.length, 0, 'mismatched ledgerRevision delta must not emit corrupted snapshot');
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(startupCalls, 2, 'mismatched delta must trigger full startup resync');
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].ledgerRevision, 2);
+  assert.deepEqual(updates[0].modelUsage, fullV2.modelUsage);
+}
+
 async function testModelUsageMemoization() {
   let tableReplaceCount = 0;
   let plotReplaceCount = 0;
@@ -404,6 +489,7 @@ function testCanvasLayerMarkupAndCss() {
 (async () => {
   await testBrowserDeltaHydration();
   await testDesktopDeltaHydration();
+  await testEmbedDeltaLedgerRevisionGuard();
   await testModelUsageMemoization();
   testCanvasLayerMarkupAndCss();
   console.log('Delta snapshot hydration, model-usage memoization, and canvas flow layer checks passed.');

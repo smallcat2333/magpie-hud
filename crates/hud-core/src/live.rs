@@ -211,7 +211,8 @@ pub struct Activity {
 }
 
 impl Activity {
-    /// 忽略持续递增的 `ms` 耗时字段比较活跃请求集合，避免前端已有本地计时器时每 500ms 触发全量快照重算。
+    /// 忽略常规递增的 `ms` 耗时字段比较活跃请求集合（前端已有本地计时器，后端默认 1s 轮询），
+    /// 同时保留 `upstream` 跨越 `FIRST_RESPONSE_WAIT_MS`（15s 首字等待阈值）时的语义变化。
     pub fn semantically_eq(&self, other: &Self) -> bool {
         self.active.len() == other.active.len()
             && self
@@ -255,6 +256,8 @@ impl Active {
             && self.started == other.started
             && self.phase == other.phase
             && self.route == other.route
+            && (self.phase == "upstream" && self.ms >= FIRST_RESPONSE_WAIT_MS)
+                == (other.phase == "upstream" && other.ms >= FIRST_RESPONSE_WAIT_MS)
     }
 }
 
@@ -2682,8 +2685,11 @@ pub struct CliTitles {
     files: HashMap<PathBuf, CliTitleCursor>,
     /// 按项目目录缓存 mtime -> (session_id -> jsonl 路径)，避免每次做 projects × sessions 笛卡尔积 stat。
     dir_index: HashMap<PathBuf, (Option<std::time::SystemTime>, HashMap<String, PathBuf>)>,
-    /// 扁平化 `session_id -> jsonl 路径` 反向索引，命中时完全跳过 1000+ 项目目录的 stat 遍历。
-    session_paths: HashMap<String, PathBuf>,
+    /// 扁平化 `session_id -> 所有候选 jsonl 路径（按路径有序）` 反向索引，
+    /// 命中时完全跳过 1000+ 项目目录的 stat 遍历，同时保留多项目同名 ID 的冲突判定语义。
+    session_paths: HashMap<String, Vec<PathBuf>>,
+    /// 缺失会话 ID 负缓存（下次允许因该 ID 触发目录刷新的时间点），避免单个非 Claude 会话 ID 每轮打穿 60s 刷新周期。
+    missing_retry_at: HashMap<String, std::time::Instant>,
     last_root: Option<PathBuf>,
     last_dir_refresh: Option<std::time::Instant>,
     pending_catchup: bool,
@@ -2709,13 +2715,17 @@ impl CliTitles {
         let mut pending = false;
         let mut found = HashSet::new();
         let mut result = HashMap::new();
+        let now = std::time::Instant::now();
         let root_changed = self.last_root.as_deref() != Some(root);
-        let any_missing = wanted
-            .iter()
-            .filter(|id| safe_session_id(id))
-            .any(|id| !self.session_paths.contains_key(id.as_str()));
+        let any_unindexed_due = wanted.iter().filter(|id| safe_session_id(id)).any(|id| {
+            !self.session_paths.contains_key(id.as_str())
+                && self
+                    .missing_retry_at
+                    .get(id.as_str())
+                    .is_none_or(|retry_at| now >= *retry_at)
+        });
         let dir_refresh_due = root_changed
-            || any_missing
+            || any_unindexed_due
             || self
                 .last_dir_refresh
                 .is_none_or(|t| t.elapsed() >= DIR_REFRESH_INTERVAL);
@@ -2723,6 +2733,7 @@ impl CliTitles {
             if root_changed {
                 self.dir_index.clear();
                 self.session_paths.clear();
+                self.missing_retry_at.clear();
                 self.last_root = Some(root.to_path_buf());
             }
             let project_dirs = directories(root);
@@ -2732,10 +2743,9 @@ impl CliTitles {
             let mut index_changed = self.dir_index.len() != prev_len;
             for project in &project_dirs {
                 let dir_mtime = fs::metadata(project).ok().and_then(|m| m.modified().ok());
-                let needs_reindex = self
-                    .dir_index
-                    .get(project)
-                    .is_none_or(|(cached_mtime, _)| *cached_mtime != dir_mtime || dir_mtime.is_none());
+                let needs_reindex = self.dir_index.get(project).is_none_or(|(cached_mtime, _)| {
+                    *cached_mtime != dir_mtime || dir_mtime.is_none()
+                });
                 if needs_reindex {
                     let mut entries_map = HashMap::new();
                     if let Ok(entries) = fs::read_dir(project) {
@@ -2763,57 +2773,92 @@ impl CliTitles {
                     for (id, path) in entries_map {
                         self.session_paths
                             .entry(id.clone())
-                            .or_insert_with(|| path.clone());
+                            .or_default()
+                            .push(path.clone());
                     }
                 }
+                for paths in self.session_paths.values_mut() {
+                    paths.sort();
+                }
             }
-            self.last_dir_refresh = Some(std::time::Instant::now());
+            let next_retry = now + DIR_REFRESH_INTERVAL;
+            self.missing_retry_at.retain(|id, _| {
+                wanted.contains(id) && !self.session_paths.contains_key(id.as_str())
+            });
+            for id in wanted.iter().filter(|id| safe_session_id(id)) {
+                if !self.session_paths.contains_key(id.as_str()) {
+                    self.missing_retry_at.insert(id.clone(), next_retry);
+                }
+            }
+            self.last_dir_refresh = Some(now);
         }
         for id in wanted.iter().filter(|id| safe_session_id(id)) {
-            let Some(path) = self.session_paths.get(id.as_str()).cloned() else {
+            let Some(paths) = self.session_paths.get(id.as_str()).cloned() else {
                 continue;
             };
-            let Ok(meta) = fs::metadata(&path) else {
-                self.session_paths.remove(id.as_str());
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            found.insert(path.clone());
-            let cursor = self.files.entry(path.clone()).or_default();
-            let modified = meta.modified().ok();
-            let file_len = meta.len();
-            let needs_read =
-                cursor.incomplete_scan || cursor.modified != modified || cursor.len != file_len;
-            if needs_read {
-                if file_len < cursor.offset
-                    || (!cursor.incomplete_scan
-                        && cursor.modified != modified
-                        && file_len <= cursor.len)
-                {
-                    *cursor = CliTitleCursor::default();
-                }
-                if budget > 0 {
-                    if let Ok((read_bytes, finished)) =
-                        read_cli_titles(&path, id, cursor, budget)
-                    {
-                        budget = budget.saturating_sub(read_bytes);
-                        cursor.incomplete_scan = !finished;
-                        if finished {
-                            cursor.modified = modified;
-                            cursor.len = file_len;
-                        } else {
-                            pending = true;
-                        }
+            let mut missing_paths = Vec::new();
+            for path in paths {
+                let meta = match fs::metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        missing_paths.push(path);
+                        continue;
                     }
-                } else {
-                    cursor.incomplete_scan = true;
-                    pending = true;
+                    Err(_) => continue,
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                found.insert(path.clone());
+                let cursor = self.files.entry(path.clone()).or_default();
+                let modified = meta.modified().ok();
+                let file_len = meta.len();
+                let needs_read =
+                    cursor.incomplete_scan || cursor.modified != modified || cursor.len != file_len;
+                if needs_read {
+                    if file_len < cursor.offset
+                        || (!cursor.incomplete_scan
+                            && cursor.modified != modified
+                            && file_len <= cursor.len)
+                    {
+                        *cursor = CliTitleCursor::default();
+                    }
+                    if budget > 0 {
+                        if let Ok((read_bytes, finished)) =
+                            read_cli_titles(&path, id, cursor, budget)
+                        {
+                            budget = budget.saturating_sub(read_bytes);
+                            cursor.incomplete_scan = !finished;
+                            if finished {
+                                cursor.modified = modified;
+                                cursor.len = file_len;
+                            } else {
+                                pending = true;
+                            }
+                        }
+                    } else {
+                        cursor.incomplete_scan = true;
+                        pending = true;
+                    }
+                }
+                if let Some(title) = &cursor.title {
+                    add_title(&mut result, id, title, 0);
                 }
             }
-            if let Some(title) = &cursor.title {
-                add_title(&mut result, id, title, 0);
+            if !missing_paths.is_empty() {
+                if let Some(list) = self.session_paths.get_mut(id.as_str()) {
+                    list.retain(|p| !missing_paths.contains(p));
+                    if list.is_empty() {
+                        self.session_paths.remove(id.as_str());
+                    }
+                }
+                for missing in &missing_paths {
+                    if let Some(parent) = missing.parent() {
+                        self.dir_index.remove(parent);
+                    }
+                }
+                self.missing_retry_at.remove(id.as_str());
+                self.last_dir_refresh = None;
             }
         }
         self.files.retain(|path, _| found.contains(path));
@@ -3124,6 +3169,73 @@ pub fn desktop_roots() -> Vec<PathBuf> {
 mod tests {
     use super::*;
     use crate::usage::UsageLedger;
+
+    #[test]
+    fn activity_semantically_eq_tracks_first_response_wait_threshold() {
+        let mut a = Active {
+            id: 1,
+            session: "s1".into(),
+            phase: "upstream".into(),
+            ms: FIRST_RESPONSE_WAIT_MS - 1,
+            ..Default::default()
+        };
+        let mut b = Active {
+            id: 1,
+            session: "s1".into(),
+            phase: "upstream".into(),
+            ms: 1_000,
+            ..Default::default()
+        };
+        assert!(a.semantically_eq(&b), "同在阈值下方忽略 ms 递增");
+        b.ms = FIRST_RESPONSE_WAIT_MS;
+        assert!(
+            !a.semantically_eq(&b),
+            "upstream 跨越 FIRST_RESPONSE_WAIT_MS 必须触发刷新"
+        );
+        a.ms = FIRST_RESPONSE_WAIT_MS + 5_000;
+        assert!(a.semantically_eq(&b), "同在阈值上方忽略 ms 递增");
+    }
+
+    #[test]
+    fn cli_titles_preserves_duplicate_conflict_and_negative_cache() {
+        let root = std::env::temp_dir().join(format!("hud-cli-titles-dup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let p1 = root.join("proj-a");
+        let p2 = root.join("proj-b");
+        fs::create_dir_all(&p1).unwrap();
+        fs::create_dir_all(&p2).unwrap();
+        let dup_id = "22222222-2222-4222-8222-222222222222";
+        let missing_id = "33333333-3333-4333-8333-333333333333";
+        fs::write(
+            p1.join(format!("{dup_id}.jsonl")),
+            format!("{{\"type\":\"custom-title\",\"sessionId\":\"{dup_id}\",\"customTitle\":\"标题A\"}}\n"),
+        )
+        .unwrap();
+        fs::write(
+            p2.join(format!("{dup_id}.jsonl")),
+            format!("{{\"type\":\"custom-title\",\"sessionId\":\"{dup_id}\",\"customTitle\":\"标题B\"}}\n"),
+        )
+        .unwrap();
+
+        let mut titles = CliTitles::default();
+        let wanted: HashSet<String> = [dup_id.into(), missing_id.into()].into_iter().collect();
+        let out = titles.scan_root(&root, &wanted);
+        assert!(
+            !out.contains_key(dup_id),
+            "多项目同名 session 标题冲突时应清空不可靠标题"
+        );
+        assert!(
+            titles.missing_retry_at.contains_key(missing_id),
+            "持续缺失的 session ID 应进入负缓存避免每轮全扫目录"
+        );
+        let first_refresh = titles.last_dir_refresh;
+        let _ = titles.scan_root(&root, &wanted);
+        assert_eq!(
+            titles.last_dir_refresh, first_refresh,
+            "负缓存期内不应因缺失 ID 重复刷新目录"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn cli_titles_follow_exact_ids_latest_complete_metadata_and_rewrites() {

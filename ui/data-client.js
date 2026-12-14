@@ -27,6 +27,9 @@
   let es = null;
   let embedEs = null;
   let embedStreamUrl = '';
+  let embedReconnectTimer = 0;
+  let embedReconnectDelay = 2000;
+  let embedFullSyncInFlight = null;
   let streamWanted = false;
   let startupSettled = false;
   let loginTask = null;
@@ -41,11 +44,59 @@
   if (embed) document.documentElement.dataset.hudEmbed = '1';
   if (preview) document.documentElement.dataset.hudPreview = '1';
 
+  function clearEmbedReconnect() {
+    if (!embedReconnectTimer) return;
+    clearTimeout(embedReconnectTimer);
+    embedReconnectTimer = 0;
+  }
+
   function closeEmbedStream() {
+    clearEmbedReconnect();
     if (!embedEs) return;
     embedEs.onerror = null;
     embedEs.close();
     embedEs = null;
+  }
+
+  function requestEmbedFullSync() {
+    if (!embed || suspended || embedFullSyncInFlight) return;
+    embedFullSyncInFlight = embedRequest('startup')
+      .then(raw => {
+        const state = hydrateDesktopState(raw);
+        noteDesktopState(state);
+        if (typeof state?.streamUrl === 'string' && state.streamUrl) {
+          if (embedStreamUrl !== state.streamUrl) {
+            embedStreamUrl = state.streamUrl;
+            closeEmbedStream();
+          }
+          syncEmbedStream();
+        }
+        if (state?.snapshot) emit('route-update', state.snapshot);
+      })
+      .catch(() => {})
+      .finally(() => {
+        embedFullSyncInFlight = null;
+      });
+  }
+
+  function deliverEmbedRouteUpdate(payload) {
+    const hydrated = hydrateSnapshot(payload);
+    if (!hydrated || hydrated.ledgerUnchanged === true) {
+      requestEmbedFullSync();
+      return;
+    }
+    emit('route-update', hydrated);
+  }
+
+  function scheduleEmbedReconnect() {
+    if (!embed || suspended || embedReconnectTimer) return;
+    const delay = embedReconnectDelay;
+    embedReconnectDelay = Math.min(15000, embedReconnectDelay * 2);
+    embedReconnectTimer = setTimeout(() => {
+      embedReconnectTimer = 0;
+      if (suspended || embedEs) return;
+      requestEmbedFullSync();
+    }, delay);
   }
 
   function syncEmbedStream() {
@@ -55,18 +106,21 @@
       return;
     }
     if (embedEs) return;
+    clearEmbedReconnect();
     const stream = new EventSource(embedStreamUrl);
     embedEs = stream;
     stream.addEventListener('snapshot', event => {
       if (embedEs !== stream) return;
+      embedReconnectDelay = 2000;
       let payload;
       try { payload = JSON.parse(event.data); } catch { return; }
-      emit('route-update', hydrateSnapshot(payload));
+      deliverEmbedRouteUpdate(payload);
     });
     stream.onerror = () => {
       if (embedEs !== stream) return;
       if (stream.readyState === EventSource.CLOSED) {
         embedEs = null;
+        scheduleEmbedReconnect();
       }
     };
   }
@@ -167,8 +221,12 @@
 
   function hydrateSnapshot(snap) {
     if (!snap || typeof snap !== 'object') return snap;
+    const revMatches = snap.ledgerRevision == null
+      || cachedLedgerFields?.ledgerRevision == null
+      || snap.ledgerRevision === cachedLedgerFields.ledgerRevision;
     if (snap.ledgerUnchanged === true && cachedLedgerFields
-        && (!snap.date || !cachedLedgerFields.date || snap.date === cachedLedgerFields.date)) {
+        && (!snap.date || !cachedLedgerFields.date || snap.date === cachedLedgerFields.date)
+        && revMatches) {
       const hydrated = {
         ...snap,
         modelUsage: snap.modelUsage !== undefined ? snap.modelUsage : cachedLedgerFields.modelUsage,
@@ -328,7 +386,7 @@
       }
       if (msg.type === 'magpie-hud-bridge:event') {
         if (msg.event === 'route-update') {
-          emit('route-update', hydrateSnapshot(msg.payload));
+          deliverEmbedRouteUpdate(msg.payload);
         } else if (msg.event === 'hud-visibility') {
           noteVisibility(msg.payload);
         } else if (msg.event === 'hud-glass') {

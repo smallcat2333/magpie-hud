@@ -12,8 +12,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const AGENT_DESKTOP: &str = "Antigravity Desktop";
 pub const AGENT_CLI: &str = "Antigravity CLI";
@@ -26,6 +29,7 @@ const RUNNING_STALE_SECS: i64 = 30 * 60;
 const ACTIVE_SCAN_WINDOW_SECS: i64 = 10 * 60;
 const FULL_SWEEP_INTERVAL_SECS: u64 = 30 * 60;
 const FULL_SWEEP_FALLBACK_SECS: u64 = 5 * 60;
+const WATCHER_RETRY_INTERVAL_SECS: u64 = 30;
 const CURSOR_CACHE_VERSION: u32 = 1;
 #[cfg(feature = "agy-sqlite")]
 const DB_FULL_SYNC_INTERVAL_SECS: u64 = 5 * 60;
@@ -1164,82 +1168,116 @@ struct TranscriptCursor {
     current_turn_start_ms: Option<i64>,
 }
 
-struct BrainWatcher {
-    _watcher: RecommendedWatcher,
-    desktop_dirty: Arc<Mutex<HashSet<String>>>,
-    cli_dirty: Arc<Mutex<HashSet<String>>>,
+struct SourceWatcher {
+    watcher: Option<RecommendedWatcher>,
+    watched_root: Option<PathBuf>,
+    dirty: Arc<Mutex<HashSet<String>>>,
+    rescan_needed: Arc<AtomicBool>,
+    last_attempt: Option<Instant>,
+    last_full_sweep: Option<Instant>,
 }
 
-impl BrainWatcher {
-    fn start(desktop_dir: Option<&Path>, cli_dir: Option<&Path>) -> Option<Self> {
-        let desktop_brain = desktop_dir.map(|d| d.join("brain")).filter(|p| p.is_dir());
-        let cli_brain = cli_dir.map(|d| d.join("brain")).filter(|p| p.is_dir());
-        if desktop_brain.is_none() && cli_brain.is_none() {
-            return None;
+impl Default for SourceWatcher {
+    fn default() -> Self {
+        Self {
+            watcher: None,
+            watched_root: None,
+            dirty: Arc::new(Mutex::new(HashSet::new())),
+            rescan_needed: Arc::new(AtomicBool::new(false)),
+            last_attempt: None,
+            last_full_sweep: None,
         }
-        let desktop_dirty = Arc::new(Mutex::new(HashSet::new()));
-        let cli_dirty = Arc::new(Mutex::new(HashSet::new()));
-        let d_root = desktop_brain.clone();
-        let c_root = cli_brain.clone();
-        let d_set = Arc::clone(&desktop_dirty);
-        let c_set = Arc::clone(&cli_dirty);
-        let mut watcher = RecommendedWatcher::new(
-            move |res: notify::Result<notify::Event>| {
-                let Ok(event) = res else { return };
-                for path in event.paths {
-                    if let Some(root) = d_root.as_deref() {
-                        if let Some(cid) = extract_brain_cid(root, &path) {
-                            if let Ok(mut g) = d_set.lock() {
-                                g.insert(cid);
-                            }
-                            continue;
-                        }
+    }
+}
+
+impl SourceWatcher {
+    fn prepare(&mut self, source_dir: Option<&Path>) -> (bool, Vec<String>) {
+        let brain = source_dir.map(|d| d.join("brain"));
+        let exists = brain.as_deref().is_some_and(Path::is_dir);
+        if !exists {
+            if self.watcher.is_some() {
+                self.watcher = None;
+                self.watched_root = None;
+                self.rescan_needed.store(true, Ordering::Release);
+            }
+        } else if self.watched_root.as_deref() != brain.as_deref() {
+            self.watcher = None;
+            self.watched_root = None;
+            self.last_attempt = None;
+        }
+
+        if exists && self.watcher.is_none() {
+            let due = self
+                .last_attempt
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(WATCHER_RETRY_INTERVAL_SECS));
+            if due {
+                self.last_attempt = Some(Instant::now());
+                if let Some(root) = brain.as_deref() {
+                    if let Some(w) = Self::start_for_root(
+                        root,
+                        Arc::clone(&self.dirty),
+                        Arc::clone(&self.rescan_needed),
+                    ) {
+                        self.watcher = Some(w);
+                        self.watched_root = Some(root.to_path_buf());
+                        // 新挂接或重建监听时补一次全量扫，防止创建期间漏事件。
+                        self.rescan_needed.store(true, Ordering::Release);
                     }
-                    if let Some(root) = c_root.as_deref() {
-                        if let Some(cid) = extract_brain_cid(root, &path) {
-                            if let Ok(mut g) = c_set.lock() {
+                }
+            }
+        }
+
+        let forced_rescan = self.rescan_needed.swap(false, Ordering::AcqRel);
+        let sweep_interval = if self.watcher.is_some() {
+            FULL_SWEEP_INTERVAL_SECS
+        } else {
+            FULL_SWEEP_FALLBACK_SECS
+        };
+        let do_full_sweep = forced_rescan
+            || self
+                .last_full_sweep
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(sweep_interval));
+        let dirty = self
+            .dirty
+            .lock()
+            .map(|mut g| g.drain().collect())
+            .unwrap_or_default();
+        (do_full_sweep, dirty)
+    }
+
+    fn mark_full_sweep(&mut self) {
+        self.last_full_sweep = Some(Instant::now());
+    }
+
+    fn start_for_root(
+        root: &Path,
+        dirty: Arc<Mutex<HashSet<String>>>,
+        rescan_needed: Arc<AtomicBool>,
+    ) -> Option<RecommendedWatcher> {
+        let watch_root = root.to_path_buf();
+        let mut watcher = RecommendedWatcher::new(
+            move |res: notify::Result<notify::Event>| match res {
+                Ok(event) => {
+                    if event.need_rescan() {
+                        rescan_needed.store(true, Ordering::Release);
+                    }
+                    for path in event.paths {
+                        if let Some(cid) = extract_brain_cid(&watch_root, &path) {
+                            if let Ok(mut g) = dirty.lock() {
                                 g.insert(cid);
                             }
                         }
                     }
                 }
+                Err(_) => {
+                    rescan_needed.store(true, Ordering::Release);
+                }
             },
             notify::Config::default(),
         )
         .ok()?;
-        let mut watched_any = false;
-        if let Some(root) = desktop_brain.as_deref() {
-            if watcher.watch(root, RecursiveMode::Recursive).is_ok() {
-                watched_any = true;
-            }
-        }
-        if let Some(root) = cli_brain.as_deref() {
-            if watcher.watch(root, RecursiveMode::Recursive).is_ok() {
-                watched_any = true;
-            }
-        }
-        if !watched_any {
-            return None;
-        }
-        Some(Self {
-            _watcher: watcher,
-            desktop_dirty,
-            cli_dirty,
-        })
-    }
-
-    fn take_dirty(&self) -> (Vec<String>, Vec<String>) {
-        let d = self
-            .desktop_dirty
-            .lock()
-            .map(|mut g| g.drain().collect())
-            .unwrap_or_default();
-        let c = self
-            .cli_dirty
-            .lock()
-            .map(|mut g| g.drain().collect())
-            .unwrap_or_default();
-        (d, c)
+        watcher.watch(root, RecursiveMode::Recursive).ok()?;
+        Some(watcher)
     }
 }
 
@@ -1265,9 +1303,8 @@ pub struct AgyCollector {
     merged_titles: HashMap<String, String>,
     merged_child_labels: HashMap<String, String>,
     last_running: Vec<AgyRunningSession>,
-    last_full_sweep: Option<std::time::Instant>,
-    brain_watcher: Option<BrainWatcher>,
-    watcher_attempted: bool,
+    desktop_watcher: SourceWatcher,
+    cli_watcher: SourceWatcher,
     files: HashMap<PathBuf, TranscriptCursor>,
     seen: HashSet<String>,
     latest_models: HashMap<String, (String, String)>,
@@ -1287,9 +1324,8 @@ impl AgyCollector {
             merged_titles: HashMap::new(),
             merged_child_labels: HashMap::new(),
             last_running: Vec::new(),
-            last_full_sweep: None,
-            brain_watcher: None,
-            watcher_attempted: false,
+            desktop_watcher: SourceWatcher::default(),
+            cli_watcher: SourceWatcher::default(),
             files: HashMap::new(),
             seen: HashSet::new(),
             latest_models: HashMap::new(),
@@ -1552,9 +1588,7 @@ impl AgyCollector {
         if db_changed {
             let mut next_parents = self.desktop_db.parents.clone();
             for (k, v) in &self.cli_db.parents {
-                next_parents
-                    .entry(k.clone())
-                    .or_insert_with(|| v.clone());
+                next_parents.entry(k.clone()).or_insert_with(|| v.clone());
             }
             let mut next_titles = self.cli_db.titles.clone();
             next_titles.extend(self.desktop_db.titles.clone());
@@ -1571,30 +1605,14 @@ impl AgyCollector {
             }
         }
 
-        if !self.watcher_attempted {
-            self.watcher_attempted = true;
-            self.brain_watcher = BrainWatcher::start(
-                self.config.desktop_dir.as_deref(),
-                self.config.cli_dir.as_deref(),
-            );
-        }
-        let (dirty_desktop, dirty_cli) = self
-            .brain_watcher
-            .as_ref()
-            .map(BrainWatcher::take_dirty)
-            .unwrap_or_default();
-        let sweep_interval = if self.brain_watcher.is_some() {
-            FULL_SWEEP_INTERVAL_SECS
-        } else {
-            FULL_SWEEP_FALLBACK_SECS
-        };
-        let do_full_sweep = self
-            .last_full_sweep
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(sweep_interval));
+        let (desktop_full_sweep, dirty_desktop) = self
+            .desktop_watcher
+            .prepare(self.config.desktop_dir.as_deref());
+        let (cli_full_sweep, dirty_cli) = self.cli_watcher.prepare(self.config.cli_dir.as_deref());
         let active_cutoff_ms = now.timestamp_millis() - ACTIVE_SCAN_WINDOW_SECS * 1000;
 
         let mut new_lines = Vec::<String>::new();
-        let desktop_active: Option<Vec<String>> = if do_full_sweep {
+        let desktop_active: Option<Vec<String>> = if desktop_full_sweep {
             None
         } else {
             let mut cids = collect_active_cids(&self.desktop_db, active_cutoff_ms);
@@ -1608,7 +1626,7 @@ impl AgyCollector {
             }
             Some(cids)
         };
-        let cli_active: Option<Vec<String>> = if do_full_sweep {
+        let cli_active: Option<Vec<String>> = if cli_full_sweep {
             None
         } else {
             let mut cids = collect_active_cids(&self.cli_db, active_cutoff_ms);
@@ -1632,6 +1650,9 @@ impl AgyCollector {
                 desktop_active.as_deref(),
                 &mut new_lines,
             );
+            if desktop_full_sweep {
+                self.desktop_watcher.mark_full_sweep();
+            }
         }
         if let Some(root) = self.config.cli_dir.clone() {
             cursors_changed |= self.scan_brain_dir(
@@ -1641,9 +1662,9 @@ impl AgyCollector {
                 cli_active.as_deref(),
                 &mut new_lines,
             );
-        }
-        if do_full_sweep {
-            self.last_full_sweep = Some(std::time::Instant::now());
+            if cli_full_sweep {
+                self.cli_watcher.mark_full_sweep();
+            }
         }
 
         let ledger_write_ok = if !new_lines.is_empty() {
@@ -2352,6 +2373,34 @@ pub fn is_today_or_recent(started_ms: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_watcher_retries_when_dir_created_later_and_respects_rescan_flag() {
+        let base = std::env::temp_dir().join(format!("hud-source-watcher-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut sw = SourceWatcher::default();
+        // 目录尚未创建时 watcher 为 None，首轮走兜底全量扫。
+        let (full1, _) = sw.prepare(Some(&base));
+        assert!(full1);
+        assert!(sw.watcher.is_none());
+        sw.mark_full_sweep();
+
+        // 稍后目录出现，模拟重试窗口已到，应成功挂接 watcher 并触发一次补扫。
+        fs::create_dir_all(base.join("brain")).unwrap();
+        sw.last_attempt = None;
+        let (full2, _) = sw.prepare(Some(&base));
+        assert!(full2, "新建目录挂接 watcher 后应立即触发补扫");
+        assert!(sw.watcher.is_some());
+        sw.mark_full_sweep();
+
+        // 正常稳态下不再触发全扫；一旦收到 rescan_needed（如 watcher 溢出/报错）应立刻触发补扫。
+        let (full3, _) = sw.prepare(Some(&base));
+        assert!(!full3);
+        sw.rescan_needed.store(true, Ordering::Release);
+        let (full4, _) = sw.prepare(Some(&base));
+        assert!(full4);
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn splits_effort_suffix_and_prices_official_gemini_4_models() {

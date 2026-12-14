@@ -230,7 +230,7 @@
       paintFlowLayers(now);
       return;
     }
-    if (now - lastFlowPaint >= 50) {
+    if (now - lastFlowPaint >= 33) {
       paintFlowLayers(now);
     }
     flowFrame = requestAnimationFrame(tickFlowLoop);
@@ -2605,6 +2605,7 @@
       cancelAnimationFrame(pendingRenderRaf);
       pendingRenderRaf = 0;
     }
+    pendingRenderAnimate = false;
     cancelAnimationFrame(frame);
     frame = 0;
     cancelAnimationFrame(motionFrame);
