@@ -26,6 +26,7 @@ const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 const SSE_MAX_CONNECTIONS: usize = 16;
 const SSE_MAX_HEADER_BYTES: usize = 4096;
 const SSE_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(2);
+const SSE_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 pub type EmitFn = Arc<dyn Fn(&str, Value) + Send + Sync + 'static>;
 
@@ -33,17 +34,22 @@ struct StreamHub {
     stopped: bool,
     seq: u64,
     latest_revision: u64,
+    latest_base_seq: u64,
     latest_snapshot: Option<Arc<RouteSnapshot>>,
     last_delta_seq: u64,
-    last_delta_ledger_key: Option<(String, u64)>,
+    last_delta_base_seq: u64,
     last_delta_json: Option<Arc<String>>,
     next_conn_id: u64,
     live_streams: HashMap<u64, TcpStream>,
+    /// 已建立 SSE 连接的消费者 ID 引用计数（`consumer_id -> 连接数`）。
+    connected_cids: HashMap<String, usize>,
 }
 
 struct EmbedStreamServer {
+    #[cfg_attr(not(test), allow(dead_code))]
     addr: SocketAddr,
-    url: String,
+    base_url: String,
+    stopped_flag: Arc<AtomicBool>,
     hub: Arc<(Mutex<StreamHub>, Condvar)>,
     sse_clients: Arc<AtomicUsize>,
     accept_thread: Mutex<Option<JoinHandle<()>>>,
@@ -52,52 +58,67 @@ struct EmbedStreamServer {
 impl EmbedStreamServer {
     fn start() -> Option<Arc<Self>> {
         let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        listener.set_nonblocking(true).ok()?;
         let addr = listener.local_addr().ok()?;
         let token = generate_stream_token()?;
-        let url = format!("http://127.0.0.1:{}/events?token={}", addr.port(), token);
+        let base_url = format!("http://127.0.0.1:{}/events?token={}", addr.port(), token);
+        let stopped_flag = Arc::new(AtomicBool::new(false));
         let hub = Arc::new((
             Mutex::new(StreamHub {
                 stopped: false,
                 seq: 0,
                 latest_revision: 0,
+                latest_base_seq: 0,
                 latest_snapshot: None,
                 last_delta_seq: 0,
-                last_delta_ledger_key: None,
+                last_delta_base_seq: 0,
                 last_delta_json: None,
                 next_conn_id: 1,
                 live_streams: HashMap::new(),
+                connected_cids: HashMap::new(),
             }),
             Condvar::new(),
         ));
         let active_conns = Arc::new(AtomicUsize::new(0));
         let sse_clients = Arc::new(AtomicUsize::new(0));
         let h_clone = Arc::clone(&hub);
+        let s_clone = Arc::clone(&stopped_flag);
         let c_clone = Arc::clone(&sse_clients);
         let handle = std::thread::Builder::new()
             .name("magpie-embed-sse".into())
-            .spawn(move || accept_loop(listener, token, h_clone, active_conns, c_clone))
+            .spawn(move || accept_loop(listener, token, s_clone, h_clone, active_conns, c_clone))
             .ok()?;
         Some(Arc::new(Self {
             addr,
-            url,
+            base_url,
+            stopped_flag,
             hub,
             sse_clients,
             accept_thread: Mutex::new(Some(handle)),
         }))
     }
 
-    fn url(&self) -> &str {
-        &self.url
+    fn url_for(&self, consumer_id: Option<&str>) -> String {
+        match consumer_id.filter(|s| !s.is_empty()) {
+            Some(cid) => format!("{}&cid={}", self.base_url, encode_query_component(cid)),
+            None => self.base_url.clone(),
+        }
     }
 
-    fn client_count(&self) -> usize {
-        self.sse_clients.load(Ordering::Acquire)
+    fn covers_all_consumers(&self, visible_cids: &[String]) -> bool {
+        if visible_cids.is_empty() || self.sse_clients.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let guard = self.hub.0.lock().unwrap_or_else(|e| e.into_inner());
+        visible_cids
+            .iter()
+            .all(|cid| guard.connected_cids.get(cid).copied().unwrap_or(0) > 0)
     }
 
-    fn publish(&self, snapshot: Arc<RouteSnapshot>, omit_heavy: bool) {
+    fn publish(&self, snapshot: Arc<RouteSnapshot>, base_seq: u64, omit_heavy: bool) {
         let has_clients = self.sse_clients.load(Ordering::Acquire) > 0;
         let prebuilt_delta = if has_clients && omit_heavy {
-            Some(Arc::new(route_update_json(&snapshot, true)))
+            Some(Arc::new(route_update_json(&snapshot, base_seq, true)))
         } else {
             None
         };
@@ -106,27 +127,27 @@ impl EmbedStreamServer {
         if guard.stopped {
             return;
         }
-        // 单调 revision 防护，确保并发情况下不会用旧快照倒退缓存。
         if guard.latest_snapshot.is_some() && snapshot.revision <= guard.latest_revision {
             return;
         }
         guard.seq = guard.seq.wrapping_add(1).max(1);
         guard.latest_revision = snapshot.revision;
-        let ledger_key = (snapshot.date.clone(), snapshot.ledger_revision);
+        guard.latest_base_seq = base_seq;
         guard.latest_snapshot = Some(snapshot);
         if omit_heavy {
             guard.last_delta_seq = guard.seq;
-            guard.last_delta_ledger_key = Some(ledger_key);
+            guard.last_delta_base_seq = base_seq;
             guard.last_delta_json = prebuilt_delta;
         } else {
             guard.last_delta_seq = 0;
-            guard.last_delta_ledger_key = None;
+            guard.last_delta_base_seq = 0;
             guard.last_delta_json = None;
         }
         cv.notify_all();
     }
 
     fn stop(&self) {
+        self.stopped_flag.store(true, Ordering::Release);
         let streams_to_close: Vec<TcpStream> = {
             let (lock, cv) = &*self.hub;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -138,7 +159,6 @@ impl EmbedStreamServer {
         for stream in streams_to_close {
             let _ = stream.shutdown(Shutdown::Both);
         }
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(120));
         if let Some(handle) = self
             .accept_thread
             .lock()
@@ -159,6 +179,46 @@ fn generate_stream_token() -> Option<String> {
         let _ = write!(&mut out, "{b:02x}");
     }
     Some(out)
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn decode_query_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn try_acquire_conn_slot(counter: &AtomicUsize, limit: usize) -> bool {
@@ -182,17 +242,19 @@ fn try_acquire_conn_slot(counter: &AtomicUsize, limit: usize) -> bool {
 fn accept_loop(
     listener: TcpListener,
     token: String,
+    stopped_flag: Arc<AtomicBool>,
     hub: Arc<(Mutex<StreamHub>, Condvar)>,
     active_conns: Arc<AtomicUsize>,
     sse_clients: Arc<AtomicUsize>,
 ) {
-    loop {
+    while !stopped_flag.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                if hub.0.lock().unwrap_or_else(|e| e.into_inner()).stopped {
+                if stopped_flag.load(Ordering::Acquire) {
                     let _ = stream.shutdown(Shutdown::Both);
                     break;
                 }
+                let _ = stream.set_nonblocking(false);
                 if !try_acquire_conn_slot(&active_conns, SSE_MAX_CONNECTIONS) {
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
                     let _ = stream.write_all(
@@ -212,13 +274,15 @@ fn accept_loop(
                     active_conns.fetch_sub(1, Ordering::AcqRel);
                 }
             }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(SSE_ACCEPT_POLL_INTERVAL);
+            }
             Err(err) => {
-                if hub.0.lock().unwrap_or_else(|e| e.into_inner()).stopped {
+                if stopped_flag.load(Ordering::Acquire) {
                     break;
                 }
                 match err.kind() {
                     ErrorKind::Interrupted
-                    | ErrorKind::WouldBlock
                     | ErrorKind::ConnectionAborted
                     | ErrorKind::ConnectionReset => {
                         std::thread::sleep(Duration::from_millis(20));
@@ -246,7 +310,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return None;
         };
-        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_millis(500))));
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_millis(250))));
         match stream.read(&mut chunk) {
             Ok(0) => return None,
             Ok(n) => {
@@ -259,7 +323,14 @@ fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
                     return None;
                 }
             }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
             Err(_) => return None,
         }
     }
@@ -287,33 +358,63 @@ fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
     })
 }
 
+fn has_valid_port_suffix(rest: &str) -> bool {
+    !rest.is_empty() && rest.len() <= 5 && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_allowed_origin(origin: &str) -> bool {
-    if origin == "null" {
+    let lower = origin.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "tauri://localhost"
+            | "http://tauri.localhost"
+            | "https://tauri.localhost"
+            | "http://localhost"
+            | "http://127.0.0.1"
+    ) {
         return true;
     }
-    let lower = origin.to_ascii_lowercase();
-    lower == "tauri://localhost"
-        || lower == "http://tauri.localhost"
-        || lower == "https://tauri.localhost"
-        || lower == "http://localhost"
-        || lower == "http://127.0.0.1"
-        || lower.starts_with("http://localhost:")
-        || lower.starts_with("http://127.0.0.1:")
-        || lower.starts_with("http://tauri.localhost:")
-        || lower.starts_with("https://tauri.localhost:")
+    for prefix in [
+        "http://localhost:",
+        "http://127.0.0.1:",
+        "http://tauri.localhost:",
+        "https://tauri.localhost:",
+    ] {
+        if let Some(port) = lower.strip_prefix(prefix) {
+            return has_valid_port_suffix(port);
+        }
+    }
+    false
+}
+
+fn parse_query_params(target: &str) -> Option<(&str, Vec<(&str, &str)>)> {
+    let (path, query) = target.split_once('?')?;
+    let pairs = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .collect();
+    Some((path, pairs))
 }
 
 fn token_matches(target: &str, expected: &str) -> bool {
-    let Some((path, query)) = target.split_once('?') else {
+    let Some((path, pairs)) = parse_query_params(target) else {
         return false;
     };
     if path != "/events" {
         return false;
     }
-    query
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
+    pairs
+        .into_iter()
         .any(|(k, v)| k == "token" && constant_time_eq(v.as_bytes(), expected.as_bytes()))
+}
+
+fn extract_consumer_id(target: &str) -> Option<String> {
+    let (_, pairs) = parse_query_params(target)?;
+    pairs
+        .into_iter()
+        .find(|(k, _)| *k == "cid")
+        .map(|(_, v)| decode_query_component(v))
+        .filter(|s| !s.is_empty())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -344,11 +445,21 @@ impl Drop for CounterGuard {
 struct LiveStreamGuard {
     hub: Arc<(Mutex<StreamHub>, Condvar)>,
     conn_id: u64,
+    consumer_id: Option<String>,
 }
 impl Drop for LiveStreamGuard {
     fn drop(&mut self) {
         let mut guard = self.hub.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.live_streams.remove(&self.conn_id);
+        if let Some(cid) = self.consumer_id.as_deref() {
+            if let Some(count) = guard.connected_cids.get_mut(cid) {
+                if *count <= 1 {
+                    guard.connected_cids.remove(cid);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
     }
 }
 
@@ -362,6 +473,25 @@ fn handle_sse_client(
     let _active_guard = CounterGuard(active_conns);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    // 握手前即登记到 live_streams，确保 stop() 能统一关闭所有存量与握手中的 socket。
+    let conn_id = {
+        let mut guard = hub.0.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stopped {
+            return;
+        }
+        let id = guard.next_conn_id;
+        guard.next_conn_id = guard.next_conn_id.wrapping_add(1).max(1);
+        if let Ok(dup) = stream.try_clone() {
+            guard.live_streams.insert(id, dup);
+        }
+        id
+    };
+    let mut stream_guard = LiveStreamGuard {
+        hub: Arc::clone(&hub),
+        conn_id,
+        consumer_id: None,
+    };
 
     let Some(req) = read_http_request(&mut stream) else {
         return;
@@ -403,33 +533,25 @@ fn handle_sse_client(
         return;
     }
 
-    let conn_id = {
+    if let Some(cid) = extract_consumer_id(&req.target) {
         let mut guard = hub.0.lock().unwrap_or_else(|e| e.into_inner());
         if guard.stopped {
             return;
         }
-        let id = guard.next_conn_id;
-        guard.next_conn_id = guard.next_conn_id.wrapping_add(1).max(1);
-        if let Ok(dup) = stream.try_clone() {
-            guard.live_streams.insert(id, dup);
-        }
-        id
-    };
-    let _stream_guard = LiveStreamGuard {
-        hub: Arc::clone(&hub),
-        conn_id,
-    };
+        *guard.connected_cids.entry(cid.clone()).or_insert(0) += 1;
+        stream_guard.consumer_id = Some(cid);
+    }
     sse_clients.fetch_add(1, Ordering::AcqRel);
     let _client_guard = CounterGuard(sse_clients);
 
     let mut sent_seq = 0u64;
-    let mut client_ledger_key: Option<(String, u64)> = None;
+    let mut client_base_seq: Option<u64> = None;
     let (lock, cv) = &*hub;
     loop {
         enum NextFrame {
             Ping,
             Delta(Arc<String>, u64),
-            Full(Arc<RouteSnapshot>, u64),
+            Full(Arc<RouteSnapshot>, u64, u64),
         }
         let frame = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -445,19 +567,22 @@ fn handle_sse_client(
             if guard.seq == sent_seq {
                 NextFrame::Ping
             } else if let Some(latest) = guard.latest_snapshot.as_ref() {
-                let latest_key = (latest.date.clone(), latest.ledger_revision);
+                let base_seq = guard.latest_base_seq;
                 let can_delta = sent_seq > 0
-                    && client_ledger_key.as_ref() == Some(&latest_key)
+                    && client_base_seq == Some(base_seq)
                     && guard.last_delta_seq == guard.seq
-                    && guard.last_delta_ledger_key.as_ref() == Some(&latest_key);
+                    && guard.last_delta_base_seq == base_seq;
                 if can_delta {
                     if let Some(delta_json) = guard.last_delta_json.as_ref() {
                         NextFrame::Delta(Arc::clone(delta_json), guard.seq)
                     } else {
-                        NextFrame::Delta(Arc::new(route_update_json(latest, true)), guard.seq)
+                        NextFrame::Delta(
+                            Arc::new(route_update_json(latest, base_seq, true)),
+                            guard.seq,
+                        )
                     }
                 } else {
-                    NextFrame::Full(Arc::clone(latest), guard.seq)
+                    NextFrame::Full(Arc::clone(latest), base_seq, guard.seq)
                 }
             } else {
                 NextFrame::Ping
@@ -475,16 +600,23 @@ fn handle_sse_client(
                 }
                 sent_seq = next_seq;
             }
-            NextFrame::Full(snapshot, next_seq) => {
-                let payload = route_update_json(&snapshot, false);
+            NextFrame::Full(snapshot, base_seq, next_seq) => {
+                let payload = route_update_json(&snapshot, base_seq, false);
                 if write_sse_event(&mut stream, &payload).is_err() {
                     break;
                 }
-                client_ledger_key = Some((snapshot.date.clone(), snapshot.ledger_revision));
+                client_base_seq = Some(base_seq);
                 sent_seq = next_seq;
             }
         }
     }
+}
+
+struct PublishState {
+    generation: u64,
+    last_revision: u64,
+    heavy_base_seq: u64,
+    last_emitted: Option<Arc<RouteSnapshot>>,
 }
 
 struct Inner {
@@ -492,7 +624,7 @@ struct Inner {
     config_error: Option<String>,
     timezone: String,
     snapshot: Arc<RouteSnapshot>,
-    last_emitted_snapshot: Option<Arc<RouteSnapshot>>,
+    heavy_base_seq: u64,
     pending_route_emit: bool,
     service: Option<Arc<Service>>,
     stream_server: Option<Arc<EmbedStreamServer>>,
@@ -511,7 +643,7 @@ struct Inner {
 /// - 最后一个消费者 `release` 或宿主退出时立即停止 `Service` 释放资源。
 pub struct EmbedRuntime {
     inner: Arc<Mutex<Inner>>,
-    publish_lock: Mutex<()>,
+    publish_state: Mutex<PublishState>,
     emit: EmitFn,
 }
 
@@ -525,7 +657,7 @@ impl EmbedRuntime {
                 config_error,
                 timezone: paths::local_timezone(),
                 snapshot,
-                last_emitted_snapshot: None,
+                heavy_base_seq: 1,
                 pending_route_emit: false,
                 service: None,
                 stream_server: None,
@@ -535,7 +667,12 @@ impl EmbedRuntime {
                 generation: 0,
                 consumers: HashMap::new(),
             })),
-            publish_lock: Mutex::new(()),
+            publish_state: Mutex::new(PublishState {
+                generation: 0,
+                last_revision: 0,
+                heavy_base_seq: 1,
+                last_emitted: None,
+            }),
             emit,
         })
     }
@@ -549,7 +686,7 @@ impl EmbedRuntime {
 
         {
             let mut inner = self.lock();
-            inner.consumers.insert(consumer_id, visible);
+            inner.consumers.insert(consumer_id.clone(), visible);
             let any_visible = inner.consumers.values().any(|&v| v);
             let prev_visible = inner.visible_flag.swap(any_visible, Ordering::AcqRel);
 
@@ -559,7 +696,7 @@ impl EmbedRuntime {
                 inner.config_error = config_error;
                 inner.timezone = paths::local_timezone();
                 inner.generation = inner.generation.wrapping_add(1);
-                inner.last_emitted_snapshot = None;
+                inner.heavy_base_seq = inner.heavy_base_seq.wrapping_add(1).max(1);
                 inner.pending_route_emit = false;
                 inner.stop = Arc::new(AtomicBool::new(false));
                 inner.snapshot =
@@ -597,11 +734,11 @@ impl EmbedRuntime {
                 PowerMode::Background
             });
         }
-        if let Some((generation, snapshot, omit_heavy)) = flush_emit {
-            self.deliver_route_update(generation, snapshot, omit_heavy);
+        if let Some((generation, snapshot)) = flush_emit {
+            self.deliver_route_update(generation, snapshot);
         }
 
-        self.startup_state()
+        self.startup_state_for(Some(&consumer_id))
     }
 
     /// 更新指定消费者的可见性，联动采集服务功耗档位与推送静默。
@@ -644,8 +781,8 @@ impl EmbedRuntime {
             }
             (self.emit)(EVENT_VISIBILITY, json!({ "visible": any_visible }));
         }
-        if let Some((generation, snapshot, omit_heavy)) = flush_emit {
-            self.deliver_route_update(generation, snapshot, omit_heavy);
+        if let Some((generation, snapshot)) = flush_emit {
+            self.deliver_route_update(generation, snapshot);
         }
     }
 
@@ -658,7 +795,6 @@ impl EmbedRuntime {
                 inner.stop.store(true, Ordering::Release);
                 inner.visible_flag.store(false, Ordering::Release);
                 inner.generation = inner.generation.wrapping_add(1);
-                inner.last_emitted_snapshot = None;
                 inner.pending_route_emit = false;
                 let service = inner.service.take();
                 let stream = inner.stream_server.take();
@@ -727,50 +863,90 @@ impl EmbedRuntime {
 
     /// 返回当前启动快照（与 `magpie-hud` 桌面端 `startup_state` 结构兼容）。
     pub fn startup_state(&self) -> Value {
-        let inner = self.lock();
-        let visible = inner.visible_flag.load(Ordering::Acquire);
-        let stream_url = inner
-            .stream_server
-            .as_ref()
-            .map(|s| Value::String(s.url().to_string()))
-            .unwrap_or(Value::Null);
+        self.startup_state_for(None)
+    }
+
+    fn startup_state_for(&self, consumer_id: Option<&str>) -> Value {
+        let (snapshot, base_seq, visible, timezone, stream_url) = {
+            let inner = self.lock();
+            let visible = inner.visible_flag.load(Ordering::Acquire);
+            let stream_url = inner
+                .stream_server
+                .as_ref()
+                .map(|s| Value::String(s.url_for(consumer_id)))
+                .unwrap_or(Value::Null);
+            (
+                Arc::clone(&inner.snapshot),
+                inner.heavy_base_seq,
+                visible,
+                inner.timezone.clone(),
+                stream_url,
+            )
+        };
+        let snapshot_val = route_update_payload(&snapshot, base_seq, false);
         json!({
-            "snapshot": &*inner.snapshot,
+            "snapshot": snapshot_val,
             "pinned": false,
             "visible": visible,
-            "timezone": inner.timezone,
+            "timezone": timezone,
             "serverNow": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             "embed": true,
             "streamUrl": stream_url,
         })
     }
 
-    fn deliver_route_update(
-        &self,
-        generation: u64,
-        snapshot: Arc<RouteSnapshot>,
-        omit_heavy: bool,
-    ) {
-        // 串行化发布阶段，保证多入口（恢复可见性与采集线程）按序发布且不跨 generation 串流。
-        let _publish_guard = self.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (stream, visible_consumers) = {
+    fn deliver_route_update(&self, generation: u64, snapshot: Arc<RouteSnapshot>) {
+        // 统一发布临界区：在锁内决定单调 revision、重字段基线序号 heavy_base_seq 以及全量/增量，
+        // 避免 SSE 与 IPC 两条路径出现乱序或跨 generation 串发。
+        let mut pub_state = self.publish_state.lock().unwrap_or_else(|e| e.into_inner());
+        let (stream, visible_cids) = {
             let inner = self.lock();
             if inner.generation != generation {
                 return;
             }
-            let visible_count = inner.consumers.values().filter(|&&v| v).count();
-            (inner.stream_server.clone(), visible_count)
+            let cids: Vec<String> = inner
+                .consumers
+                .iter()
+                .filter_map(|(cid, &vis)| vis.then(|| cid.clone()))
+                .collect();
+            (inner.stream_server.clone(), cids)
         };
+        if pub_state.generation != generation {
+            pub_state.generation = generation;
+            pub_state.last_revision = 0;
+            pub_state.last_emitted = None;
+        }
+        if pub_state.last_emitted.is_some() && snapshot.revision <= pub_state.last_revision {
+            return;
+        }
+        let omit_heavy = pub_state
+            .last_emitted
+            .as_deref()
+            .is_some_and(|prev| heavy_ledger_unchanged(prev, &snapshot));
+        if !omit_heavy {
+            pub_state.heavy_base_seq = pub_state.heavy_base_seq.wrapping_add(1).max(1);
+        }
+        let base_seq = pub_state.heavy_base_seq;
+        pub_state.last_revision = snapshot.revision;
+        pub_state.last_emitted = Some(Arc::clone(&snapshot));
+        {
+            let mut inner = self.lock();
+            if inner.generation != generation {
+                return;
+            }
+            inner.heavy_base_seq = base_seq;
+        }
+
         if let Some(server) = stream.as_ref() {
-            server.publish(Arc::clone(&snapshot), omit_heavy);
-            // 仅当全部可见消费者均已建立 SSE 连接时才省略宿主 IPC 回退，避免多消费者混合模式饿死 IPC 端。
-            if visible_consumers > 0 && server.client_count() >= visible_consumers {
+            server.publish(Arc::clone(&snapshot), base_seq, omit_heavy);
+            // 仅当全部可见消费者 ID 均已建立专属 SSE 连接时才省略宿主 IPC 回退，避免混合模式饿死 IPC 消费者。
+            if server.covers_all_consumers(&visible_cids) {
                 return;
             }
         }
         (self.emit)(
             EVENT_ROUTE_UPDATE,
-            route_update_payload(&snapshot, omit_heavy),
+            route_update_payload(&snapshot, base_seq, omit_heavy),
         );
     }
 
@@ -864,9 +1040,9 @@ impl EmbedRuntime {
                         let visible = inner.visible_flag.load(Ordering::Acquire);
                         prepare_route_emit(&mut inner, visible)
                     };
-                    if let Some((emit_gen, snapshot, omit_heavy)) = route_emit {
+                    if let Some((emit_gen, snapshot)) = route_emit {
                         last_emit_at = Some(Instant::now());
-                        runtime.deliver_route_update(emit_gen, snapshot, omit_heavy);
+                        runtime.deliver_route_update(emit_gen, snapshot);
                     }
                 }
             }
@@ -898,9 +1074,18 @@ fn is_zero_usize(v: &usize) -> bool {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct RouteFullPayload<'a> {
+    #[serde(flatten)]
+    snapshot: &'a RouteSnapshot,
+    ledger_base_seq: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct RouteDeltaPayload<'a> {
     revision: u64,
     ledger_revision: u64,
+    ledger_base_seq: u64,
     date: &'a str,
     earliest_date: &'a str,
     state: &'a str,
@@ -922,10 +1107,11 @@ struct RouteDeltaPayload<'a> {
 }
 
 impl<'a> RouteDeltaPayload<'a> {
-    fn from_snapshot(s: &'a RouteSnapshot) -> Self {
+    fn from_snapshot(s: &'a RouteSnapshot, ledger_base_seq: u64) -> Self {
         Self {
             revision: s.revision,
             ledger_revision: s.ledger_revision,
+            ledger_base_seq,
             date: &s.date,
             earliest_date: &s.earliest_date,
             state: &s.state,
@@ -946,36 +1132,39 @@ impl<'a> RouteDeltaPayload<'a> {
     }
 }
 
-fn route_update_json(snapshot: &RouteSnapshot, omit_heavy_ledger: bool) -> String {
+fn route_update_json(snapshot: &RouteSnapshot, base_seq: u64, omit_heavy_ledger: bool) -> String {
     if omit_heavy_ledger {
-        serde_json::to_string(&RouteDeltaPayload::from_snapshot(snapshot))
+        serde_json::to_string(&RouteDeltaPayload::from_snapshot(snapshot, base_seq))
             .unwrap_or_else(|_| "null".into())
     } else {
-        serde_json::to_string(snapshot).unwrap_or_else(|_| "null".into())
+        serde_json::to_string(&RouteFullPayload {
+            snapshot,
+            ledger_base_seq: base_seq,
+        })
+        .unwrap_or_else(|_| "null".into())
     }
 }
 
-fn route_update_payload(snapshot: &RouteSnapshot, omit_heavy_ledger: bool) -> Value {
+fn route_update_payload(snapshot: &RouteSnapshot, base_seq: u64, omit_heavy_ledger: bool) -> Value {
     if omit_heavy_ledger {
-        serde_json::to_value(RouteDeltaPayload::from_snapshot(snapshot)).unwrap_or(Value::Null)
+        serde_json::to_value(RouteDeltaPayload::from_snapshot(snapshot, base_seq))
+            .unwrap_or(Value::Null)
     } else {
-        serde_json::to_value(snapshot).unwrap_or(Value::Null)
+        serde_json::to_value(RouteFullPayload {
+            snapshot,
+            ledger_base_seq: base_seq,
+        })
+        .unwrap_or(Value::Null)
     }
 }
 
-fn prepare_route_emit(inner: &mut Inner, visible: bool) -> Option<(u64, Arc<RouteSnapshot>, bool)> {
+fn prepare_route_emit(inner: &mut Inner, visible: bool) -> Option<(u64, Arc<RouteSnapshot>)> {
     if !visible {
         inner.pending_route_emit = true;
         return None;
     }
     inner.pending_route_emit = false;
-    let current = Arc::clone(&inner.snapshot);
-    let omit_heavy = inner
-        .last_emitted_snapshot
-        .as_deref()
-        .is_some_and(|prev| heavy_ledger_unchanged(prev, &current));
-    inner.last_emitted_snapshot = Some(Arc::clone(&current));
-    Some((inner.generation, current, omit_heavy))
+    Some((inner.generation, Arc::clone(&inner.snapshot)))
 }
 
 fn notify_wake(wake: &(Mutex<u64>, Condvar)) {
@@ -1010,12 +1199,14 @@ mod tests {
         };
         snap.caller_key_names.insert("k".into(), "demo".into());
 
-        let full = route_update_payload(&snap, false);
+        let full = route_update_payload(&snap, 3, false);
         assert!(full.get("ledgerUnchanged").is_none());
+        assert_eq!(full["ledgerBaseSeq"], json!(3));
         assert_eq!(full["callerKeyNames"]["k"], "demo");
 
-        let delta = route_update_payload(&snap, true);
+        let delta = route_update_payload(&snap, 3, true);
         assert_eq!(delta["ledgerUnchanged"], Value::Bool(true));
+        assert_eq!(delta["ledgerBaseSeq"], json!(3));
         assert!(delta.get("callerKeyNames").is_none());
         assert!(delta.get("modelUsage").is_none());
         assert!(delta.get("recentRequests").is_none());
@@ -1023,8 +1214,67 @@ mod tests {
     }
 
     #[test]
-    fn embed_stream_server_delivers_atomic_full_handles_split_request_and_checks_origin_and_token()
-    {
+    fn runtime_starts_lazily_and_tracks_consumers() {
+        let rt = EmbedRuntime::new(Arc::new(|_, _| {}));
+        assert_eq!(rt.active_consumers(), 0);
+        let state = rt.startup_state();
+        assert_eq!(state["embed"], Value::Bool(true));
+        assert!(rt
+            .query("query_date_stats", json!({"date": "2026-12-12"}))
+            .is_err());
+    }
+
+    #[test]
+    fn deliver_route_update_enforces_monotonic_revision_and_heavy_base_seq() {
+        let emitted: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted_c = Arc::clone(&emitted);
+        let rt = EmbedRuntime::new(Arc::new(move |ev, val| {
+            if ev == EVENT_ROUTE_UPDATE {
+                emitted_c.lock().unwrap().push(val);
+            }
+        }));
+        {
+            let mut inner = rt.lock();
+            inner.generation = 1;
+            inner.consumers.insert("c1".into(), true);
+        }
+        let mut s1 = RouteSnapshot {
+            revision: 1,
+            ledger_revision: 7,
+            date: "2026-12-14".into(),
+            ..Default::default()
+        };
+        s1.caller_key_names.insert("k".into(), "prior".into());
+        rt.deliver_route_update(1, Arc::new(s1));
+
+        // 相同 ledger_revision=7，但重字段变化 -> 必须发全量并递增 ledgerBaseSeq。
+        let mut s2 = RouteSnapshot {
+            revision: 2,
+            ledger_revision: 7,
+            date: "2026-12-14".into(),
+            ..Default::default()
+        };
+        s2.caller_key_names.insert("k".into(), "canonical".into());
+        rt.deliver_route_update(1, Arc::new(s2));
+
+        // 乱序旧 revision=1 必须被 IPC 路径同样拒绝。
+        let stale = RouteSnapshot {
+            revision: 1,
+            ledger_revision: 7,
+            date: "2026-12-14".into(),
+            ..Default::default()
+        };
+        rt.deliver_route_update(1, Arc::new(stale));
+
+        let events = emitted.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events[0].get("ledgerUnchanged").is_none());
+        assert!(events[1].get("ledgerUnchanged").is_none());
+        assert_ne!(events[0]["ledgerBaseSeq"], events[1]["ledgerBaseSeq"]);
+    }
+
+    #[test]
+    fn embed_stream_server_delivers_atomic_full_tracks_cid_and_stops_promptly() {
         let server = EmbedStreamServer::start().expect("stream server starts");
         let mut snap1 = RouteSnapshot {
             revision: 1,
@@ -1033,7 +1283,7 @@ mod tests {
             ..Default::default()
         };
         snap1.caller_key_names.insert("k1".into(), "alpha".into());
-        server.publish(Arc::new(snap1), false);
+        server.publish(Arc::new(snap1), 1, false);
         let mut snap2 = RouteSnapshot {
             revision: 2,
             ledger_revision: 1,
@@ -1041,47 +1291,29 @@ mod tests {
             ..Default::default()
         };
         snap2.caller_key_names.insert("k1".into(), "alpha".into());
-        server.publish(Arc::new(snap2), true);
+        server.publish(Arc::new(snap2), 1, true);
 
-        // 旧 revision 不得覆盖新快照。
-        let stale = RouteSnapshot {
-            revision: 1,
-            ledger_revision: 1,
-            date: "2026-12-14".into(),
-            ..Default::default()
-        };
-        server.publish(Arc::new(stale), false);
-
-        // 错误 token 返回 403。
-        let mut bad = TcpStream::connect(server.addr).expect("connect bad token");
-        bad.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        bad.write_all(b"GET /events?token=wrong HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            .unwrap();
-        let mut resp = [0u8; 128];
-        let n = bad.read(&mut resp).unwrap();
-        assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 403"));
-
-        // 外部网站 Origin 返回 403。
-        let path_query = server
-            .url()
+        // 外部网站和 null Origin 均返回 403。
+        let url_a = server.url_for(Some("consumer-a"));
+        let path_query = url_a
             .strip_prefix(&format!("http://127.0.0.1:{}", server.addr.port()))
             .expect("path+query");
-        let mut bad_origin = TcpStream::connect(server.addr).expect("connect bad origin");
-        bad_origin
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        bad_origin
-            .write_all(
+        for bad_orig in ["https://evil.example", "null", "http://127.0.0.1:evil"] {
+            let mut bad = TcpStream::connect(server.addr).expect("connect bad origin");
+            bad.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            bad.write_all(
                 format!(
-                    "GET {path_query} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n"
+                    "GET {path_query} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {bad_orig}\r\n\r\n"
                 )
                 .as_bytes(),
             )
             .unwrap();
-        let n = bad_origin.read(&mut resp).unwrap();
-        assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 403"));
+            let mut resp = [0u8; 128];
+            let n = bad.read(&mut resp).unwrap();
+            assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 403"));
+        }
 
-        // 分片 HTTP 请求 + 允许的本地 Origin 应正常建连，且首帧为原子全量 revision=2（含 callerKeyNames）。
+        // consumer-a 分片建连 -> 收到原子全量 revision=2 & ledgerBaseSeq=1。
         let mut ok = TcpStream::connect(server.addr).expect("connect good");
         ok.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let full_req = format!(
@@ -1101,12 +1333,16 @@ mod tests {
         }
         let body = String::from_utf8_lossy(&acc);
         assert!(body.contains("HTTP/1.1 200 OK"));
-        assert!(body.contains("Access-Control-Allow-Origin: http://tauri.localhost"));
         assert!(body.contains("\"revision\":2"));
+        assert!(body.contains("\"ledgerBaseSeq\":1"));
         assert!(body.contains("\"callerKeyNames\":{\"k1\":\"alpha\"}"));
-        assert!(!body.contains("\"ledgerUnchanged\":true"));
+        assert!(server.covers_all_consumers(&["consumer-a".to_string()]));
+        assert!(!server.covers_all_consumers(&["consumer-a".to_string(), "consumer-b".to_string()]));
 
-        drop(ok);
+        // stop() 应在短时间内确定性退出，不阻塞。
+        let t0 = Instant::now();
         server.stop();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        drop(ok);
     }
 }

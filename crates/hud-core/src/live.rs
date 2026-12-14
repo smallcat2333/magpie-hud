@@ -2747,8 +2747,8 @@ impl CliTitles {
                     *cached_mtime != dir_mtime || dir_mtime.is_none()
                 });
                 if needs_reindex {
-                    let mut entries_map = HashMap::new();
                     if let Ok(entries) = fs::read_dir(project) {
+                        let mut entries_map = HashMap::new();
                         for entry in entries.flatten() {
                             let name = entry.file_name();
                             let Some(name_str) = name.to_str() else {
@@ -2761,10 +2761,10 @@ impl CliTitles {
                                 entries_map.insert(id.to_owned(), entry.path());
                             }
                         }
+                        self.dir_index
+                            .insert(project.clone(), (dir_mtime, entries_map));
+                        index_changed = true;
                     }
-                    self.dir_index
-                        .insert(project.clone(), (dir_mtime, entries_map));
-                    index_changed = true;
                 }
             }
             if index_changed || self.session_paths.is_empty() {

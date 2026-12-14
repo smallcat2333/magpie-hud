@@ -1171,8 +1171,10 @@ struct TranscriptCursor {
 struct SourceWatcher {
     watcher: Option<RecommendedWatcher>,
     watched_root: Option<PathBuf>,
+    attempted_root: Option<PathBuf>,
     dirty: Arc<Mutex<HashSet<String>>>,
     rescan_needed: Arc<AtomicBool>,
+    watcher_broken: Arc<AtomicBool>,
     last_attempt: Option<Instant>,
     last_full_sweep: Option<Instant>,
 }
@@ -1182,8 +1184,10 @@ impl Default for SourceWatcher {
         Self {
             watcher: None,
             watched_root: None,
+            attempted_root: None,
             dirty: Arc::new(Mutex::new(HashSet::new())),
             rescan_needed: Arc::new(AtomicBool::new(false)),
+            watcher_broken: Arc::new(AtomicBool::new(false)),
             last_attempt: None,
             last_full_sweep: None,
         }
@@ -1194,15 +1198,26 @@ impl SourceWatcher {
     fn prepare(&mut self, source_dir: Option<&Path>) -> (bool, Vec<String>) {
         let brain = source_dir.map(|d| d.join("brain"));
         let exists = brain.as_deref().is_some_and(Path::is_dir);
+        if self.watcher_broken.swap(false, Ordering::AcqRel) {
+            self.watcher = None;
+            self.watched_root = None;
+            self.rescan_needed.store(true, Ordering::Release);
+        }
         if !exists {
             if self.watcher.is_some() {
                 self.watcher = None;
                 self.watched_root = None;
                 self.rescan_needed.store(true, Ordering::Release);
             }
-        } else if self.watched_root.as_deref() != brain.as_deref() {
+            if self.attempted_root.is_some() {
+                self.attempted_root = None;
+                self.last_attempt = None;
+            }
+        } else if self.attempted_root.as_deref() != brain.as_deref() {
+            // 仅在目标路径本身发生变化时重置重试节流，注册失败后保持 30s 退避不打穿。
             self.watcher = None;
             self.watched_root = None;
+            self.attempted_root = brain.clone();
             self.last_attempt = None;
         }
 
@@ -1217,6 +1232,7 @@ impl SourceWatcher {
                         root,
                         Arc::clone(&self.dirty),
                         Arc::clone(&self.rescan_needed),
+                        Arc::clone(&self.watcher_broken),
                     ) {
                         self.watcher = Some(w);
                         self.watched_root = Some(root.to_path_buf());
@@ -1253,6 +1269,7 @@ impl SourceWatcher {
         root: &Path,
         dirty: Arc<Mutex<HashSet<String>>>,
         rescan_needed: Arc<AtomicBool>,
+        watcher_broken: Arc<AtomicBool>,
     ) -> Option<RecommendedWatcher> {
         let watch_root = root.to_path_buf();
         let mut watcher = RecommendedWatcher::new(
@@ -1271,6 +1288,7 @@ impl SourceWatcher {
                 }
                 Err(_) => {
                     rescan_needed.store(true, Ordering::Release);
+                    watcher_broken.store(true, Ordering::Release);
                 }
             },
             notify::Config::default(),

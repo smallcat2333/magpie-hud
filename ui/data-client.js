@@ -27,9 +27,12 @@
   let es = null;
   let embedEs = null;
   let embedStreamUrl = '';
+  let embedConsumerCid = '';
   let embedReconnectTimer = 0;
   let embedReconnectDelay = 2000;
   let embedFullSyncInFlight = null;
+  let embedPendingTargetRev = -Infinity;
+  let embedLastAppliedRev = -Infinity;
   let streamWanted = false;
   let startupSettled = false;
   let loginTask = null;
@@ -58,33 +61,70 @@
     embedEs = null;
   }
 
-  function requestEmbedFullSync() {
+  function normalizeEmbedStreamUrl(rawUrl) {
+    if (typeof rawUrl !== 'string' || !rawUrl) return '';
+    try {
+      const parsed = new URL(rawUrl);
+      const cid = parsed.searchParams.get('cid');
+      if (cid) {
+        embedConsumerCid = cid;
+      } else if (embedConsumerCid) {
+        parsed.searchParams.set('cid', embedConsumerCid);
+        return parsed.toString();
+      }
+      return rawUrl;
+    } catch {
+      return rawUrl;
+    }
+  }
+
+  function requestEmbedFullSync(targetRev = -Infinity) {
+    if (Number.isFinite(targetRev) && targetRev > embedPendingTargetRev) {
+      embedPendingTargetRev = targetRev;
+    }
     if (!embed || suspended || embedFullSyncInFlight) return;
     embedFullSyncInFlight = embedRequest('startup')
       .then(raw => {
         const state = hydrateDesktopState(raw);
         noteDesktopState(state);
-        if (typeof state?.streamUrl === 'string' && state.streamUrl) {
-          if (embedStreamUrl !== state.streamUrl) {
-            embedStreamUrl = state.streamUrl;
+        const nextUrl = normalizeEmbedStreamUrl(state?.streamUrl);
+        if (nextUrl) {
+          if (embedStreamUrl !== nextUrl) {
+            embedStreamUrl = nextUrl;
             closeEmbedStream();
           }
           syncEmbedStream();
         }
-        if (state?.snapshot) emit('route-update', state.snapshot);
+        if (state?.snapshot) {
+          const rev = Number(state.snapshot.revision);
+          if (Number.isFinite(rev) && rev > embedLastAppliedRev) embedLastAppliedRev = rev;
+          emit('route-update', state.snapshot);
+        }
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!embedEs && !suspended) scheduleEmbedReconnect();
+      })
       .finally(() => {
         embedFullSyncInFlight = null;
+        if (!suspended && embedPendingTargetRev > embedLastAppliedRev) {
+          const nextTarget = embedPendingTargetRev;
+          embedPendingTargetRev = -Infinity;
+          requestEmbedFullSync(nextTarget);
+        } else {
+          embedPendingTargetRev = -Infinity;
+        }
       });
   }
 
   function deliverEmbedRouteUpdate(payload) {
     const hydrated = hydrateSnapshot(payload);
     if (!hydrated || hydrated.ledgerUnchanged === true) {
-      requestEmbedFullSync();
+      const targetRev = Number(payload?.revision);
+      requestEmbedFullSync(Number.isFinite(targetRev) ? targetRev : -Infinity);
       return;
     }
+    const rev = Number(hydrated.revision);
+    if (Number.isFinite(rev) && rev > embedLastAppliedRev) embedLastAppliedRev = rev;
     emit('route-update', hydrated);
   }
 
@@ -224,9 +264,12 @@
     const revMatches = snap.ledgerRevision == null
       || cachedLedgerFields?.ledgerRevision == null
       || snap.ledgerRevision === cachedLedgerFields.ledgerRevision;
+    const baseSeqMatches = snap.ledgerBaseSeq == null
+      || (cachedLedgerFields?.baseSeq != null && snap.ledgerBaseSeq === cachedLedgerFields.baseSeq);
     if (snap.ledgerUnchanged === true && cachedLedgerFields
         && (!snap.date || !cachedLedgerFields.date || snap.date === cachedLedgerFields.date)
-        && revMatches) {
+        && revMatches
+        && baseSeqMatches) {
       const hydrated = {
         ...snap,
         modelUsage: snap.modelUsage !== undefined ? snap.modelUsage : cachedLedgerFields.modelUsage,
@@ -241,6 +284,7 @@
       cachedLedgerFields = {
         date: snap.date || '',
         ledgerRevision: snap.ledgerRevision ?? null,
+        baseSeq: snap.ledgerBaseSeq ?? null,
         modelUsage: snap.modelUsage,
         recentRequests: snap.recentRequests,
         callerKeyNames: snap.callerKeyNames,
@@ -680,9 +724,14 @@
     if (embed) {
       const state = hydrateDesktopState(await embedRequest('startup'));
       noteDesktopState(state);
-      if (typeof state?.streamUrl === 'string' && state.streamUrl) {
-        embedStreamUrl = state.streamUrl;
+      const nextUrl = normalizeEmbedStreamUrl(state?.streamUrl);
+      if (nextUrl) {
+        embedStreamUrl = nextUrl;
         syncEmbedStream();
+      }
+      if (state?.snapshot) {
+        const rev = Number(state.snapshot.revision);
+        if (Number.isFinite(rev) && rev > embedLastAppliedRev) embedLastAppliedRev = rev;
       }
       return state;
     }

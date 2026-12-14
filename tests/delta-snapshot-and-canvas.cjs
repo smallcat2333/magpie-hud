@@ -237,9 +237,10 @@ async function testEmbedDeltaLedgerRevisionGuard() {
   const fullV1 = {
     date: '2026-12-14',
     revision: 1,
-    ledgerRevision: 1,
+    ledgerRevision: 7,
+    ledgerBaseSeq: 1,
     modelUsage: [{ model: 'm1', tokens: 100 }],
-    recentRequests: [{ id: 'r1' }],
+    recentRequests: [{ id: 'r1', session: 'prior' }],
     callerKeyNames: { k: 'v1' },
     modelPrices: {},
     sessions: [],
@@ -247,9 +248,10 @@ async function testEmbedDeltaLedgerRevisionGuard() {
   const fullV2 = {
     date: '2026-12-14',
     revision: 3,
-    ledgerRevision: 2,
+    ledgerRevision: 7,
+    ledgerBaseSeq: 2,
     modelUsage: [{ model: 'm2', tokens: 200 }],
-    recentRequests: [{ id: 'r2' }],
+    recentRequests: [{ id: 'r2', session: 'canonical' }],
     callerKeyNames: { k: 'v2' },
     modelPrices: {},
     sessions: [],
@@ -289,10 +291,10 @@ async function testEmbedDeltaLedgerRevisionGuard() {
   const updates = [];
   await data.listen('route-update', snap => updates.push(snap));
   const init = await data.startup();
-  assert.equal(init.snapshot.ledgerRevision, 1);
+  assert.equal(init.snapshot.ledgerBaseSeq, 1);
 
-  // 模拟 SSE 漏掉 ledgerRevision=2 的全量，IPC 推来 ledgerRevision=2 的增量：
-  // 必须拒绝将旧账本 v1 拼接到 rev=3，并自动触发 startup 全量补齐。
+  // 模拟同一 ledgerRevision=7 下因会话别名变化导致 ledgerBaseSeq 递增到 2，
+  // 漏掉 rev=2 全量后收到 rev=3/ledgerBaseSeq=2 增量：必须拒绝拼旧账本并触发全量补齐。
   messageHandler({
     source: parent,
     data: {
@@ -301,19 +303,20 @@ async function testEmbedDeltaLedgerRevisionGuard() {
       payload: {
         date: '2026-12-14',
         revision: 3,
-        ledgerRevision: 2,
+        ledgerRevision: 7,
+        ledgerBaseSeq: 2,
         ledgerUnchanged: true,
         sessions: [],
       },
     },
   });
-  assert.equal(updates.length, 0, 'mismatched ledgerRevision delta must not emit corrupted snapshot');
+  assert.equal(updates.length, 0, 'mismatched ledgerBaseSeq delta must not emit corrupted snapshot');
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(startupCalls, 2, 'mismatched delta must trigger full startup resync');
   assert.equal(updates.length, 1);
-  assert.equal(updates[0].ledgerRevision, 2);
-  assert.deepEqual(updates[0].modelUsage, fullV2.modelUsage);
+  assert.equal(updates[0].ledgerBaseSeq, 2);
+  assert.deepEqual(updates[0].recentRequests, fullV2.recentRequests);
 }
 
 async function testModelUsageMemoization() {
