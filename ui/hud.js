@@ -2013,7 +2013,8 @@
     // 模型统计来自完整当日账本（切历史日期时由 hud-stats-view 替换为所选日明细），不取截断后的会话卡片。
     const rawModelUsage = Array.isArray(snapshot.modelUsage) ? snapshot.modelUsage : [];
     const ledgerRev = Number(snapshot.ledgerRevision) || 0;
-    const nextModelRowsKey = `${ledgerRev}|${snapshot.date || ''}|${selectedAgent}|${session ? session.id : ''}|${rawModelUsage.length}`;
+    const baseSeq = snapshot.ledgerBaseSeq ?? '';
+    const nextModelRowsKey = `${ledgerRev}|${baseSeq}|${snapshot.date || ''}|${selectedAgent}|${session ? session.id : ''}|${rawModelUsage.length}`;
     let modelRows;
     if (nextModelRowsKey === cachedModelRowsKey && (ledgerRev > 0 || rawModelUsage === cachedModelRowsSource)) {
       modelRows = cachedModelRows;
@@ -2034,6 +2035,7 @@
       session: session ? session.id : null,
       sourceKey: selectedAgent === '*' ? null : selectedAgent,
       revision: snapshot.ledgerRevision || 0,
+      ledgerBaseSeq: snapshot.ledgerBaseSeq ?? 0,
       projectMonth: view => {
         if (selectedAgent === '*') return view;
         const values = new Map();
@@ -2557,7 +2559,7 @@
     if (snapshot && next.revision === snapshot.revision && snapshot.state === next.state) return;
     snapshot = next;
     window.HudData.noteToday(next.latestDate || next.date);
-    const ledgerRev = next.ledgerRevision ?? -1;
+    const ledgerRev = `${next.ledgerRevision ?? -1}|${next.ledgerBaseSeq ?? ''}`;
     if (ledgerRev !== lastRedactLedgerRev) {
       lastRedactLedgerRev = ledgerRev;
       for (const session of next.sessions || []) {

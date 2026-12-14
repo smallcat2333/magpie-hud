@@ -83,8 +83,15 @@
       embedPendingTargetRev = targetRev;
     }
     if (!embed || suspended || embedFullSyncInFlight) return;
+    // 消费当前待补齐目标，仅当请求进行期间又收到更高不匹配版本且本轮取得进展时才立即追补；
+    // 失败或服务端持续返回旧快照时改走指数退避，防止无退避 IPC 请求风暴。
+    const reqTarget = embedPendingTargetRev;
+    embedPendingTargetRev = -Infinity;
+    const prevApplied = embedLastAppliedRev;
+    let succeeded = false;
     embedFullSyncInFlight = embedRequest('startup')
       .then(raw => {
+        succeeded = true;
         const state = hydrateDesktopState(raw);
         noteDesktopState(state);
         const nextUrl = normalizeEmbedStreamUrl(state?.streamUrl);
@@ -97,21 +104,32 @@
         }
         if (state?.snapshot) {
           const rev = Number(state.snapshot.revision);
-          if (Number.isFinite(rev) && rev > embedLastAppliedRev) embedLastAppliedRev = rev;
+          if (Number.isFinite(rev) && rev > embedLastAppliedRev) {
+            embedLastAppliedRev = rev;
+            embedReconnectDelay = 2000;
+          }
           emit('route-update', state.snapshot);
         }
       })
       .catch(() => {
-        if (!embedEs && !suspended) scheduleEmbedReconnect();
+        succeeded = false;
       })
       .finally(() => {
         embedFullSyncInFlight = null;
-        if (!suspended && embedPendingTargetRev > embedLastAppliedRev) {
+        if (suspended) {
+          embedPendingTargetRev = -Infinity;
+          return;
+        }
+        const madeProgress = succeeded && embedLastAppliedRev > prevApplied;
+        const hasNewerArrived = embedPendingTargetRev > embedLastAppliedRev;
+        const stillBehind = Number.isFinite(reqTarget) && embedLastAppliedRev < reqTarget;
+        if (hasNewerArrived && madeProgress) {
           const nextTarget = embedPendingTargetRev;
           embedPendingTargetRev = -Infinity;
           requestEmbedFullSync(nextTarget);
-        } else {
+        } else if (!succeeded || stillBehind || hasNewerArrived || (embedStreamUrl && !embedEs)) {
           embedPendingTargetRev = -Infinity;
+          scheduleEmbedReconnect();
         }
       });
   }

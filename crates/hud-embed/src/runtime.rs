@@ -615,7 +615,7 @@ fn handle_sse_client(
 struct PublishState {
     generation: u64,
     last_revision: u64,
-    heavy_base_seq: u64,
+    last_base_seq: u64,
     last_emitted: Option<Arc<RouteSnapshot>>,
 }
 
@@ -670,7 +670,7 @@ impl EmbedRuntime {
             publish_state: Mutex::new(PublishState {
                 generation: 0,
                 last_revision: 0,
-                heavy_base_seq: 1,
+                last_base_seq: 0,
                 last_emitted: None,
             }),
             emit,
@@ -788,7 +788,9 @@ impl EmbedRuntime {
 
     /// 注销消费者；若已无活跃消费者则立即停止采集服务并释放资源。
     pub fn release(&self, consumer_id: &str) {
+        // 先持 publish_state 锁再推进 generation，确保在途旧 generation IPC 发布完成后再切换生命周期。
         let (service_to_stop, stream_to_stop, power_update, wake) = {
+            let _pub_guard = self.publish_state.lock().unwrap_or_else(|e| e.into_inner());
             let mut inner = self.lock();
             inner.consumers.remove(consumer_id);
             if inner.consumers.is_empty() {
@@ -837,6 +839,7 @@ impl EmbedRuntime {
     /// 宿主退出时强制停止采集服务。
     pub fn stop_all(&self) {
         let (service, stream, wake) = {
+            let _pub_guard = self.publish_state.lock().unwrap_or_else(|e| e.into_inner());
             let mut inner = self.lock();
             inner.consumers.clear();
             inner.stop.store(true, Ordering::Release);
@@ -899,7 +902,7 @@ impl EmbedRuntime {
         // 统一发布临界区：在锁内决定单调 revision、重字段基线序号 heavy_base_seq 以及全量/增量，
         // 避免 SSE 与 IPC 两条路径出现乱序或跨 generation 串发。
         let mut pub_state = self.publish_state.lock().unwrap_or_else(|e| e.into_inner());
-        let (stream, visible_cids) = {
+        let (stream, visible_cids, inner_base_seq) = {
             let inner = self.lock();
             if inner.generation != generation {
                 return;
@@ -909,11 +912,12 @@ impl EmbedRuntime {
                 .iter()
                 .filter_map(|(cid, &vis)| vis.then(|| cid.clone()))
                 .collect();
-            (inner.stream_server.clone(), cids)
+            (inner.stream_server.clone(), cids, inner.heavy_base_seq)
         };
         if pub_state.generation != generation {
             pub_state.generation = generation;
             pub_state.last_revision = 0;
+            pub_state.last_base_seq = 0;
             pub_state.last_emitted = None;
         }
         if pub_state.last_emitted.is_some() && snapshot.revision <= pub_state.last_revision {
@@ -923,10 +927,14 @@ impl EmbedRuntime {
             .last_emitted
             .as_deref()
             .is_some_and(|prev| heavy_ledger_unchanged(prev, &snapshot));
-        if !omit_heavy {
-            pub_state.heavy_base_seq = pub_state.heavy_base_seq.wrapping_add(1).max(1);
-        }
-        let base_seq = pub_state.heavy_base_seq;
+        let base_seq = if omit_heavy {
+            pub_state.last_base_seq.max(inner_base_seq).max(1)
+        } else {
+            inner_base_seq
+                .max(pub_state.last_base_seq.wrapping_add(1))
+                .max(1)
+        };
+        pub_state.last_base_seq = base_seq;
         pub_state.last_revision = snapshot.revision;
         pub_state.last_emitted = Some(Arc::clone(&snapshot));
         {
@@ -934,7 +942,9 @@ impl EmbedRuntime {
             if inner.generation != generation {
                 return;
             }
-            inner.heavy_base_seq = base_seq;
+            if inner.heavy_base_seq < base_seq {
+                inner.heavy_base_seq = base_seq;
+            }
         }
 
         if let Some(server) = stream.as_ref() {
@@ -1035,6 +1045,11 @@ impl EmbedRuntime {
                         snapshot.revision = inner.snapshot.revision + 1;
                         if inner.config_error.is_some() {
                             snapshot.error = inner.config_error.clone();
+                        }
+                        // 在更新 inner.snapshot 的同一临界区内原子同步 heavy_base_seq，
+                        // 确保任意时刻调用 startup_state() 都拿到快照与基线序号一致的整体。
+                        if !heavy_ledger_unchanged(&inner.snapshot, &snapshot) {
+                            inner.heavy_base_seq = inner.heavy_base_seq.wrapping_add(1).max(1);
                         }
                         inner.snapshot = Arc::new(snapshot);
                         let visible = inner.visible_flag.load(Ordering::Acquire);
