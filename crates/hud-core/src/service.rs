@@ -1687,6 +1687,7 @@ impl Service {
         let host = self.lock().magpie_host.clone();
         move || {
             let agent = http::client(Duration::from_secs(5));
+            let mut consecutive_errors: u32 = 0;
             while !power.is_stopped() {
                 if power.is_background() && !power.wait_until_active() {
                     break;
@@ -1697,6 +1698,7 @@ impl Service {
                     &format!("{base}/v1/magpie/usage?period=today"),
                     true,
                 );
+                let ok = usage.is_ok();
                 {
                     let mut core = shared.lock();
                     let changed = match usage {
@@ -1716,7 +1718,19 @@ impl Service {
                         core.refresh();
                     }
                 }
-                if !power.sleep_or_wake(Duration::from_secs(5).saturating_sub(started.elapsed())) {
+                let base_wait = if ok {
+                    consecutive_errors = 0;
+                    Duration::from_secs(5)
+                } else {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    match consecutive_errors {
+                        1 => Duration::from_secs(10),
+                        2 => Duration::from_secs(20),
+                        3 => Duration::from_secs(40),
+                        _ => Duration::from_secs(60),
+                    }
+                };
+                if !power.sleep_or_wake(base_wait.saturating_sub(started.elapsed())) {
                     break;
                 }
             }
@@ -1741,7 +1755,7 @@ impl Service {
                     let mut core = shared.lock();
                     let changed = match result {
                         Ok(activity) => {
-                            let changed = core.live.activity != activity
+                            let changed = !core.live.activity.semantically_eq(&activity)
                                 || core.live.error.is_some()
                                 || !core.health.concurrency.available;
                             core.live.activity = activity;
@@ -1766,7 +1780,7 @@ impl Service {
                         core.refresh();
                     }
                 }
-                if !power.sleep_or_wake(Duration::from_millis(500)) {
+                if !power.sleep_or_wake(Duration::from_secs(1)) {
                     break;
                 }
             }

@@ -25,6 +25,8 @@
   let serverNowKnown = false;
   let stale = false;
   let es = null;
+  let embedEs = null;
+  let embedStreamUrl = '';
   let streamWanted = false;
   let startupSettled = false;
   let loginTask = null;
@@ -39,11 +41,42 @@
   if (embed) document.documentElement.dataset.hudEmbed = '1';
   if (preview) document.documentElement.dataset.hudPreview = '1';
 
+  function closeEmbedStream() {
+    if (!embedEs) return;
+    embedEs.onerror = null;
+    embedEs.close();
+    embedEs = null;
+  }
+
+  function syncEmbedStream() {
+    if (!embed || !embedStreamUrl || typeof EventSource !== 'function') return;
+    if (suspended) {
+      closeEmbedStream();
+      return;
+    }
+    if (embedEs) return;
+    const stream = new EventSource(embedStreamUrl);
+    embedEs = stream;
+    stream.addEventListener('snapshot', event => {
+      if (embedEs !== stream) return;
+      let payload;
+      try { payload = JSON.parse(event.data); } catch { return; }
+      emit('route-update', hydrateSnapshot(payload));
+    });
+    stream.onerror = () => {
+      if (embedEs !== stream) return;
+      if (stream.readyState === EventSource.CLOSED) {
+        embedEs = null;
+      }
+    };
+  }
+
   function syncSuspended() {
     const next = docHidden || !shellVisible;
     document.documentElement.dataset.hudSuspended = next ? 'true' : 'false';
     if (next === suspended) return;
     suspended = next;
+    syncEmbedStream();
     const detail = { visible: !suspended, suspended };
     emit('hud-visibility', detail);
     if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
@@ -589,6 +622,10 @@
     if (embed) {
       const state = hydrateDesktopState(await embedRequest('startup'));
       noteDesktopState(state);
+      if (typeof state?.streamUrl === 'string' && state.streamUrl) {
+        embedStreamUrl = state.streamUrl;
+        syncEmbedStream();
+      }
       return state;
     }
     streamWanted = true;
@@ -680,6 +717,11 @@
     capabilities = null;
     cachedLedgerFields = null;
     await requireLogin();
+  }
+
+  if (embed && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', closeEmbedStream);
+    window.addEventListener('beforeunload', closeEmbedStream);
   }
 
   window.HudData = {

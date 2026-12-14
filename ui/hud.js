@@ -230,7 +230,7 @@
       paintFlowLayers(now);
       return;
     }
-    if (now - lastFlowPaint >= 33) {
+    if (now - lastFlowPaint >= 50) {
       paintFlowLayers(now);
     }
     flowFrame = requestAnimationFrame(tickFlowLoop);
@@ -2531,6 +2531,27 @@
     selector.value = sessions.some(session => session.id === previous) ? previous : '*';
   }
 
+  let pendingRenderRaf = 0;
+  let pendingRenderAnimate = false;
+
+  function scheduleAcceptRender(animate) {
+    if (animate) pendingRenderAnimate = true;
+    if (pendingRenderRaf) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      const doAnim = pendingRenderAnimate;
+      pendingRenderAnimate = false;
+      render(doAnim);
+      return;
+    }
+    pendingRenderRaf = requestAnimationFrame(() => {
+      pendingRenderRaf = 0;
+      const doAnim = pendingRenderAnimate;
+      pendingRenderAnimate = false;
+      if (!isSuspended()) render(doAnim);
+      else renderDirty = true;
+    });
+  }
+
   function acceptSnapshot(next, animate) {
     if (snapshot && next.revision < snapshot.revision) return;
     if (snapshot && next.revision === snapshot.revision && snapshot.state === next.state) return;
@@ -2558,7 +2579,7 @@
     updateChildPresence(next);
     updateSessionOrder(next);
     updateSelector(sessionsForView());
-    render(animate);
+    scheduleAcceptRender(animate);
   }
 
   function startClockTimer() {
@@ -2580,6 +2601,10 @@
   function pauseRenderWork() {
     stopClockTimer();
     stopFlowLoop();
+    if (pendingRenderRaf) {
+      cancelAnimationFrame(pendingRenderRaf);
+      pendingRenderRaf = 0;
+    }
     cancelAnimationFrame(frame);
     frame = 0;
     cancelAnimationFrame(motionFrame);

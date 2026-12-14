@@ -210,6 +210,18 @@ pub struct Activity {
     pub active: Vec<Active>,
 }
 
+impl Activity {
+    /// 忽略持续递增的 `ms` 耗时字段比较活跃请求集合，避免前端已有本地计时器时每 500ms 触发全量快照重算。
+    pub fn semantically_eq(&self, other: &Self) -> bool {
+        self.active.len() == other.active.len()
+            && self
+                .active
+                .iter()
+                .zip(other.active.iter())
+                .all(|(a, b)| a.semantically_eq(b))
+    }
+}
+
 #[derive(Default, Deserialize, PartialEq)]
 pub struct Active {
     pub id: i64,
@@ -230,6 +242,20 @@ pub struct Active {
     pub phase: String,
     #[serde(default)]
     pub route: i64,
+}
+
+impl Active {
+    fn semantically_eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.session == other.session
+            && self.agent == other.agent
+            && self.source == other.source
+            && self.model == other.model
+            && self.provider == other.provider
+            && self.started == other.started
+            && self.phase == other.phase
+            && self.route == other.route
+    }
 }
 
 // Optional metadata from a client must not invalidate the whole trace/activity batch.
