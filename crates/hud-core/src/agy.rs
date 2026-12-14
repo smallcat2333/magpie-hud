@@ -2,6 +2,7 @@
 //! 只读取 `transcript.jsonl` 中的元数据和 Token 计数，不读取或保存聊天正文。
 
 use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 #[cfg(feature = "agy-sqlite")]
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 pub const AGENT_DESKTOP: &str = "Antigravity Desktop";
@@ -22,7 +24,8 @@ const MAX_DURATION_MS: i64 = 600_000;
 const MIN_DURATION_MS: i64 = 1_000;
 const RUNNING_STALE_SECS: i64 = 30 * 60;
 const ACTIVE_SCAN_WINDOW_SECS: i64 = 10 * 60;
-const FULL_SWEEP_INTERVAL_SECS: u64 = 60;
+const FULL_SWEEP_INTERVAL_SECS: u64 = 30 * 60;
+const FULL_SWEEP_FALLBACK_SECS: u64 = 5 * 60;
 const CURSOR_CACHE_VERSION: u32 = 1;
 #[cfg(feature = "agy-sqlite")]
 const DB_FULL_SYNC_INTERVAL_SECS: u64 = 5 * 60;
@@ -1161,6 +1164,95 @@ struct TranscriptCursor {
     current_turn_start_ms: Option<i64>,
 }
 
+struct BrainWatcher {
+    _watcher: RecommendedWatcher,
+    desktop_dirty: Arc<Mutex<HashSet<String>>>,
+    cli_dirty: Arc<Mutex<HashSet<String>>>,
+}
+
+impl BrainWatcher {
+    fn start(desktop_dir: Option<&Path>, cli_dir: Option<&Path>) -> Option<Self> {
+        let desktop_brain = desktop_dir.map(|d| d.join("brain")).filter(|p| p.is_dir());
+        let cli_brain = cli_dir.map(|d| d.join("brain")).filter(|p| p.is_dir());
+        if desktop_brain.is_none() && cli_brain.is_none() {
+            return None;
+        }
+        let desktop_dirty = Arc::new(Mutex::new(HashSet::new()));
+        let cli_dirty = Arc::new(Mutex::new(HashSet::new()));
+        let d_root = desktop_brain.clone();
+        let c_root = cli_brain.clone();
+        let d_set = Arc::clone(&desktop_dirty);
+        let c_set = Arc::clone(&cli_dirty);
+        let mut watcher = RecommendedWatcher::new(
+            move |res: notify::Result<notify::Event>| {
+                let Ok(event) = res else { return };
+                for path in event.paths {
+                    if let Some(root) = d_root.as_deref() {
+                        if let Some(cid) = extract_brain_cid(root, &path) {
+                            if let Ok(mut g) = d_set.lock() {
+                                g.insert(cid);
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(root) = c_root.as_deref() {
+                        if let Some(cid) = extract_brain_cid(root, &path) {
+                            if let Ok(mut g) = c_set.lock() {
+                                g.insert(cid);
+                            }
+                        }
+                    }
+                }
+            },
+            notify::Config::default(),
+        )
+        .ok()?;
+        let mut watched_any = false;
+        if let Some(root) = desktop_brain.as_deref() {
+            if watcher.watch(root, RecursiveMode::Recursive).is_ok() {
+                watched_any = true;
+            }
+        }
+        if let Some(root) = cli_brain.as_deref() {
+            if watcher.watch(root, RecursiveMode::Recursive).is_ok() {
+                watched_any = true;
+            }
+        }
+        if !watched_any {
+            return None;
+        }
+        Some(Self {
+            _watcher: watcher,
+            desktop_dirty,
+            cli_dirty,
+        })
+    }
+
+    fn take_dirty(&self) -> (Vec<String>, Vec<String>) {
+        let d = self
+            .desktop_dirty
+            .lock()
+            .map(|mut g| g.drain().collect())
+            .unwrap_or_default();
+        let c = self
+            .cli_dirty
+            .lock()
+            .map(|mut g| g.drain().collect())
+            .unwrap_or_default();
+        (d, c)
+    }
+}
+
+fn extract_brain_cid(brain_root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(brain_root).ok()?;
+    let first = rel.components().next()?;
+    let cid = first.as_os_str().to_str()?;
+    if cid.is_empty() || cid.starts_with('.') {
+        return None;
+    }
+    Some(cid.to_string())
+}
+
 /// 增量读取 Desktop / CLI 的 `transcript.jsonl` 和 `conversation_summaries.db`，
 /// 将纯元数据事件追加到 `agy_usage_path`（不含聊天正文）。
 pub struct AgyCollector {
@@ -1174,6 +1266,8 @@ pub struct AgyCollector {
     merged_child_labels: HashMap<String, String>,
     last_running: Vec<AgyRunningSession>,
     last_full_sweep: Option<std::time::Instant>,
+    brain_watcher: Option<BrainWatcher>,
+    watcher_attempted: bool,
     files: HashMap<PathBuf, TranscriptCursor>,
     seen: HashSet<String>,
     latest_models: HashMap<String, (String, String)>,
@@ -1194,6 +1288,8 @@ impl AgyCollector {
             merged_child_labels: HashMap::new(),
             last_running: Vec::new(),
             last_full_sweep: None,
+            brain_watcher: None,
+            watcher_attempted: false,
             files: HashMap::new(),
             seen: HashSet::new(),
             latest_models: HashMap::new(),
@@ -1452,35 +1548,79 @@ impl AgyCollector {
         });
         let db_changed = desktop_changed || cli_changed;
 
+        let mut maps_changed = false;
         if db_changed {
-            self.merged_parents = self.desktop_db.parents.clone();
+            let mut next_parents = self.desktop_db.parents.clone();
             for (k, v) in &self.cli_db.parents {
-                self.merged_parents
+                next_parents
                     .entry(k.clone())
                     .or_insert_with(|| v.clone());
             }
-            self.merged_titles = self.cli_db.titles.clone();
-            self.merged_titles.extend(self.desktop_db.titles.clone());
-            self.merged_child_labels = self.cli_db.child_labels.clone();
-            self.merged_child_labels
-                .extend(self.desktop_db.child_labels.clone());
+            let mut next_titles = self.cli_db.titles.clone();
+            next_titles.extend(self.desktop_db.titles.clone());
+            let mut next_child_labels = self.cli_db.child_labels.clone();
+            next_child_labels.extend(self.desktop_db.child_labels.clone());
+            if next_parents != self.merged_parents
+                || next_titles != self.merged_titles
+                || next_child_labels != self.merged_child_labels
+            {
+                self.merged_parents = next_parents;
+                self.merged_titles = next_titles;
+                self.merged_child_labels = next_child_labels;
+                maps_changed = true;
+            }
         }
 
+        if !self.watcher_attempted {
+            self.watcher_attempted = true;
+            self.brain_watcher = BrainWatcher::start(
+                self.config.desktop_dir.as_deref(),
+                self.config.cli_dir.as_deref(),
+            );
+        }
+        let (dirty_desktop, dirty_cli) = self
+            .brain_watcher
+            .as_ref()
+            .map(BrainWatcher::take_dirty)
+            .unwrap_or_default();
+        let sweep_interval = if self.brain_watcher.is_some() {
+            FULL_SWEEP_INTERVAL_SECS
+        } else {
+            FULL_SWEEP_FALLBACK_SECS
+        };
         let do_full_sweep = self
             .last_full_sweep
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(FULL_SWEEP_INTERVAL_SECS));
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(sweep_interval));
         let active_cutoff_ms = now.timestamp_millis() - ACTIVE_SCAN_WINDOW_SECS * 1000;
 
         let mut new_lines = Vec::<String>::new();
         let desktop_active: Option<Vec<String>> = if do_full_sweep {
             None
         } else {
-            Some(collect_active_cids(&self.desktop_db, active_cutoff_ms))
+            let mut cids = collect_active_cids(&self.desktop_db, active_cutoff_ms);
+            if !dirty_desktop.is_empty() {
+                let mut seen_cids: HashSet<String> = cids.iter().cloned().collect();
+                for cid in dirty_desktop {
+                    if seen_cids.insert(cid.clone()) {
+                        cids.push(cid);
+                    }
+                }
+            }
+            Some(cids)
         };
         let cli_active: Option<Vec<String>> = if do_full_sweep {
             None
         } else {
-            Some(collect_active_cids(&self.cli_db, active_cutoff_ms))
+            let mut cids = collect_active_cids(&self.cli_db, active_cutoff_ms);
+            if !dirty_cli.is_empty() {
+                let mut seen_cids: HashSet<String> = cids.iter().cloned().collect();
+                for cid in dirty_cli {
+                    if seen_cids.insert(cid.clone()) {
+                        cids.push(cid);
+                    }
+                }
+            }
+            Some(cids)
         };
         let parents = self.merged_parents.clone();
         let mut cursors_changed = false;
@@ -1570,7 +1710,7 @@ impl AgyCollector {
         }
 
         let running_changed = running != self.last_running;
-        let metadata_changed = db_changed || running_changed;
+        let metadata_changed = maps_changed || running_changed;
         if running_changed {
             self.last_running = running.clone();
         }

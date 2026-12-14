@@ -2682,6 +2682,10 @@ pub struct CliTitles {
     files: HashMap<PathBuf, CliTitleCursor>,
     /// 按项目目录缓存 mtime -> (session_id -> jsonl 路径)，避免每次做 projects × sessions 笛卡尔积 stat。
     dir_index: HashMap<PathBuf, (Option<std::time::SystemTime>, HashMap<String, PathBuf>)>,
+    /// 扁平化 `session_id -> jsonl 路径` 反向索引，命中时完全跳过 1000+ 项目目录的 stat 遍历。
+    session_paths: HashMap<String, PathBuf>,
+    last_root: Option<PathBuf>,
+    last_dir_refresh: Option<std::time::Instant>,
     pending_catchup: bool,
 }
 
@@ -2700,88 +2704,116 @@ impl CliTitles {
     pub fn scan_root(&mut self, root: &Path, wanted: &HashSet<String>) -> HashMap<String, String> {
         // 单轮最多扫描 16MB，避免启动瞬间同时读完数百 MB Claude 会话日志打满 CPU/磁盘。
         const SCAN_BUDGET: u64 = 16 * 1024 * 1024;
+        const DIR_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
         let mut budget = SCAN_BUDGET;
         let mut pending = false;
         let mut found = HashSet::new();
         let mut result = HashMap::new();
-        let project_dirs = directories(root);
-        let project_set: HashSet<PathBuf> = project_dirs.iter().cloned().collect();
-        self.dir_index.retain(|dir, _| project_set.contains(dir));
-        for project in &project_dirs {
-            let dir_mtime = fs::metadata(project).ok().and_then(|m| m.modified().ok());
-            let needs_reindex = self
-                .dir_index
-                .get(project)
-                .is_none_or(|(cached_mtime, _)| *cached_mtime != dir_mtime || dir_mtime.is_none());
-            if needs_reindex {
-                let mut entries_map = HashMap::new();
-                if let Ok(entries) = fs::read_dir(project) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name();
-                        let Some(name_str) = name.to_str() else {
-                            continue;
-                        };
-                        let Some(id) = name_str.strip_suffix(".jsonl") else {
-                            continue;
-                        };
-                        if safe_session_id(id) {
-                            entries_map.insert(id.to_owned(), entry.path());
-                        }
-                    }
-                }
-                self.dir_index
-                    .insert(project.clone(), (dir_mtime, entries_map));
+        let root_changed = self.last_root.as_deref() != Some(root);
+        let any_missing = wanted
+            .iter()
+            .filter(|id| safe_session_id(id))
+            .any(|id| !self.session_paths.contains_key(id.as_str()));
+        let dir_refresh_due = root_changed
+            || any_missing
+            || self
+                .last_dir_refresh
+                .is_none_or(|t| t.elapsed() >= DIR_REFRESH_INTERVAL);
+        if dir_refresh_due {
+            if root_changed {
+                self.dir_index.clear();
+                self.session_paths.clear();
+                self.last_root = Some(root.to_path_buf());
             }
-        }
-        for project in &project_dirs {
-            let Some((_, entries_map)) = self.dir_index.get(project) else {
-                continue;
-            };
-            for id in wanted.iter().filter(|id| safe_session_id(id)) {
-                let Some(path) = entries_map.get(id.as_str()) else {
-                    continue;
-                };
-                let Ok(meta) = fs::metadata(path) else {
-                    continue;
-                };
-                if !meta.is_file() {
-                    continue;
-                }
-                found.insert(path.clone());
-                let cursor = self.files.entry(path.clone()).or_default();
-                let modified = meta.modified().ok();
-                let file_len = meta.len();
-                let needs_read =
-                    cursor.incomplete_scan || cursor.modified != modified || cursor.len != file_len;
-                if needs_read {
-                    if file_len < cursor.offset
-                        || (!cursor.incomplete_scan
-                            && cursor.modified != modified
-                            && file_len <= cursor.len)
-                    {
-                        *cursor = CliTitleCursor::default();
-                    }
-                    if budget > 0 {
-                        if let Ok((read_bytes, finished)) =
-                            read_cli_titles(path, id, cursor, budget)
-                        {
-                            budget = budget.saturating_sub(read_bytes);
-                            cursor.incomplete_scan = !finished;
-                            if finished {
-                                cursor.modified = modified;
-                                cursor.len = file_len;
-                            } else {
-                                pending = true;
+            let project_dirs = directories(root);
+            let project_set: HashSet<PathBuf> = project_dirs.iter().cloned().collect();
+            let prev_len = self.dir_index.len();
+            self.dir_index.retain(|dir, _| project_set.contains(dir));
+            let mut index_changed = self.dir_index.len() != prev_len;
+            for project in &project_dirs {
+                let dir_mtime = fs::metadata(project).ok().and_then(|m| m.modified().ok());
+                let needs_reindex = self
+                    .dir_index
+                    .get(project)
+                    .is_none_or(|(cached_mtime, _)| *cached_mtime != dir_mtime || dir_mtime.is_none());
+                if needs_reindex {
+                    let mut entries_map = HashMap::new();
+                    if let Ok(entries) = fs::read_dir(project) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            let Some(name_str) = name.to_str() else {
+                                continue;
+                            };
+                            let Some(id) = name_str.strip_suffix(".jsonl") else {
+                                continue;
+                            };
+                            if safe_session_id(id) {
+                                entries_map.insert(id.to_owned(), entry.path());
                             }
                         }
-                    } else {
-                        cursor.incomplete_scan = true;
-                        pending = true;
+                    }
+                    self.dir_index
+                        .insert(project.clone(), (dir_mtime, entries_map));
+                    index_changed = true;
+                }
+            }
+            if index_changed || self.session_paths.is_empty() {
+                self.session_paths.clear();
+                for (_, entries_map) in self.dir_index.values() {
+                    for (id, path) in entries_map {
+                        self.session_paths
+                            .entry(id.clone())
+                            .or_insert_with(|| path.clone());
                     }
                 }
-                if let Some(title) = &cursor.title {
-                    add_title(&mut result, id, title, 0);
+            }
+            self.last_dir_refresh = Some(std::time::Instant::now());
+        }
+        for id in wanted.iter().filter(|id| safe_session_id(id)) {
+            let Some(path) = self.session_paths.get(id.as_str()).cloned() else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(&path) else {
+                self.session_paths.remove(id.as_str());
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            found.insert(path.clone());
+            let cursor = self.files.entry(path.clone()).or_default();
+            let modified = meta.modified().ok();
+            let file_len = meta.len();
+            let needs_read =
+                cursor.incomplete_scan || cursor.modified != modified || cursor.len != file_len;
+            if needs_read {
+                if file_len < cursor.offset
+                    || (!cursor.incomplete_scan
+                        && cursor.modified != modified
+                        && file_len <= cursor.len)
+                {
+                    *cursor = CliTitleCursor::default();
                 }
+                if budget > 0 {
+                    if let Ok((read_bytes, finished)) =
+                        read_cli_titles(&path, id, cursor, budget)
+                    {
+                        budget = budget.saturating_sub(read_bytes);
+                        cursor.incomplete_scan = !finished;
+                        if finished {
+                            cursor.modified = modified;
+                            cursor.len = file_len;
+                        } else {
+                            pending = true;
+                        }
+                    }
+                } else {
+                    cursor.incomplete_scan = true;
+                    pending = true;
+                }
+            }
+            if let Some(title) = &cursor.title {
+                add_title(&mut result, id, title, 0);
             }
         }
         self.files.retain(|path, _| found.contains(path));
