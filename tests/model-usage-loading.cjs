@@ -6,7 +6,7 @@ const vm = require('node:vm');
 
 function panel(options = {}) {
   class Element {
-    constructor() { this.children = []; this.hidden = false; this.dataset = {}; this.style = {}; this.handlers = {}; this.clientWidth = 220; this.clientHeight = 120; this.offsetWidth = 312; this.offsetHeight = 200; this.isConnected = true; this.attrs = {}; this.classList = { add() {}, remove() {} }; }
+    constructor() { this.children = []; this.hidden = false; this.dataset = {}; this.style = {}; this.handlers = {}; this.clientWidth = 220; this.clientHeight = 120; this.offsetWidth = 312; this.offsetHeight = 200; this.scrollTop = 0; this.isConnected = true; this.attrs = {}; this.classList = { add() {}, remove() {} }; }
     append(...children) {
       for (const child of children) child.parent = this;
       this.children.push(...children);
@@ -276,13 +276,13 @@ const modelColors = app => Object.fromEntries(app.elements.get('model-usage-plot
   const unconfiguredTip = collectText(hover.elements.get('model-usage-tooltip'));
   assert.match(unconfiguredTip, /定价\/1M\s+未配置/, '无定价配置的模型应显示未配置');
 
-  // Token 模式下应展示模型小图标；TPS 和单任务耗时页签应以水平柱状图渲染，按高度自动定 Top N 并把剩余合并为均值「其他」。
+  // Token 模式下应展示模型小图标；TPS 和单任务耗时页签应以水平柱状图展示全部满阈值模型（不合并为「其他」），超出高度通过滚动查看。
   const neonIcons = findAll(neonCell, el => el.className === 'model-usage-icon');
   assert.equal(neonIcons.length, 1, 'Token 面积块应展示模型小图标');
   assert.equal(neonIcons[0].src, 'icons/gemini-color.svg');
 
   const barsApp = panel();
-  // clientHeight = 100px => (100 + 5) / (27 + 5) = 3 行 => Top 2 + 「其他」
+  // 即使容器高度仅 100px，也应独立展示全部 4 个满 5 任务的模型并支持滚动，不再合并为「其他」。
   // 只有 taskCount >= 5 的模型才进入 TPS / 耗时统计；样本采用箱线图 Q1–Q3 均值剔除两端异常点。
   barsApp.elements.get('model-usage-plot').clientHeight = 100;
   barsApp.update(1, null, {}, [
@@ -306,7 +306,7 @@ const modelColors = app => Object.fromEntries(app.elements.get('model-usage-plot
       speedTpsX10: [50, 350, 400, 450, 3000], taskCount: 5, taskDurationMs: 50_000, taskDurationSamples: 5, taskModelMs: 25_000, taskModelRawMs: 37_500,
       taskDurations: [1_000, 8_000, 10_000, 12_000, 180_000], taskModelDurations: [500, 4_000, 5_000, 6_000, 70_000],
       taskModelRawDurations: [500, 6_000, 7_500, 9_000, 105_000] },
-    // below-threshold: 仅 4 个任务（即使极快 500 TPS / 2s），不得进入 TPS 或耗时排行，也不得并入「其他」
+    // below-threshold: 仅 4 个任务（即使极快 500 TPS / 2s），不得进入 TPS 或耗时排行
     { model: 'below-threshold', effort: 'high', requests: 4, tokens: 40_000, outputTokens: 20_000, generationMs: 40_000, speedSamples: 4,
       speedTpsX10: [5000, 5000, 5000, 5000], taskCount: 4, taskDurationMs: 8_000, taskDurationSamples: 4, taskModelMs: 4_000,
       taskDurations: [2_000, 2_000, 2_000, 2_000], taskModelDurations: [1_000, 1_000, 1_000, 1_000] },
@@ -316,32 +316,40 @@ const modelColors = app => Object.fromEntries(app.elements.get('model-usage-plot
   await flush();
   const speedPlot = barsApp.elements.get('model-usage-plot');
   assert.equal(speedPlot.dataset.chart, 'bars', 'TPS 模式应使用水平柱状图');
-  assert.equal(speedPlot.children.length, 3, '100px 高度应自动截取 Top 2 + 其他 = 3 行，且不足 5 个任务的模型不入榜');
-  assert.deepEqual(speedPlot.children.map(r => r.dataset.model), ['gemini-4-neon', 'claude-fable-5-2', '其他']);
+  assert.equal(speedPlot.children.length, 4, 'TPS 模式应独立展示全部满 5 个任务的模型，不合并「其他」');
+  assert.deepEqual(speedPlot.children.map(r => r.dataset.model), ['gemini-4-neon', 'claude-fable-5-2', 'gpt-6.2-sol', 'custom-small']);
   const speedFirstIcons = findAll(speedPlot.children[0], el => el.className === 'model-usage-icon');
   assert.equal(speedFirstIcons[0].src, 'icons/gemini-color.svg', 'TPS 柱条最前面应展示模型小图标');
   assert.match(collectText(speedPlot.children[0]), /200\.0.*400ms/, 'neon 的 Q1-Q3 均值应同时展示 200.0 TPS 与 400ms TTFT');
   const speedDualTracks = findAll(speedPlot.children[0], el => el.className === 'model-usage-bar-track');
   assert.equal(speedDualTracks.length, 2, 'TPS 页签每行应渲染双条轨道（TPS + TTFT）');
   assert.deepEqual(speedDualTracks.map(el => el.dataset.metric), ['tps', 'ttft']);
-  // 剩余两项合并样本 [50,100,350,400,450,550,600,650,3000,4000] => Q1=362.5, Q3=637.5 => 保留 [400,450,550,600] => 50.0 TPS
-  assert.match(collectText(speedPlot.children[2]), /50\.0/, '「其他」应展示其余满 5 任务模型的 Q1-Q3 均值 TPS');
+  assert.match(collectText(speedPlot.children[2]), /60\.0/, '第 3 个模型 gpt-6.2-sol 应单独展示 60.0 TPS');
+  assert.match(collectText(speedPlot.children[3]), /40\.0/, '第 4 个模型 custom-small 应单独展示 40.0 TPS');
 
   const barsTooltip = barsApp.elements.get('model-usage-tooltip');
   speedPlot.children[0].handlers.pointerenter();
   assert.equal(findAll(barsTooltip, el => el.className === 'mt-boxplot').length, 1, '非耗时页签有单任务样本时也应同步展示箱线图');
+  // 锚点滚出可视区时应自动关闭悬浮卡；切换页签时应复位滚动条。
+  speedPlot.scrollTop = 48;
+  speedPlot.getBoundingClientRect = () => ({ top: 100, bottom: 200, left: 0, right: 220, width: 220, height: 100 });
+  speedPlot.children[0].getBoundingClientRect = () => ({ top: 40, bottom: 69, left: 0, right: 220, width: 220, height: 29 });
+  speedPlot.handlers.scroll();
+  assert.equal(barsTooltip.hidden, true, '悬停行滚出可视区后应关闭悬浮卡');
   barsApp.clickTaskTime();
   await flush();
+  assert.equal(speedPlot.scrollTop, 0, '切换到耗时页签时应复位滚动位置');
   assert.equal(speedPlot.dataset.chart, 'bars', '单任务耗时模式应使用水平柱状图');
-  assert.equal(speedPlot.children.length, 3, '单任务耗时同样按高度自动定 Top N + 其他，且不足 5 个任务的模型不入榜');
-  // 耗时越短越优（升序）：custom-small 10.0s、gpt-6.2-sol 30.0s；其余 claude + neon 合并后 Q1-Q3 保留 [40s,45s,50s,60s] => 48.8s
-  assert.deepEqual(speedPlot.children.map(r => r.dataset.model), ['custom-small', 'gpt-6.2-sol', '其他']);
+  assert.equal(speedPlot.children.length, 4, '单任务耗时应独立展示全部满 5 个任务的模型，不合并「其他」');
+  // 耗时越短越优（升序）：custom-small 10.0s、gpt-6.2-sol 30.0s、claude-fable-5-2 40.0s、gemini-4-neon 60.0s
+  assert.deepEqual(speedPlot.children.map(r => r.dataset.model), ['custom-small', 'gpt-6.2-sol', 'claude-fable-5-2', 'gemini-4-neon']);
   assert.match(collectText(speedPlot.children[0]), /10\.0s/, 'custom-small 应剔除 1s/180s 异常点得到 Q1-Q3 均值 10.0s');
   const taskSegs = findAll(speedPlot.children[0], el => el.className === 'model-usage-bar-seg');
   assert.deepEqual(taskSegs.map(el => el.dataset.seg), ['model', 'wait'], '耗时柱条应拆分为模型净耗时与工具/等待双色段');
   assert.equal(taskSegs[0].style.width, '50.0%');
   assert.equal(taskSegs[1].style.width, '50.0%');
-  assert.match(collectText(speedPlot.children[2]), /48\.8s/, '「其他」应展示其余较慢模型的单任务 Q1-Q3 耗时');
+  assert.match(collectText(speedPlot.children[2]), /40\.0s/, 'claude-fable-5-2 应单独展示 40.0s');
+  assert.match(collectText(speedPlot.children[3]), /1m00s/, 'gemini-4-neon 应单独展示 1m00s');
   speedPlot.children[0].handlers.pointerenter();
   const taskTip = collectText(barsApp.elements.get('model-usage-tooltip'));
   assert.match(taskTip, /单任务均值\s+5 个任务 · 均 2\.0 轮/, '悬浮卡应展示单任务均值区块、任务数与均轮次');
@@ -353,11 +361,14 @@ const modelColors = app => Object.fromEntries(app.elements.get('model-usage-plot
   assert.match(taskTip, /工具\/等待 5\.0s \(50%\) 最短 1\.0s 最长 3m00s P25 8\.0s 盒内均耗时 10\.0s P75 12\.0s 定价\/1M/);
   const [meanTick] = findAll(barsTooltip, el => el.className === 'mt-box-mean');
   assert.equal(meanTick.style.left, '5.03%', '均值标记应按完整样本范围定位');
-  speedPlot.children[2].handlers.pointerenter();
-  assert.match(collectText(barsTooltip), /最短 1\.0s 最长 10m00s .*盒内均耗时 48\.8s/, '其他模型使用合并后的样本分布');
+  speedPlot.children[3].handlers.pointerenter();
+  assert.match(collectText(barsTooltip), /最短 1\.0s 最长 10m00s .*盒内均耗时 1m00s/, '底部模型应展示各自独立的样本分布');
+  // 同一模式下列表重排刷新时保留当前滚动位置。
+  speedPlot.scrollTop = 36;
   barsApp.update(2, null, {}, [
     { model: 'summary-only', tokens: 1000, taskCount: 5, taskDurationSamples: 5, taskDurationMs: 50_000 },
   ]);
+  assert.equal(speedPlot.scrollTop, 36, '同一柱状图模式下刷新重绘应保留滚动位置');
   speedPlot.children[0].handlers.pointerenter();
   assert.equal(findAll(barsTooltip, el => el.className === 'mt-boxplot').length, 0, '只有汇总值时不显示分布');
 

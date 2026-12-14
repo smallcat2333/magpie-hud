@@ -362,23 +362,16 @@
       combined.push(smallest.item);
     }
   }
-  const BAR_ROW_HEIGHT = 29;
-  const BAR_ROW_GAP = 4;
   const compareModels = (a, b) => (mode === 'taskTime' ? measure(a) - measure(b) : measure(b) - measure(a)) || a.name.localeCompare(b.name);
-  function layoutBars(models, height) {
+  function layoutBars(models) {
     const ordered = models.filter(item => meetsStatThreshold(item) && measure(item) > 0)
       .sort(compareModels);
     if (!ordered.length) return [];
-    const effectiveHeight = height > 0 ? height : 153;
-    const maxRows = Math.max(2, Math.floor((effectiveHeight + BAR_ROW_GAP) / (BAR_ROW_HEIGHT + BAR_ROW_GAP)));
-    const displayed = ordered.length > maxRows
-      ? [...ordered.slice(0, maxRows - 1), sumModels(ordered.slice(maxRows - 1))]
-      : ordered;
-    const maxVal = displayed.reduce((best, item) => Math.max(best, measure(item)), 0);
+    const maxVal = ordered.reduce((best, item) => Math.max(best, measure(item)), 0);
     const maxTtft = mode === 'speed'
-      ? Math.max(2000, displayed.reduce((best, item) => Math.max(best, ttft(item) ?? 0), 0))
+      ? Math.max(2000, ordered.reduce((best, item) => Math.max(best, ttft(item) ?? 0), 0))
       : 0;
-    return displayed.map(item => {
+    return ordered.map(item => {
       const value = measure(item);
       const ttftVal = mode === 'speed' ? ttft(item) : null;
       const ttftPct = mode === 'speed' && ttftVal !== null && maxTtft > 0
@@ -679,13 +672,13 @@
       content.push(node('p', 'model-usage-tooltip-meta', `已定价 ${number(model.priced)} · 未定价 ${number(model.unpriced)} · 未匹配 ${number(model.unmatched)}；只计算已知费用`));
     }
     if (model.members.length) {
-      const heading = node('p', 'model-usage-tooltip-meta', isBarMode()
-        ? `合并 ${model.members.length} 个模型，顶部柱条取 Q1–Q3 均值`
-        : model.members.length > 1 ? `合并 ${model.members.length} 个模型；其中过小的份额已并入` : '面积过小，已合并显示');
+      const heading = node('p', 'model-usage-tooltip-meta', model.members.length > 1
+        ? `合并 ${model.members.length} 个模型；其中过小的份额已并入`
+        : '面积过小，已合并显示');
       const list = node('ul', 'model-usage-tooltip-list');
       for (const item of [...model.members].sort(compareModels)) {
         const li = node('li');
-        li.append(node('span', '', item.name), node('span', '', isBarMode() ? metricText(item) : `${metricText(item)} · ${percent(measure(item), value)}`));
+        li.append(node('span', '', item.name), node('span', '', `${metricText(item)} · ${percent(measure(item), value)}`));
         list.append(li);
       }
       content.push(heading, list);
@@ -730,12 +723,8 @@
         : '强度占比 · 以此模型的 Token 为分母';
       content.push(node('p', 'model-usage-tooltip-meta', explanation), breakdown);
     }
-    if (mode === 'speed') content.push(node('p', 'model-usage-outcomes', model.name === '其他'
-      ? `「其他」TPS 与 TTFT = 其余满 ${MIN_STAT_TASKS} 个任务模型在箱线图 Q1–Q3 区间内的均值（去除异常点）。上条为 TPS（越高越快），下条为 TTFT 首响（越短越快）。`
-      : `双条展示：上条为有效成功请求 TPS（Q1–Q3 均值，越高越快），下条为 TTFT 首响延迟（Q1–Q3 均值，越短越快）；满 ${MIN_STAT_TASKS} 个任务后进入统计。`));
-    if (mode === 'taskTime') content.push(node('p', 'model-usage-outcomes', model.name === '其他'
-      ? `「其他」为其余满 ${MIN_STAT_TASKS} 个任务模型的单轮墙钟耗时 Q1–Q3 均值（双色拆分为模型净耗时与工具/等待耗时）。`
-      : `单任务耗时 = 单轮首末墙钟跨度 Q1–Q3 均值；双色条按合并去重后的模型净耗时与工具/等待耗时拆分，满 ${MIN_STAT_TASKS} 个任务后进入统计。`));
+    if (mode === 'speed') content.push(node('p', 'model-usage-outcomes', `双条展示：上条为有效成功请求 TPS（Q1–Q3 均值，越高越快），下条为 TTFT 首响延迟（Q1–Q3 均值，越短越快）；满 ${MIN_STAT_TASKS} 个任务后进入统计。`));
+    if (mode === 'taskTime') content.push(node('p', 'model-usage-outcomes', `单任务耗时 = 单轮首末墙钟跨度 Q1–Q3 均值；双色条按合并去重后的模型净耗时与工具/等待耗时拆分，满 ${MIN_STAT_TASKS} 个任务后进入统计。`));
     // 同一次悬停中，明细暂缺或文案换行时不让卡片反复收缩、重新定位。
     const view = JSON.stringify([scopeKey(), mode, model.name, innerWidth, innerHeight]);
     const refreshing = !tooltip.hidden && tooltipView === view;
@@ -794,8 +783,8 @@
       return tr;
     }));
     const unknownTokens = models.some(item => item.unknownTokenRequests > 0);
-    summary.title = mode === 'speed' ? `双条按箱线图 Q1–Q3 对比 TPS（上）与 TTFT 首响（下）（至少 ${MIN_STAT_TASKS} 个任务入榜），超出高度自动合并为「其他」`
-      : mode === 'taskTime' ? `双色堆叠条按单任务 Q1–Q3 耗时对比模型净耗时与工具/等待（至少 ${MIN_STAT_TASKS} 个任务入榜），超出高度自动合并为「其他」`
+    summary.title = mode === 'speed' ? `双条按箱线图 Q1–Q3 对比 TPS（上）与 TTFT 首响（下）（至少 ${MIN_STAT_TASKS} 个任务入榜），可滚动查看全部模型`
+      : mode === 'taskTime' ? `双色堆叠条按单任务 Q1–Q3 耗时对比模型净耗时与工具/等待（至少 ${MIN_STAT_TASKS} 个任务入榜），可滚动查看全部模型`
       : mode === 'cost' ? (costState.warnings || []).join('；')
       : unknownTokens ? '部分请求未记录 Token，仅展示已知用量' : '';
     summary.textContent = mode === 'cost' ? costState.status === 'loading' && !costState.hasData ? '正在匹配费用…' : costState.status === 'error' && !costState.hasData ? '费用读取失败，点击费用重试' : `已知费用 ${dollars(models.some(item => item.priced) ? total : null)}${models.some(item => item.unmatched || item.unpriced) ? ' · 部分未定价' : ''}`
@@ -834,8 +823,11 @@
       closeTooltip(); return;
     }
     if (isBarMode()) {
+      const prevChart = plot.dataset.chart;
+      const prevDual = plot.firstElementChild?.dataset?.dual || '';
+      const prevScrollTop = prevChart === 'bars' && prevDual === mode ? (plot.scrollTop || 0) : 0;
       plot.dataset.chart = 'bars';
-      const bars = layoutBars(sorted, plot.clientHeight);
+      const bars = layoutBars(sorted);
       // 排名未变时保留触发悬浮卡的按钮，避免刷新触发失焦或重复进入。
       const reuseRows = bars.length === plot.children.length && bars.every(({ item }, i) =>
         plot.children[i].dataset.dual === mode && plot.children[i].dataset.model === item.name);
@@ -914,7 +906,10 @@
         }
         rendered.push(row);
       }
-      if (!reuseRows) plot.replaceChildren(...rendered);
+      if (!reuseRows) {
+        plot.replaceChildren(...rendered);
+        plot.scrollTop = prevScrollTop;
+      }
       if (selected) {
         const current = bars.find(bar => bar.item.name === selected)?.item;
         const anchor = rendered.find(row => row.dataset.model === selected);
@@ -929,6 +924,7 @@
     }
     if (plot.dataset.chart !== 'treemap') {
       plot.replaceChildren();
+      plot.scrollTop = 0;
     }
     plot.dataset.chart = 'treemap';
     plot.querySelector('.model-usage-empty')?.remove();
@@ -1034,6 +1030,7 @@
   function applyMode(nextMode, { animate = false } = {}) {
     const changed = nextMode !== mode;
     mode = nextMode;
+    if (changed) plot.scrollTop = 0;
     syncModeButtons();
     if (changed && animate) triggerSwapMotion();
     if (mode === 'cost') loadCosts(costState.status === 'error');
@@ -1066,6 +1063,15 @@
   }
   section.addEventListener('pointerenter', () => { interacting = true; clearTimeout(carouselTimer); carouselTimer = 0; });
   section.addEventListener('pointerleave', () => { interacting = false; scheduleCarousel(); });
+  plot.addEventListener('scroll', () => {
+    if (tooltip.hidden || !selected) return;
+    const anchor = [...plot.children].find(row => row.dataset?.model === selected);
+    if (!anchor) { closeTooltip(); return; }
+    const plotRect = plot.getBoundingClientRect();
+    const anchorRect = anchor.getBoundingClientRect();
+    if (anchorRect.bottom <= plotRect.top || anchorRect.top >= plotRect.bottom) closeTooltip();
+    else positionTooltip(anchor);
+  }, { passive: true });
   tooltip.addEventListener('pointerenter', () => { interacting = true; clearTimeout(hideTimer); clearTimeout(carouselTimer); carouselTimer = 0; });
   tooltip.addEventListener('pointerleave', () => { interacting = false; scheduleClose(); scheduleCarousel(); });
   const syncCarouselVisibility = () => {
