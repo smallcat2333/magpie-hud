@@ -1,5 +1,5 @@
 //! Codex（Desktop / CLI）本地只读采集与运行态读取。
-//! 从 rollout 日志采集元数据、Token 计数和桌面端额度快照，不保存聊天正文。
+//! 从 rollout 日志采集元数据、Token 计数和本机额度快照，不保存聊天正文。
 
 use crate::telemetry::{Quota, QuotaWindow};
 use chrono::{DateTime, Local, NaiveDate, Utc};
@@ -21,8 +21,8 @@ const MIN_DURATION_MS: i64 = 100;
 const RUNNING_STALE_SECS: i64 = 15 * 60;
 const ACTIVE_SCAN_WINDOW_SECS: i64 = 10 * 60;
 const FULL_SWEEP_INTERVAL_SECS: u64 = 60;
-// 旧游标只含最后一条额度，升级时重扫一次，按 rid 去重。
-const CURSOR_CACHE_VERSION: u32 = 5;
+// 游标结构或采集范围变更时递增，升级时重扫一次，按 rid 去重。
+const CURSOR_CACHE_VERSION: u32 = 6;
 
 pub(crate) fn cursor_cache_name() -> String {
     format!("codex-cursors-v{CURSOR_CACHE_VERSION}.json")
@@ -189,7 +189,11 @@ pub(crate) fn cached_quota(dir: &Path) -> Option<Quota> {
     if dir.as_os_str().is_empty() {
         return None;
     }
-    [cursor_cache_name(), "codex-cursors-v1.json".into()]
+    [
+        cursor_cache_name(),
+        "codex-cursors-v5.json".into(),
+        "codex-cursors-v1.json".into(),
+    ]
         .into_iter()
         .find_map(|name| {
             let cache: Cache = serde_json::from_slice(&fs::read(dir.join(name)).ok()?).ok()?;
@@ -247,7 +251,7 @@ struct RolloutCursor {
     child_label: Option<String>,
     cwd_label: String,
     skip_gateway: bool,
-    desktop_openai: bool,
+    openai_direct: bool,
     quota: Option<Box<DesktopQuota>>,
     current_model: String,
     current_effort: String,
@@ -304,8 +308,8 @@ struct PersistedRolloutCursor {
     cwd_label: String,
     #[serde(default)]
     skip_gateway: bool,
-    #[serde(default)]
-    desktop_openai: bool,
+    #[serde(default, alias = "desktop_openai")]
+    openai_direct: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quota: Option<Box<DesktopQuota>>,
     #[serde(default)]
@@ -530,7 +534,7 @@ impl CodexCollector {
                     child_label: entry.child_label,
                     cwd_label: entry.cwd_label,
                     skip_gateway: entry.skip_gateway,
-                    desktop_openai: entry.desktop_openai,
+                    openai_direct: entry.openai_direct,
                     quota: entry.quota,
                     current_model: entry.current_model,
                     current_effort: entry.current_effort,
@@ -577,7 +581,7 @@ impl CodexCollector {
                     child_label: cursor.child_label.clone(),
                     cwd_label: cursor.cwd_label.clone(),
                     skip_gateway: cursor.skip_gateway,
-                    desktop_openai: cursor.desktop_openai,
+                    openai_direct: cursor.openai_direct,
                     quota: cursor.quota.clone(),
                     current_model: cursor.current_model.clone(),
                     current_effort: cursor.current_effort.clone(),
@@ -891,10 +895,13 @@ impl CodexCollector {
                         let provider = p
                             .get("model_provider")
                             .and_then(Value::as_str)
+                            .map(str::trim)
                             .unwrap_or("");
                         cursor.skip_gateway = self.gateway_cache.is_gateway_provider(provider);
-                        cursor.desktop_openai = client == AGENT_DESKTOP
-                            && matches!(provider, "" | "openai" | "chatgpt");
+                        cursor.openai_direct = !cursor.skip_gateway
+                            && (provider.is_empty()
+                                || provider.eq_ignore_ascii_case("openai")
+                                || provider.eq_ignore_ascii_case("chatgpt"));
                     }
                 }
                 "turn_context" => {
@@ -1096,7 +1103,7 @@ impl CodexCollector {
                                 continue;
                             }
                             // 额度也会随空 info 或已计入账本的重复 token_count 到达。
-                            if let Some(ms) = ts_ms.filter(|_| cursor.desktop_openai) {
+                            if let Some(ms) = ts_ms.filter(|_| cursor.openai_direct) {
                                 if let Some(reading) = p
                                     .get("rate_limits")
                                     .and_then(|limits| DesktopQuota::parse(ms, limits))
@@ -1882,13 +1889,18 @@ mod tests {
                     }
                 }
             }),
-            // 重复推送相同 total_token_usage，跳过
+            // 重复推送相同 total_token_usage，跳过入账但应更新最新的本机直连额度
             json!({
                 "timestamp": "2026-12-11T07:20:14.200Z",
                 "type": "event_msg",
                 "payload": {
                     "type": "token_count",
-                    "rate_limits": {"primary": {"used_percent": 99, "window_minutes": 300}},
+                    "rate_limits": {
+                        "limit_id": "codex", "plan_type": "plus",
+                        "primary": {"used_percent": 42.5, "window_minutes": 300},
+                        "secondary": {"used_percent": 28, "window_minutes": 10080},
+                        "credits": {"has_credits": true, "balance": "123.45600"}
+                    },
                     "info": {
                         "total_token_usage": { "input_tokens": 10000, "cached_input_tokens": 8000, "output_tokens": 500 },
                         "last_token_usage": { "input_tokens": 10000, "cached_input_tokens": 8000, "output_tokens": 500 }
@@ -1907,7 +1919,7 @@ mod tests {
         )
         .unwrap();
 
-        // 3) 指向 Magpie 本地网关的自定义 provider 会话 -> 应跳过防重复计数
+        // 3) 指向 Magpie 本地网关与第三方中转的自定义 provider 会话 -> 网关跳过入账，第三方不覆盖本机额度
         fs::write(
             dir.join("config.toml"),
             "[model_providers.my_gw]\nbase_url = \"http://127.0.0.1:3425/v1\"\n",
@@ -1917,7 +1929,7 @@ mod tests {
         fs::write(
             &gw_file,
             format!(
-                "{}\n{}\n",
+                "{}\n{}\n{}\n",
                 json!({
                     "timestamp": "2026-12-11T07:21:00.000Z",
                     "type": "session_meta",
@@ -1931,6 +1943,37 @@ mod tests {
                         "response_id": "resp_gw_1",
                         "model": "gpt-6.2-sol",
                         "usage": { "input_tokens": 5000, "cached_input_tokens": 0, "output_tokens": 100 }
+                    }
+                }),
+                json!({
+                    "timestamp": "2026-12-11T07:21:03.000Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "rate_limits": {"limit_id": "codex", "primary": {"used_percent": 99, "window_minutes": 300}},
+                        "info": null
+                    }
+                })
+            ),
+        )
+        .unwrap();
+        let proxy_file = sessions_dir.join("rollout-2026-12-11T15-21-10-sess-proxy.jsonl");
+        fs::write(
+            &proxy_file,
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "timestamp": "2026-12-11T07:21:10.000Z",
+                    "type": "session_meta",
+                    "payload": { "id": "sess-proxy", "originator": "codex_cli_rs", "source": "cli", "model_provider": "openrouter" }
+                }),
+                json!({
+                    "timestamp": "2026-12-11T07:21:11.000Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "rate_limits": {"limit_id": "codex", "primary": {"used_percent": 98, "window_minutes": 300}},
+                        "info": null
                     }
                 })
             ),
@@ -1962,7 +2005,7 @@ mod tests {
         assert_eq!(quota.plan, "plus");
         assert_eq!(quota.balance.as_deref(), Some("123.46 积分"));
         assert_eq!(quota.windows[0].name, "5h");
-        assert_eq!(quota.windows[0].used, Some(13.5));
+        assert_eq!(quota.windows[0].used, Some(42.5));
         assert_eq!(quota.windows[1].remaining, Some(72.0));
         assert_eq!(update.running[0].model, "gpt-6.2-sol");
 
@@ -2089,6 +2132,77 @@ mod tests {
         assert_eq!(row["session"], "parent-1");
         assert_eq!(row["subagent"], "child-1");
         assert_eq!(row["agent"], AGENT_DESKTOP);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collects_quota_from_local_codex_exec_rollout() {
+        let dir = temp_dir("codex_exec_quota");
+        let sessions_dir = dir.join("sessions").join("2026").join("12").join("17");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let exec_file = sessions_dir.join("rollout-2026-12-17T10-11-53-sess-exec-1.jsonl");
+        let lines = [
+            json!({
+                "timestamp": "2026-12-17T02:11:53.000Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": "sess-exec-1",
+                    "cwd": "E:\\Project\\flow_coding",
+                    "originator": "codex_exec",
+                    "source": "exec",
+                    "model_provider": "openai"
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-17T02:47:27.000Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "plan_type": "plus",
+                        "primary": {"used_percent": 58.0, "window_minutes": 300, "resets_at": 1797489700},
+                        "secondary": {"used_percent": 28.0, "window_minutes": 10080, "resets_at": 1797968191},
+                        "credits": {"has_credits": true, "unlimited": false, "balance": "18747.8565360000"}
+                    },
+                    "info": null
+                }
+            }),
+        ];
+        fs::write(
+            &exec_file,
+            lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let ledger_path = dir.join("codex-usage.jsonl");
+        let mut collector = CodexCollector::new(
+            CodexConfig {
+                enabled: true,
+                home_dir: Some(dir.clone()),
+            },
+            ledger_path,
+        );
+        let now = DateTime::parse_from_rfc3339("2026-12-17T02:54:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let update = collector.poll_at(now);
+        let quota = update.quota.as_ref().expect("应读取本机 codex_exec 额度");
+        assert_eq!(quota.provider, PROVIDER);
+        assert_eq!(quota.user, AGENT_DESKTOP);
+        assert_eq!(quota.plan, "plus");
+        assert_eq!(quota.balance.as_deref(), Some("18747.86 积分"));
+        assert_eq!(quota.windows.len(), 2);
+        assert_eq!(quota.windows[0].name, "5h");
+        assert_eq!(quota.windows[0].used, Some(58.0));
+        assert_eq!(quota.windows[1].name, "每周");
+        assert_eq!(quota.windows[1].used, Some(28.0));
 
         let _ = fs::remove_dir_all(dir);
     }
