@@ -8,7 +8,7 @@ const read = file => fs.readFileSync(path.join(__dirname, '../ui', file), 'utf8'
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 // Run the real HUD bindings without starting the route renderer or touching login items.
-function setup(shell) {
+function setup(shell, storageBacking = new Map()) {
   const nodes = new Map();
   const byId = id => nodes.get(id);
   const document = Object.assign(new EventTarget(), { getElementById: byId, querySelectorAll: () => [] });
@@ -16,12 +16,17 @@ function setup(shell) {
     const attrs = new Map([...tag.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, k, v]) => [k, v]));
     nodes.set(id, Object.assign(new EventTarget(), {
       hidden: /\bhidden\b/.test(tag),
+      dataset: {},
       getAttribute: key => attrs.get(key),
       setAttribute: (key, value) => attrs.set(key, value),
       focus() { document.activeElement = this; },
     }));
   }
   byId('connection-form').elements = Object.assign([], { mode: [] });
+  const localStorage = {
+    getItem: key => (storageBacking.has(key) ? storageBacking.get(key) : null),
+    setItem: (key, value) => storageBacking.set(key, String(value)),
+  };
   const calls = [];
   let enabled = false;
   const window = Object.assign(new EventTarget(), {
@@ -42,9 +47,9 @@ function setup(shell) {
       } },
     },
   });
-  vm.runInNewContext(read('hud.js'), { document, window, performance });
+  vm.runInNewContext(read('hud.js'), { document, window, performance, localStorage });
   return {
-    window, calls, byId,
+    window, calls, byId, storageBacking,
     pressed: id => byId(id).getAttribute('aria-pressed'),
     click: async id => { byId(id).dispatchEvent(new Event('click')); await flush(); },
   };
@@ -83,5 +88,22 @@ function setup(shell) {
   await browser.click('connection-tab');
   assert.equal(browser.byId('connection-browser').hidden, false);
   assert.deepEqual(browser.calls, []);
-  console.log('Settings: desktop switches, failed write, connection draft and browser isolation passed.');
+
+  // Logs visibility toggle defaults to on, hides route-notes when off, and persists across reload.
+  assert.equal(browser.pressed('toggle-logs'), 'true');
+  assert.equal(browser.byId('route-notes').hidden, false);
+  assert.equal(browser.byId('hud').dataset.logs, 'on');
+  await browser.click('toggle-logs');
+  assert.equal(browser.pressed('toggle-logs'), 'false');
+  assert.equal(browser.byId('route-notes').hidden, true);
+  assert.equal(browser.byId('hud').dataset.logs, 'off');
+  const reloaded = setup(false, browser.storageBacking);
+  assert.equal(reloaded.pressed('toggle-logs'), 'false');
+  assert.equal(reloaded.byId('route-notes').hidden, true);
+  assert.equal(reloaded.byId('hud').dataset.logs, 'off');
+  await reloaded.click('toggle-logs');
+  assert.equal(reloaded.pressed('toggle-logs'), 'true');
+  assert.equal(reloaded.byId('route-notes').hidden, false);
+  assert.equal(reloaded.byId('hud').dataset.logs, 'on');
+  console.log('Settings: desktop switches, failed write, connection draft, logs toggle and browser isolation passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

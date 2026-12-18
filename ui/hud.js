@@ -883,7 +883,26 @@
     };
   }
 
+  const LOGS_STORAGE_KEY = 'hud-show-logs';
+  const readLogsPref = () => { try { return localStorage.getItem(LOGS_STORAGE_KEY) !== '0'; } catch { return true; } };
+  const writeLogsPref = visible => { try { localStorage.setItem(LOGS_STORAGE_KEY, visible ? '1' : '0'); } catch {} };
+  let logsVisible = readLogsPref();
+
+  function applyLogsVisibility(visible, redraw = false) {
+    logsVisible = Boolean(visible);
+    if (hud?.dataset) hud.dataset.logs = logsVisible ? 'on' : 'off';
+    const notesSection = byId('route-notes');
+    if (notesSection) notesSection.hidden = !logsVisible;
+    const toggle = byId('toggle-logs');
+    if (toggle) toggle.setAttribute('aria-pressed', String(logsVisible));
+    if (!redraw || !snapshot) return;
+    lastRouteStructKey = '';
+    if (logsVisible) render(false);
+    else requestDraw();
+  }
+
   function renderNotes(notes, sessions = []) {
+    if (!logsVisible) return;
     const kinds = new Set(['进行中', '完成', '恢复', '取消', '失败', '状态']);
     const records = sessions.flatMap(session => [
       ...session.routes, ...(session.subagents || []), ...(session.completedSubagents || []),
@@ -2779,6 +2798,16 @@
       );
     }
     byId('redact').addEventListener('click', () => window.hudRedact.toggle());
+    applyLogsVisibility(logsVisible);
+    byId('toggle-logs')?.addEventListener('click', () => {
+      const next = !logsVisible;
+      writeLogsPref(next);
+      applyLogsVisibility(next, true);
+    });
+    window.addEventListener('storage', event => {
+      if (event.key !== LOGS_STORAGE_KEY) return;
+      applyLogsVisibility(event.newValue !== '0', true);
+    });
     const form = byId('connection-form');
     const url = byId('connection-url');
     const key = byId('connection-key');

@@ -120,7 +120,7 @@
       </section>
     </section>
   </div>
-  <section class="route-notes" aria-label="最新请求日志" aria-live="polite" aria-atomic="true">
+  <section id="route-notes" class="route-notes" aria-label="最新请求日志" aria-live="polite" aria-atomic="true">
     <div class="note-row" hidden><time id="line1-time"></time><span class="note-kind" id="line1-kind"></span><p id="line1-text"></p></div>
     <div class="note-row" hidden><time id="line2-time"></time><span class="note-kind" id="line2-kind"></span><p id="line2-text"></p></div>
   </section>
@@ -167,6 +167,10 @@
       <button id="redact" class="setting-row" type="button" data-redact aria-pressed="false" aria-label="账号打码" aria-describedby="redact-hint">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 10s3-5.5 8-5.5 8 5.5 8 5.5-3 5.5-8 5.5S2 10 2 10Z"/><circle cx="10" cy="10" r="2.5"/></svg>
         <span>账号打码<small id="redact-hint">隐藏主窗口、履历和详情中的账号名</small></span>
+      </button>
+      <button id="toggle-logs" class="setting-row" type="button" aria-pressed="true" aria-label="底部日志" aria-describedby="toggle-logs-hint">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5h12M4 10h12M4 15h8"/></svg>
+        <span>底部日志<small id="toggle-logs-hint">在窗口底部显示最新请求日志区域</small></span>
       </button>
     </div>
     <div id="connection-panel" role="tabpanel" aria-labelledby="connection-tab" hidden>
