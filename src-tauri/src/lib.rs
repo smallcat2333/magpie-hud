@@ -193,7 +193,33 @@ impl VisibilityCoordinator {
             };
             (occlusion::probe_hwnd(m), occlusion::probe_hwnd(d))
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let (main_raw, details_raw) = {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let app_handle = app.clone();
+            if app
+                .run_on_main_thread(move || {
+                    let main = app_handle
+                        .get_webview_window("main")
+                        .map(|w| occlusion::probe_macos_window_on_main(&w))
+                        .unwrap_or(occlusion::WindowVisibility::Hidden);
+                    let details = app_handle
+                        .get_webview_window("usage-details")
+                        .map(|w| occlusion::probe_macos_window_on_main(&w))
+                        .unwrap_or(occlusion::WindowVisibility::Hidden);
+                    let _ = tx.send((main, details));
+                })
+                .is_err()
+            {
+                return false;
+            }
+            let Ok(samples) = rx.recv_timeout(Duration::from_millis(150)) else {
+                // 主线程忙或退出中时跳过本轮采样，避免误判显隐或死锁。
+                return false;
+            };
+            samples
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
         let (main_raw, details_raw) = (
             app.get_webview_window("main")
                 .map(|w| occlusion::probe_window(&w))
@@ -248,6 +274,8 @@ pub fn run() {
         .manage(DetailsWindowLock(tauri::async_runtime::Mutex::new(())))
         .manage(Arc::new(VisibilityCoordinator::new()))
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             setup_window(app.handle())?;
             setup_tray(app.handle())?;
             single::start_wake_listener(app.handle().clone(), show_main_window);
@@ -373,10 +401,13 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             &exit,
         ],
     )?;
-    let tray = tauri::tray::TrayIconBuilder::with_id("main")
+    let tray_builder = tauri::tray::TrayIconBuilder::with_id("main")
         .tooltip("Magpie HUD")
         .menu(&menu)
-        .icon(app.default_window_icon().expect("缺少应用图标").clone())
+        .icon(app.default_window_icon().expect("缺少应用图标").clone());
+    #[cfg(target_os = "macos")]
+    let tray_builder = tray_builder.show_menu_on_left_click(false);
+    let tray = tray_builder
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),
             "hide" => hide_main_window(app),
@@ -419,6 +450,9 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             ..
         } = event
         {
+            #[cfg(target_os = "macos")]
+            toggle_main_window(tray.app_handle());
+            #[cfg(not(target_os = "macos"))]
             show_main_window(tray.app_handle());
         }
     });
@@ -904,6 +938,19 @@ fn close_window(app: AppHandle) {
     app.exit(0);
 }
 
+#[cfg(target_os = "macos")]
+fn toggle_main_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let visible = window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
+    if visible {
+        hide_main_window(app);
+    } else {
+        show_main_window(app);
+    }
+}
+
 fn show_main_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
@@ -914,6 +961,8 @@ fn show_main_window(app: &AppHandle) {
     let _ = constrain_current(&window);
     let _ = window.show();
     let _ = window.set_focus();
+    #[cfg(target_os = "macos")]
+    occlusion::activate_macos_app();
     wake_visibility(app);
 }
 

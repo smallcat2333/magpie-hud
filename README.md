@@ -46,7 +46,7 @@ V.0.0.32 当前运行窗口（2026-10-28，真实数据，账号信息已脱敏�
 
 macOS 配置位于 `~/Library/Application Support/magpie-hud/config.json`，自定义标题位于同目录的 `session-titles/`；默认用量日志为 `~/.config/magpie/usage.jsonl`。Desktop 标题从 `~/Library/Application Support/Claude`、`Claude-3p` 读取；Codex 使用 `CODEX_HOME` 或 `~/.codex`；子 Agent 元数据使用 `~/.claude/projects`。缺少数据目录时保留未知状态。
 
-透明窗口采用 macOS 原生 HUD 磨砂材质。当前已验证环境为 GitHub Actions `macos-15` ARM64（含编译、Rust 单测、架构校验与启动冒烟）；macOS 11/12/15 实机上的菜单栏、置顶、多屏和磨砂视觉仍待实机验收。此构建不面向 Mac App Store。
+透明窗口采用 macOS 原生 HUD 磨砂材质，以纯菜单栏形态（`LSUIElement` / `Accessory`）运行，不占 Dock 与应用切换器。内置配置目录文件锁与本机 Unix Domain Socket 唤醒监听，二次启动可唤起已有主窗后退出；菜单栏图标左键切换主窗显隐、右键弹出菜单；窗口遮挡与后台省电通过原生 `NSWindow.occlusionState` 与最小化/隐藏联动实现，不触发屏幕录制或辅助功能权限弹窗。已在 Apple Silicon macOS `26.5.2` 实机完成零告警编译、单测、Dock 形态与二次唤醒验证；菜单栏实操、多屏与磨砂视觉仍待人工复测。此构建不面向 Mac App Store。
 
 ## 运行
 
@@ -76,7 +76,7 @@ cargo tauri build
 cargo test --manifest-path src-tauri/Cargo.toml --lib
 ```
 
-默认读取 `%USERPROFILE%\.config\magpie\usage.jsonl`，配置位于 `%APPDATA%\magpie-hud\config.json`。配置字段均支持向后兼容默认值（含 `schemaVersion`、`usageJsonlPath`、`magpieHost`、`window`、`detailsWindow`、`alwaysOnTop`、`historyScanMb` 和 `connection`）；`magpieHost` 是实时数据的网关地址，只允许本机回环 HTTP（例如 `127.0.0.1:3425`），绕过代理、不跟随重定向。窗口尺寸和位置一起保存，重启恢复上次正常矩形，不恢复最小化哨兵坐标，也不强制回到宽模式。窗口不进入任务栏；最小化或隐藏按钮都会先记住正常位置，再收到托盘。窗口置顶可在「设置 → 常规」中切换。主界面非输入区域禁用浏览器默认右键菜单；窗口显示、隐藏、重置 HUD/详情窗口位置、打开配置目录、重置配置为默认（自动备份损坏配置到 `config.json.bak`）和退出均由系统托盘菜单提供，左键点击托盘图标也会恢复窗口。程序内置跨平台单实例保护，Windows 二次启动会唤醒已有窗口（含隐藏到托盘的窗口）后退出，macOS/Linux 使用配置目录文件锁防止多实例并发写配置。
+默认读取 `%USERPROFILE%\.config\magpie\usage.jsonl`，配置位于 `%APPDATA%\magpie-hud\config.json`。配置字段均支持向后兼容默认值（含 `schemaVersion`、`usageJsonlPath`、`magpieHost`、`window`、`detailsWindow`、`alwaysOnTop`、`historyScanMb` 和 `connection`）；`magpieHost` 是实时数据的网关地址，只允许本机回环 HTTP（例如 `127.0.0.1:3425`），绕过代理、不跟随重定向。窗口尺寸和位置一起保存，重启恢复上次正常矩形，不恢复最小化哨兵坐标，也不强制回到宽模式。窗口不进入任务栏；最小化或隐藏按钮都会先记住正常位置，再收到托盘。窗口置顶可在「设置 → 常规」中切换。主界面非输入区域禁用浏览器默认右键菜单；窗口显示、隐藏、重置 HUD/详情窗口位置、打开配置目录、重置配置为默认（自动备份损坏配置到 `config.json.bak`）和退出均由系统托盘菜单提供，左键点击托盘图标也会恢复窗口。程序内置跨平台单实例保护，Windows 二次启动会唤醒已有窗口（含隐藏到托盘的窗口）后退出，macOS/Linux 使用配置目录文件锁并通过本机 Unix Domain Socket 唤醒已有主窗后退出。
 
 日志在请求结束后写入，≤500ms 的刷新目标从完整记录落盘开始计算。大日志冷启动与历史日/月/详情查询均复用按日增量字节索引，运行中只读新增字节，半行留到完整后再处理；日志增长后的轮转与归档建议见 [日志轮转与归档](docs/maintenance/log-retention.md)。`kind=routing` 的内部分类调用不计入统计，重复行不重复累计。
 
@@ -158,7 +158,9 @@ python scripts/verify_routing_window.py
 
 ## 变更记录
 
-当前程序版本是 `1.0.54`，标题显示为 `Magpie HUD V.1.0.54`。上方截图来自 v0.0.32，保留为实际运行示例。
+当前程序版本是 `1.0.55`，标题显示为 `Magpie HUD V.1.0.55`。上方截图来自 v0.0.32，保留为实际运行示例。
+
+2026-12-20 | 1.0.55 | 补齐 macOS 4 项专属体验：纯菜单栏形态隐藏 Dock 图标（`LSUIElement` + `ActivationPolicy::Accessory`）；保留文件锁并新增本机 Unix Domain Socket 唤醒，二次启动可恢复并置前已有主窗后退出；菜单栏左右键交互分离（左键切换显隐、右键弹出菜单）；接入无权限弹窗的 `NSWindow.occlusionState` 原生遮挡检测与后台省电联动，并清理 macOS 编译期 `occlusion` 与 `winmon` 的 6 条 `dead_code` 告警。
 
 2026-12-12 | 1.0.54 | 用量详情的重置周期支持 Antigravity 和 Codex 本机直采，合并 Desktop 与 CLI 用量，按 Antigravity 模型池分别估值。本机周期历史仅复用已有额度读数，无需额外请求。
 
@@ -336,3 +338,4 @@ python scripts/verify_routing_window.py
 | [Feat_261021_1](docs/feat/Feat_261021_1_窗口横竖自适应.md) | 窗口横竖自适应 | 测试 | 原生宽/高缩放、横竖重排及工作区下限已接入，待用户体验确认。 |
 | [Feat_261021_2](docs/feat/Feat_261021_2_实时会话与单次统计.md) | 实时会话与单次统计 | 测试 | 14 项 Rust 自测与实际 WebView2 隔离验收通过；请求中动画、名称和本次指标已接入。 |
 | [Feat_261021_3](docs/feat/Feat_261021_3_额度侧栏与磨砂布局.md) | 额度侧栏与磨砂布局 | 测试 | 接入 Magpie USD 估值、最近账号额度，调整横竖来源布局、磨砂与强度色。 |
+| [Feat_261220_1](docs/feat/Feat_261220_1_macos体验补齐.md) | macos体验补齐 | 测试 | 已补齐 4 项 macOS 体验并升至 1.0.55，Windows/macmini 全量单测与零告警 ARM64 打包通过，待独立测试与人工复测。 |

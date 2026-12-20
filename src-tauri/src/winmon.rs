@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use crate::occlusion::ScreenRect;
 use crate::placement::PhysicalRect;
 
@@ -48,45 +49,41 @@ pub fn work_areas() -> Vec<PhysicalRect> {
 }
 
 /// 枚举全部显示器的完整物理边界（rcMonitor），用于裁剪窗口屏内可见区域。
+#[cfg(windows)]
 pub fn monitor_rects() -> Vec<ScreenRect> {
-    #[cfg(windows)]
-    {
-        use windows::core::BOOL;
-        use windows::Win32::Foundation::{LPARAM, RECT};
-        use windows::Win32::Graphics::Gdi::{
-            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+    let mut output = Vec::new();
+    unsafe extern "system" fn callback(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
         };
-        let mut output = Vec::new();
-        unsafe extern "system" fn callback(
-            monitor: HMONITOR,
-            _: HDC,
-            _: *mut RECT,
-            data: LPARAM,
-        ) -> BOOL {
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                let output = &mut *(data.0 as *mut Vec<ScreenRect>);
-                let rect = info.rcMonitor;
-                let bounds = ScreenRect::new(rect.left, rect.top, rect.right, rect.bottom);
-                if !bounds.is_empty() {
-                    output.push(bounds);
-                }
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let output = &mut *(data.0 as *mut Vec<ScreenRect>);
+            let rect = info.rcMonitor;
+            let bounds = ScreenRect::new(rect.left, rect.top, rect.right, rect.bottom);
+            if !bounds.is_empty() {
+                output.push(bounds);
             }
-            true.into()
         }
-        unsafe {
-            let _ = EnumDisplayMonitors(
-                None,
-                None,
-                Some(callback),
-                LPARAM(&mut output as *mut Vec<ScreenRect> as isize),
-            );
-        }
-        output
+        true.into()
     }
-    #[cfg(not(windows))]
-    Vec::new()
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(callback),
+            LPARAM(&mut output as *mut Vec<ScreenRect> as isize),
+        );
+    }
+    output
 }
