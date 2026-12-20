@@ -63,7 +63,7 @@ mod unix_impl {
     use std::fs::{self, File, OpenOptions};
     use std::io::{Read, Write};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,21 +113,21 @@ mod unix_impl {
     static INSTANCE: OnceLock<UnixInstanceGuard> = OnceLock::new();
     static LISTENER: OnceLock<Mutex<Option<WakeListenerHandle>>> = OnceLock::new();
 
+    fn current_uid() -> u32 {
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        unsafe { geteuid() }
+    }
+
     fn default_paths() -> (PathBuf, PathBuf) {
         let dir = crate::config::config_path()
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_else(std::env::temp_dir);
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
         let lock_path = dir.join("magpie-hud.lock");
-        let sock_path = select_socket_path(&dir, &lock_path, current_dir_uid(&dir));
+        let sock_path = select_socket_path(&dir, &lock_path, current_uid());
         (lock_path, sock_path)
-    }
-
-    fn current_dir_uid(dir: &Path) -> u32 {
-        fs::metadata(dir)
-            .or_else(|_| fs::metadata(std::env::temp_dir()))
-            .map(|m| m.uid())
-            .unwrap_or(0)
     }
 
     fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -145,12 +145,8 @@ mod unix_impl {
             return preferred;
         }
         let hash = fnv1a_64(lock_path.as_os_str().as_bytes());
-        let short_name = format!("magpie-hud-{uid}-{hash:016x}.sock");
-        let temp_candidate = std::env::temp_dir().join(&short_name);
-        if temp_candidate.as_os_str().as_bytes().len() <= MAX_SOCKET_PATH_BYTES {
-            return temp_candidate;
-        }
-        PathBuf::from("/tmp").join(short_name)
+        // 使用固定 /tmp 短路径，避免 Finder（/var/folders）与 CLI/SSH（/tmp）TMPDIR 不同导致主从路径分裂。
+        PathBuf::from("/tmp").join(format!("magpie-hud-{uid}-{hash:016x}.sock"))
     }
 
     fn send_wake_signal(sock_path: &Path) -> bool {
@@ -174,24 +170,28 @@ mod unix_impl {
         if let Some(parent) = lock_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let Ok(file) = OpenOptions::new()
+        let file = match OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .open(lock_path)
-        else {
-            return AcquireOutcome::Primary(UnixInstanceGuard {
-                _lock_file: match OpenOptions::new()
+        {
+            Ok(f) => f,
+            Err(_) => {
+                let fallback_path = PathBuf::from("/tmp").join(format!(
+                    "magpie-hud-{}-fallback.lock",
+                    current_uid()
+                ));
+                match OpenOptions::new()
                     .create(true)
                     .read(true)
                     .write(true)
-                    .open(std::env::temp_dir().join("magpie-hud-fallback.lock"))
+                    .open(&fallback_path)
                 {
                     Ok(f) => f,
                     Err(_) => return AcquireOutcome::Secondary { signaled: false },
-                },
-                sock_path: sock_path.to_path_buf(),
-            });
+                }
+            }
         };
         match file.try_lock() {
             Ok(()) => AcquireOutcome::Primary(UnixInstanceGuard {
@@ -370,11 +370,107 @@ mod unix_impl {
             let lock_path = long_dir.join("magpie-hud.lock");
             let chosen = select_socket_path(&long_dir, &lock_path, 501);
             assert!(
+                chosen.starts_with("/tmp"),
+                "回退路径必须固定在 /tmp 下，避免跨启动来源 TMPDIR 分裂: {}",
+                chosen.display()
+            );
+            assert!(
                 chosen.as_os_str().as_bytes().len() <= MAX_SOCKET_PATH_BYTES,
                 "回退路径必须满足 sun_path 长度限制: {}",
                 chosen.display()
             );
             assert!(chosen.to_string_lossy().contains("501"));
+            assert_eq!(chosen, select_socket_path(&long_dir, &lock_path, 501));
+        }
+
+        #[test]
+        fn concurrent_acquire_allows_single_primary_and_delivers_all_wakes() {
+            use std::sync::Barrier;
+
+            let dir = test_dir("concurrent");
+            let lock_path = dir.join("magpie-hud.lock");
+            let sock_path = dir.join("magpie-hud.sock");
+
+            // 8 线程同时竞争单实例文件锁，必须恰好 1 个 Primary 胜出。
+            const CONTENDERS: usize = 8;
+            let barrier = Arc::new(Barrier::new(CONTENDERS));
+            let primaries = Arc::new(AtomicUsize::new(0));
+            let secondaries = Arc::new(AtomicUsize::new(0));
+
+            let mut handles = Vec::new();
+            for _ in 0..CONTENDERS {
+                let b = Arc::clone(&barrier);
+                let p = Arc::clone(&primaries);
+                let s = Arc::clone(&secondaries);
+                let lp = lock_path.clone();
+                let sp = sock_path.clone();
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    match try_acquire(&lp, &sp) {
+                        AcquireOutcome::Primary(guard) => {
+                            p.fetch_add(1, Ordering::AcqRel);
+                            // 持有锁直到其他竞争者完成尝试
+                            std::thread::sleep(Duration::from_millis(80));
+                            drop(guard);
+                        }
+                        AcquireOutcome::Secondary { .. } => {
+                            s.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(primaries.load(Ordering::Acquire), 1, "并发启动仅应有唯一主实例");
+            assert_eq!(
+                secondaries.load(Ordering::Acquire),
+                CONTENDERS - 1,
+                "其余并发实例均应被单实例锁拦截"
+            );
+
+            // 主实例启动监听后，多实例并发唤醒必须全部成功送达。
+            let guard = match try_acquire(&lock_path, &sock_path) {
+                AcquireOutcome::Primary(g) => g,
+                AcquireOutcome::Secondary { .. } => panic!("上一轮锁已释放，主实例应当获取锁"),
+            };
+            let woken = Arc::new(AtomicUsize::new(0));
+            let woken_cb = Arc::clone(&woken);
+            let mut listener = spawn_wake_listener(&sock_path, move || {
+                woken_cb.fetch_add(1, Ordering::Release);
+            })
+            .expect("应当成功绑定监听 socket");
+
+            const WAKERS: usize = 6;
+            let wake_barrier = Arc::new(Barrier::new(WAKERS));
+            let mut wake_handles = Vec::new();
+            for _ in 0..WAKERS {
+                let b = Arc::clone(&wake_barrier);
+                let lp = lock_path.clone();
+                let sp = sock_path.clone();
+                wake_handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    match try_acquire(&lp, &sp) {
+                        AcquireOutcome::Secondary { signaled } => signaled,
+                        AcquireOutcome::Primary(_) => false,
+                    }
+                }));
+            }
+            for h in wake_handles {
+                assert!(h.join().unwrap(), "并发二次启动均应成功发送唤醒信号");
+            }
+            for _ in 0..60 {
+                if woken.load(Ordering::Acquire) >= WAKERS {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(woken.load(Ordering::Acquire), WAKERS, "主实例应收到全部并发唤醒");
+
+            listener.stop_and_join();
+            assert!(!sock_path.exists(), "停止监听后应删除 socket 文件");
+            drop(guard);
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 }

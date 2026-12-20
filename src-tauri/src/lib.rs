@@ -307,8 +307,14 @@ pub fn run() {
             hide_window,
             close_window
         ])
-        .run(tauri::generate_context!())
-        .expect("MagpieHUD 启动失败");
+        .build(tauri::generate_context!())
+        .expect("MagpieHUD 启动失败")
+        .run(|app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                single::stop_wake_listener();
+                app_handle.state::<Arc<VisibilityCoordinator>>().stop();
+            }
+        });
 }
 
 fn setup_window(app: &AppHandle) -> tauri::Result<()> {
