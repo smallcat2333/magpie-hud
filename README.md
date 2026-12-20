@@ -160,7 +160,7 @@ python scripts/verify_routing_window.py
 
 当前程序版本是 `1.0.55`，标题显示为 `Magpie HUD V.1.0.55`。上方截图来自 v0.0.32，保留为实际运行示例。
 
-2026-12-20 | 1.0.55 | 补齐 macOS 4 项专属体验：纯菜单栏形态隐藏 Dock 图标（`LSUIElement` + `ActivationPolicy::Accessory`）；保留文件锁并新增本机 Unix Domain Socket 唤醒，二次启动可恢复并置前已有主窗后退出；菜单栏左右键交互分离（左键切换显隐、右键弹出菜单）；接入无权限弹窗的 `NSWindow.occlusionState` 原生遮挡检测与后台省电联动，并清理 macOS 编译期 `occlusion` 与 `winmon` 的 6 条 `dead_code` 告警。
+2026-12-20 | 1.0.55 | 补齐 macOS 4 项专属体验：纯菜单栏形态隐藏 Dock 图标（`LSUIElement` + `ActivationPolicy::Accessory`）；保留文件锁并新增本机 Unix Domain Socket 唤醒，二次启动可恢复并置前已有主窗后退出；菜单栏左右键交互分离（左键切换显隐、右键弹出菜单）；接入无权限弹窗的 `NSWindow.occlusionState` 原生遮挡检测与后台省电联动，并清理 macOS 编译期 `occlusion` 与 `winmon` 的 6 条 `dead_code` 告警（Feat_261220_1 macos体验补齐）。
 
 2026-12-12 | 1.0.54 | 用量详情的重置周期支持 Antigravity 和 Codex 本机直采，合并 Desktop 与 CLI 用量，按 Antigravity 模型池分别估值。本机周期历史仅复用已有额度读数，无需额外请求。
 
@@ -338,4 +338,4 @@ python scripts/verify_routing_window.py
 | [Feat_261021_1](docs/feat/Feat_261021_1_窗口横竖自适应.md) | 窗口横竖自适应 | 测试 | 原生宽/高缩放、横竖重排及工作区下限已接入，待用户体验确认。 |
 | [Feat_261021_2](docs/feat/Feat_261021_2_实时会话与单次统计.md) | 实时会话与单次统计 | 测试 | 14 项 Rust 自测与实际 WebView2 隔离验收通过；请求中动画、名称和本次指标已接入。 |
 | [Feat_261021_3](docs/feat/Feat_261021_3_额度侧栏与磨砂布局.md) | 额度侧栏与磨砂布局 | 测试 | 接入 Magpie USD 估值、最近账号额度，调整横竖来源布局、磨砂与强度色。 |
-| [Feat_261220_1](docs/feat/Feat_261220_1_macos体验补齐.md) | macos体验补齐 | 测试 | 已补齐 4 项 macOS 体验并升至 1.0.55，Windows/macmini 全量单测与零告警 ARM64 打包通过，待独立测试与人工复测。 |
+| [Feat_261220_1](docs/feat/Feat_261220_1_macos体验补齐.md) | macos体验补齐 | 已关闭 | 已补齐 macOS 纯菜单栏形态、Unix Socket 二次唤醒、托盘左右键分离与原生遮挡省电并升至 1.0.55；独立盲测 TT2 与 Windows/macmini 编译单测通过，人工复测已按确认卡跳过接受关闭（实机菜单栏/遮挡体感保留在 §5 遗留说明）。 |

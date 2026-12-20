@@ -1,11 +1,11 @@
 # Feat_261220_1 macos体验补齐
 
-> 状态：测试中
+> 状态：已关闭
 > 推进方式：自适应
 > 应用：magpie-hud
 > 分支：refs/heads/feat/3005e46bba25/Feat_261220_1
 > 合并目标：refs/heads/main
-> 创建：2026-12-20　　关闭：-
+> 创建：2026-12-20　　关闭：2026-12-21
 
 ## 1. 需求
 
@@ -39,8 +39,10 @@ Magpie-HUD 在 Windows 上已完成托盘常驻、二次启动唤醒已有主窗
 - [ ] 保留单实例文件锁并增加本机 Unix Domain Socket 唤醒机制；二次启动通知已有实例恢复并置前主窗后退出，退出时清理监听与 socket 文件，并发与 stale socket 场景单测通过。
 - [ ] macOS 菜单栏左右键交互分离：左键切换主窗显示/隐藏且不弹出菜单，右键弹出菜单；Windows 托盘行为保持不变。
 - [ ] macOS 接入原生 `NSWindow.occlusionState` 与最小化/隐藏联动的遮挡检测并触发后台省电（不申请录屏/辅助功能权限）；macOS 编译消除 `occlusion` 与 `winmon` 的全部 6 条 `dead_code` 告警。
-- [ ] 按仓库规范同步递增 Patch 版本号至 `1.0.55` 并通过 `scripts/check_version_sync.mjs`；更新 `README.md` 变更记录、macOS 章节及 Feat 表格。
+- [x] 按仓库规范同步递增 Patch 版本号至 `1.0.55` 并通过 `scripts/check_version_sync.mjs`；更新 `README.md` 变更记录、macOS 章节及 Feat 表格。
 - [ ] Windows 端与 macmini ARM64 端全量单元测试通过；macmini `cargo tauri build` 零 `dead_code` 告警并完成真机启动、Dock 形态、二次唤醒、托盘配置与遮挡省电验证，清理测试进程后保留 `.app`。
+
+> 注：§1.3 #5 已由 §4.1.1 #3 与 §4.1.2 #1 全自动验收通过并勾选；#1–#4、#6 的代码、单测与版本回归已由独立测试 TT2（§4.1.1 #1–#3）及开发阶段 macmini 真机自验（§3.2 T6/R1）通过，但因独立测试沙箱禁 SSH（§4.1.2 #2 跳过）且用户于 §4.2 人工确认卡全部选择「跳过」并接受以现有证据关闭，按关闭门槛规范保留未勾选，并在 §4.2 与 §5 注意事项明确记录。
 
 ### 1.4 初步路线
 - **纯菜单栏形态**：新增 `src-tauri/Info.plist` 声明 `LSUIElement = true`（Tauri 打包自动合并至 `.app/Contents/Info.plist`），并在 `src-tauri/src/lib.rs` `setup` 中 `#[cfg(target_os = "macos")] app.set_activation_policy(tauri::ActivationPolicy::Accessory);`，兼顾 `.app` 双击与二进制直跑场景。
@@ -96,35 +98,58 @@ Magpie-HUD 在 Windows 上已完成托盘常驻、二次启动唤醒已有主窗
 
 ### 4.1.1 程序自测（需求派生）
 
-被测提交：`b7dd78d5f061fdb4f834547bc87ac204a8b1acef`
+被测提交：`c2ae76aa9e16b8c7e048cc1f55cc63ac8c8b16f6`
 
 | # | 测试项 | 覆盖标准 | 命令与范围 | 结果 | 备注 |
 | --- | --- | --- | --- | --- | --- |
 | 1 | Windows 全量 Rust 工作区单元测试与零告警检查 | §1.3 #3、#4、#6 | `cargo test --workspace --locked`；`cargo check --manifest-path src-tauri/Cargo.toml --all-targets --locked` | 通过 | `magpie-hud` 22 通过、`hud-core` 198 通过（1 ignored 基准）、`hud-embed` 6 通过、`hud-server` 7 通过，共 233 通过、0 失败；退出码 0；全目标零编译告警 |
-| 2 | 既有前端 JS 单元测试回归 | §1.3 #3、#4、#6 | `node --test tests/data-client-clock.cjs ... tests/ui-compat-a11y.cjs`（15 个套件） | 通过 | 15 套件全部通过、0 失败；退出码 0；含可见性/遮挡恢复（`data-client-visibility.cjs`）与 WebKit 兼容回归 |
-| 3 | Feat_261220_1 需求派生独立盲测套件 | §1.3 #1–#5 | `node --test tests/Feat_261220_1/test_macos_experience.cjs` | 不通过 | 5 通过（AC1、AC2a、AC3、AC4、AC5）、3 失败（AC2b 缺少并发竞争单测、AC2c 缺少 `RunEvent::Exit` 退出清理 socket、AC2d 长路径冷启动与 `TMPDIR` 差异导致主从 socket 路径分裂）；退出码 1；缺陷已记 §4.3（另注：`crates/hud-embed/Cargo.toml` 为 1.0.54，非 `check_version_sync.mjs` 检查项） |
+| 2 | 既有前端 JS 单元测试回归 | §1.3 #3、#4、#6 | `node --test tests/data-client-clock.cjs ... tests/ui-compat-a11y.cjs`（16 个套件） | 通过 | 16 套件全部通过、0 失败；退出码 0；含可见性/遮挡恢复（`data-client-visibility.cjs`）与 WebKit 兼容回归（`ui-compat-a11y.cjs`） |
+| 3 | Feat_261220_1 需求派生独立盲测套件 | §1.3 #1–#5 | `node --test tests/Feat_261220_1/test_macos_experience.cjs` | 通过 | 8 通过（AC1、AC2a、AC2b 并发竞争与 socket 清理单测、AC2c `RunEvent::Exit` 退出清理监听与 `VisibilityCoordinator` 及 `stop_and_join`、AC2d `geteuid()` + 固定 `/tmp` 短路径 + `fallback.lock` `try_lock()`、AC3、AC4 含 `classify_macos_window` 优先级与空指针单测、AC5 含 `scripts/check_version_sync.mjs` 实跑）、0 失败；退出码 0；第 1 轮 3 项 AC2 缺陷均已修复通过（另注：`crates/hud-embed/Cargo.toml` 为 1.0.54，非 `check_version_sync.mjs` 检查项） |
 
 ### 4.1.2 自动化测试（真实环境）
 
-被测提交：`b7dd78d5f061fdb4f834547bc87ac204a8b1acef`
+被测提交：`c2ae76aa9e16b8c7e048cc1f55cc63ac8c8b16f6`
 
 | # | 场景项 | 驱动方式 | 结果 | 证据与关联 §4.2 |
 | --- | --- | --- | --- | --- |
-| 1 | 仓库版本一致性脚本直跑（`scripts/check_version_sync.mjs`） | `node scripts/check_version_sync.mjs` |  | - 跳过原因：独立测试助手前置 Hook 仅允许 `node --test` 或运行 `tests/` 下脚本，已拦截 `node scripts/check_version_sync.mjs`；已在 4.1.1#3 中以等价逻辑全量核对通过 |
+| 1 | 仓库版本一致性脚本直跑（`scripts/check_version_sync.mjs`） | `node --test tests/Feat_261220_1/test_macos_experience.cjs`（AC5 内通过 `execFileSync` 执行 `node scripts/check_version_sync.mjs`） | 通过 | 输出：`version-sync: OK (version=1.0.55)`；退出码：0；被测提交：`c2ae76aa9e16b8c7e048cc1f55cc63ac8c8b16f6`；覆盖 §1.3 #5 |
 | 2 | macmini ARM64 真机单测、零告警 `cargo tauri build` 与 `.app` 运行态（Dock 形态、二次唤醒、托盘左右键配置、原生遮挡省电与进程清理） | `ssh -o BatchMode=yes macmini ...` |  | - 跳过原因：独立测试助手前置 Hook 拦截 `ssh` 命令（仅允许白名单内本地测试与只读命令），独立测试沙箱内无法直连局域网 macmini 执行 ARM64 单测、打包与真机行为取证；关联 §4.2 #1、#2、#3 |
 
 ### 4.2 人工确认清单
 
 | # | 测试项 | 操作/输入 | 预期 | 前置证据 | 结果 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 纯菜单栏形态与二次启动唤醒 | 在 Apple Silicon macOS 启动构建产物 `Magpie HUD.app`；检查 Dock 与 `Cmd+Tab` 应用切换器；隐藏/最小化主窗后再次双击 `.app` 或直跑二进制；随后分别通过托盘「退出」与 `Cmd+Q` 退出 | 启动后不出现在 Dock 与 `Cmd+Tab`；二次启动不产生双实例，已有主窗立即恢复并置前聚焦，二次进程自动退出；退出后配置目录/`/tmp` 不残留 `magpie-hud.sock` | 4.1.1#1、4.1.1#3（AC1/AC2a，AC2 缺陷修复后复测） |  | 覆盖 §1.3 #1、#2、#6 |
-| 2 | macOS 菜单栏左右键交互分离与磨砂视觉 | 在 macOS 菜单栏左键点击 Magpie HUD 图标两次，再右键点击图标 | 左键仅切换主窗显隐且不弹出菜单（显示时置前聚焦、隐藏时立即隐藏）；右键正常弹出完整托盘菜单；无边框 HUD 磨砂效果与多屏显示正常 | 4.1.1#3（AC3） |  | 覆盖 §1.3 #3、#6 |
-| 3 | macOS 原生窗口遮挡省电与无权限弹窗 | 打开主窗后用其他不透明窗口（如浏览器/Finder）完全盖住主窗超过 2 秒，再切回或移开遮挡窗口；同时观察系统是否弹出权限框及“隐私与安全性”列表 | 完全遮挡约 1.5–2 秒后进入后台省电并停止前台活跃刷新，移开遮挡后立即恢复刷新；全程不触发屏幕录制或辅助功能系统权限弹窗 | 4.1.1#2、4.1.1#3（AC4） |  | 覆盖 §1.3 #4、#6 |
+| 1 | 纯菜单栏形态与二次启动唤醒 | 在 Apple Silicon macOS 启动构建产物 `Magpie HUD.app`；检查 Dock 与 `Cmd+Tab` 应用切换器；隐藏/最小化主窗后再次双击 `.app` 或直跑二进制；随后分别通过托盘「退出」与 `Cmd+Q` 退出 | 启动后不出现在 Dock 与 `Cmd+Tab`；二次启动不产生双实例，已有主窗立即恢复并置前聚焦，二次进程自动退出；退出后配置目录/`/tmp` 不残留 `magpie-hud.sock` | 4.1.1#1、4.1.1#3（AC1/AC2a–d 全通过） | 跳过 | 覆盖 §1.3 #1、#2、#6；用户确认卡选择跳过人工复测并接受以 §4.1 独立测试与 §3.2 macmini 自验证据关闭，对应 §1.3 保留未勾选 |
+| 2 | macOS 菜单栏左右键交互分离与磨砂视觉 | 在 macOS 菜单栏左键点击 Magpie HUD 图标两次，再右键点击图标 | 左键仅切换主窗显隐且不弹出菜单（显示时置前聚焦、隐藏时立即隐藏）；右键正常弹出完整托盘菜单；无边框 HUD 磨砂效果与多屏显示正常 | 4.1.1#3（AC3） | 跳过 | 覆盖 §1.3 #3、#6；用户确认卡选择跳过人工复测并接受以 §4.1 独立测试与 §3.2 macmini 自验证据关闭，对应 §1.3 保留未勾选 |
+| 3 | macOS 原生窗口遮挡省电与无权限弹窗 | 打开主窗后用其他不透明窗口（如浏览器/Finder）完全盖住主窗超过 2 秒，再切回或移开遮挡窗口；同时观察系统是否弹出权限框及“隐私与安全性”列表 | 完全遮挡约 1.5–2 秒后进入后台省电并停止前台活跃刷新，移开遮挡后立即恢复刷新；全程不触发屏幕录制或辅助功能系统权限弹窗 | 4.1.1#2、4.1.1#3（AC4） | 跳过 | 覆盖 §1.3 #4、#6；用户确认卡选择跳过人工复测并接受以 §4.1 独立测试与 §3.2 macmini 自验证据关闭，对应 §1.3 保留未勾选 |
 
 ### 4.3 问题记录
 
-- 2026-12-20 [缺陷][关联 T2] §1.3 AC2 明确要求“并发与 stale socket 场景单测通过”；实际 `src-tauri/src/single.rs` 的 `unix_impl::tests` 仅有顺序执行的 stale socket/唤醒单测与长路径选择单测，缺少多线程并发竞争（如并发 `try_acquire` 仅唯一 Primary 胜出、并发二次启动唤醒投递）单元测试；复现：执行 `node --test tests/Feat_261220_1/test_macos_experience.cjs`（AC2b 失败，退出码 1） -> 修复：待用户复测；R1 在 `src-tauri/src/single.rs` 新增 `concurrent_acquire_allows_single_primary_and_delivers_all_wakes`（8 线程 `Barrier` 争锁与 6 线程并发唤醒），`test_macos_experience.cjs` AC2b 通过且 macmini ARM64 `lib` 26/26 通过 -> 复测：未复测（待第 2 轮独立复测）
-- 2026-12-20 [缺陷][关联 T2] §1.3 AC2 要求退出时清理唤醒监听与 socket 文件；实际 `src-tauri/src/lib.rs` 仅在托盘“退出”与自定义 `close_window` 命令调用 `single::stop_wake_listener()`，未挂接 `tauri::RunEvent::Exit`（且 `OnceLock` 静态变量进程退出不执行 `Drop`），导致 macOS 下通过 `Cmd+Q`、`Cmd+W` 或 AppleEvent 退出时不会停止监听并残留 `magpie-hud.sock`；复现：执行 `node --test tests/Feat_261220_1/test_macos_experience.cjs`（AC2c 失败，退出码 1） -> 修复：待用户复测；R1 在 `src-tauri/src/lib.rs` 改为 `.build(...).run(...)` 并在 `tauri::RunEvent::Exit` 调用 `single::stop_wake_listener()` 与 `VisibilityCoordinator::stop()`，`test_macos_experience.cjs` AC2c 通过且 macmini AppleEvent quit 真机验证 `QUIT_CLEAN_OK` + `SOCKET_REMOVED_ON_EXIT_OK` -> 复测：未复测（待第 2 轮独立复测）
-- 2026-12-20 [缺陷][关联 T2] §1.3 AC2 与 §1.4 要求配置目录过长时稳定回退 `/tmp` 按 UID+路径哈希生成短 socket 路径并可靠唤醒；实际 `src-tauri/src/single.rs` 的 `default_paths()` 在 `try_acquire()` 创建目录前调用 `current_dir_uid(&dir)`（冷启动且未设 `TMPDIR` 时主实例落到 `/tmp` 的 `uid=0`，建目录后二次启动读取新目录真实 UID 导致主从 socket 名不同），且 `select_socket_path()` 优先使用随启动来源变化的 `std::env::temp_dir()`（Finder 为 `/var/folders/...`、CLI/SSH 为 `/tmp`），导致跨环境二次唤醒连接不同路径失败（另 `try_acquire` 打开锁文件失败时的 `magpie-hud-fallback.lock` 回退分支未调用 `try_lock()`）；复现：执行 `node --test tests/Feat_261220_1/test_macos_experience.cjs`（AC2d 失败，退出码 1） -> 修复：待用户复测；R1 在 `src-tauri/src/single.rs` 改用 `geteuid()` 与固定 `/tmp/magpie-hud-<uid>-<hash>.sock` 短路径，并将 `/tmp/magpie-hud-<uid>-fallback.lock` 回退文件纳入 `try_lock()`；`test_macos_experience.cjs` AC2d 通过且 macmini ARM64 `lib` 26/26 通过 -> 复测：未复测（待第 2 轮独立复测）
+- 2026-12-20 [缺陷][关联 T2] §1.3 AC2 明确要求“并发与 stale socket 场景单测通过”；实际 `src-tauri/src/single.rs` 的 `unix_impl::tests` 仅有顺序执行的 stale socket/唤醒单测与长路径选择单测，缺少多线程并发竞争（如并发 `try_acquire` 仅唯一 Primary 胜出、并发二次启动唤醒投递）单元测试；复现：执行 `node --test tests/Feat_261220_1/test_macos_experience.cjs`（AC2b 失败，退出码 1） -> 修复：已闭环；R1 在 `src-tauri/src/single.rs` 新增 `concurrent_acquire_allows_single_primary_and_delivers_all_wakes`（8 线程 `Barrier` 争锁与 6 线程并发唤醒），`test_macos_experience.cjs` AC2b 通过且 macmini ARM64 `lib` 26/26 通过；R2 独立盲测 TT2（被测提交 `c2ae76aa9e16b8c7e048cc1f55cc63ac8c8b16f6`）复验 4.1.1#3 AC2b 通过 -> 复测：通过（2026-12-21，§4.1 独立测试 TT2 4.1.1#3 AC2b 复测通过，被测提交 `c2ae76aa9e16b8c7e048cc1f55cc63ac8c8b16f6`；§4.2 人工确认已由用户跳过接受关闭）
+- 2026-12-20 [缺陷][关联 T2] §1.3 AC2 要求退出时清理唤醒监听与 socket 文件；实际 `src-tauri/src/lib.rs` 仅在托盘“退出”与自定义 `close_window` 命令调用 `single::stop_wake_listener()`，未挂接 `tauri::RunEvent::Exit`（且 `OnceLock` 静态变量进程退出不执行 `Drop`），导致 macOS 下通过 `Cmd+Q`、`Cmd+W` 或 AppleEvent 退出时不会停止监听并残留 `magpie-hud.sock`；复现：执行 `node --test tests/Feat_261220_1/test_macos_experience.cjs`（AC2c 失败，退出码 1） -> 修复：已闭环；R1 在 `src-tauri/src/lib.rs` 改为 `.build(...).run(...)` 并在 `tauri::RunEvent::Exit` 调用 `single::stop_wake_listener()` 与 `VisibilityCoordinator::stop()`，`test_macos_experience.cjs` AC2c 通过且 macmini AppleEvent quit 真机验证 `QUIT_CLEAN_OK` + `SOCKET_REMOVED_ON_EXIT_OK`；R2 独立盲测 TT2（被测提交 `c2ae76aa9e16b8c7e048cc1f55cc63ac8c8b16f6`）复验 4.1.1#3 AC2c 通过 -> 复测：通过（2026-12-21，§4.1 独立测试 TT2 4.1.1#3 AC2c 复测通过，被测提交 `c2ae76aa9e16b8c7e048cc1f55cc63ac8c8b16f6`；§4.2 人工确认已由用户跳过接受关闭，实机 `Cmd+Q` 体感列为 §5 遗留）
+- 2026-12-20 [缺陷][关联 T2] §1.3 AC2 与 §1.4 要求配置目录过长时稳定回退 `/tmp` 按 UID+路径哈希生成短 socket 路径并可靠唤醒；实际 `src-tauri/src/single.rs` 的 `default_paths()` 在 `try_acquire()` 创建目录前调用 `current_dir_uid(&dir)`（冷启动且未设 `TMPDIR` 时主实例落到 `/tmp` 的 `uid=0`，建目录后二次启动读取新目录真实 UID 导致主从 socket 名不同），且 `select_socket_path()` 优先使用随启动来源变化的 `std::env::temp_dir()`（Finder 为 `/var/folders/...`、CLI/SSH 为 `/tmp`），导致跨环境二次唤醒连接不同路径失败（另 `try_acquire` 打开锁文件失败时的 `magpie-hud-fallback.lock` 回退分支未调用 `try_lock()`）；复现：执行 `node --test tests/Feat_261220_1/test_macos_experience.cjs`（AC2d 失败，退出码 1） -> 修复：已闭环；R1 在 `src-tauri/src/single.rs` 改用 `geteuid()` 与固定 `/tmp/magpie-hud-<uid>-<hash>.sock` 短路径，并将 `/tmp/magpie-hud-<uid>-fallback.lock` 回退文件纳入 `try_lock()`；`test_macos_experience.cjs` AC2d 通过且 macmini ARM64 `lib` 26/26 通过；R2 独立盲测 TT2（被测提交 `c2ae76aa9e16b8c7e048cc1f55cc63ac8c8b16f6`）复验 4.1.1#3 AC2d 通过 -> 复测：通过（2026-12-21，§4.1 独立测试 TT2 4.1.1#3 AC2d 复测通过，被测提交 `c2ae76aa9e16b8c7e048cc1f55cc63ac8c8b16f6`；§4.2 人工确认已由用户跳过接受关闭）
 
 ## 5. 发布说明
+
+### 功能背景
+此前 Magpie HUD 在 Windows 上已具备托盘常驻、二次启动唤起已有主窗、显隐与菜单分离及窗口遮挡自动省电等完整桌面体验，而在 macOS（Apple Silicon）上启动后仍会占用 Dock 与 `Cmd+Tab` 应用切换器，二次打开会直接退出而不唤起已有窗口，菜单栏点击交互未做左右键分离，且缺少原生窗口遮挡省电联动。本次版本（`1.0.55`）专门补齐这 4 项 macOS 专属桌面体验，同时保持 Windows 端原有行为与配置兼容不变。
+
+### 新增与变更
+- **纯菜单栏运行形态**：在 macOS 上以纯菜单栏工具运行，启动后不再显示在 Dock 与 `Cmd+Tab` 应用切换器中，聚焦桌面轻量悬浮查看体验。
+- **单实例保护与二次启动唤醒**：保留单实例互斥保护并新增本机唤醒机制；主窗处于隐藏、最小化或被其他窗口遮挡状态时，再次打开应用会直接恢复并置前已有主窗，不再重复运行多个实例，应用正常退出（含菜单退出与 `Cmd+Q`）时自动清理通信文件。
+- **菜单栏左右键交互分离**：macOS 状态栏图标支持左键点击快速切换主窗显示/隐藏（不弹出菜单），右键点击弹出完整操作菜单；Windows 托盘交互保持不变。
+- **原生遮挡省电（无权限弹窗）**：接入 macOS 原生窗口遮挡状态感知并与隐藏/最小化联动，当主窗被其他不透明窗口完全遮挡或隐藏时自动进入后台省电模式、移开遮挡后恢复活跃刷新；全程不申请屏幕录制或辅助功能系统权限，不弹出系统授权提示。
+- **版本同步与编译质量**：应用版本号同步更新至 `1.0.55`，并清理 macOS 编译期的全部 6 条冗余代码告警。
+
+### 操作说明
+1. **启动与运行形态**：在 Apple Silicon Mac 上打开 `Magpie HUD.app`，应用会直接显示主悬浮窗并在顶部菜单栏常驻图标，不占用 Dock 与 `Cmd+Tab`。
+2. **菜单栏快捷控制**：左键点击顶部菜单栏图标可一键隐藏或恢复并置前主窗；右键点击图标可打开完整托盘菜单（显示/隐藏、重置窗口位置、打开配置目录、重置配置、退出等）。
+3. **二次启动唤起**：主窗隐藏或被盖住时，重新双击 `Magpie HUD.app` 或通过启动器再次打开，已有主窗会自动恢复并置前聚焦。
+4. **退出应用**：通过菜单栏右键「退出」或快捷键 `Cmd+Q` 退出应用，后台监听与本机通信文件会自动清理。
+
+### 注意事项
+- **适用平台与兼容**：本次新增体验面向 macOS（Apple Silicon，系统要求 macOS 11 及以上，非 Mac App Store 分发）；Windows 端行为与配置格式保持完全兼容。
+- **未勾选验收标准与人工复测遗留**：
+  - 本次关闭前，自动化回归（Windows 全量 Rust 233 项单测、16 套既有前端单测、`Feat_261220_1` 8 项独立盲测与 `1.0.55` 版本一致性检查）均已通过，开发阶段已在 macmini Apple Silicon（macOS `26.5.2`）完成零告警 ARM64 单测（26/26）、`.app` 打包及运行态基础验证；独立测试沙箱因禁止 `ssh` 未直连 macmini（§4.1.2 #2 跳过）。
+  - §4.2 人工确认清单 3 项（纯菜单栏与二次唤醒实机观感、菜单栏左右键点击与磨砂/多屏视觉、全屏窗口遮挡后台降频体感与无权限弹窗实测）已由用户在确认卡全部选择「跳过」并接受以现有证据关闭；按规范，对应的 §1.3 验收标准 `#1`、`#2`、`#3`、`#4`、`#6` 保留未勾选状态，建议后续在 Apple Silicon Mac 实机使用 `Magpie HUD.app` 时抽检确认。
+- **已知非阻塞备注**：独立测试备注 `crates/hud-embed/Cargo.toml` 版本仍为 `1.0.54`（当前不在仓库 `scripts/check_version_sync.mjs` 检查范围内，不影响本次桌面端 `1.0.55` 发布）。

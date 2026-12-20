@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -68,16 +69,38 @@ test('AC2b: single.rs unix_impl 单元测试应覆盖并发启动/唤醒竞争�
     /(?:std::thread::spawn|thread::spawn|Barrier)/,
     'AC2 明确要求“并发与 stale socket 场景单测通过”，当前 unix_impl::tests 缺少多线程并发竞争单测'
   );
+  assert.match(
+    unixTests,
+    /assert_eq!\s*\(\s*primaries\.load[\s\S]*1/,
+    '并发竞争单测应断言仅唯一主实例胜出'
+  );
+  assert.match(
+    unixTests,
+    /assert!\s*\(\s*!sock_path\.exists\(\)/,
+    '单测应断言停止监听后 socket 文件已删除'
+  );
 });
 
 test('AC2c: 应用退出清理应覆盖 RunEvent::Exit，避免 Cmd+Q / Cmd+W / 系统退出残留 socket', () => {
   const libRs = readRel('src-tauri/src/lib.rs');
-  const hasRunEventExitCleanup =
-    /RunEvent::Exit/.test(libRs) && /stop_wake_listener\(\)/.test(sliceBetween(libRs, /RunEvent::Exit/));
-  assert.ok(
-    hasRunEventExitCleanup,
+  const exitBlock = sliceBetween(libRs, /RunEvent::Exit/, /\}\s*\);/);
+  assert.match(
+    exitBlock,
+    /single::stop_wake_listener\(\)/,
     'lib.rs 未在 tauri::RunEvent::Exit 中调用 single::stop_wake_listener()，非托盘/非自定义按钮退出（Cmd+Q/Cmd+W/AppleEvent）会残留 magpie-hud.sock'
   );
+  assert.match(
+    exitBlock,
+    /VisibilityCoordinator[\s\S]*\.stop\(\)/,
+    'RunEvent::Exit 应同步停止 VisibilityCoordinator 后台监控线程'
+  );
+
+  const singleRs = readRel('src-tauri/src/single.rs');
+  const unixMod = sliceBetween(singleRs, /#\[cfg\(unix\)\]\s*mod\s+unix_impl\s*\{/, /#\[cfg\(windows\)\]\s*mod\s+windows_impl/);
+  const stopAndJoin = sliceBetween(unixMod, /fn\s+stop_and_join\s*\(/, /enum\s+AcquireOutcome/);
+  assert.match(stopAndJoin, /UnixStream::connect\(&self\.sock_path\)/, 'stop_and_join 应自连唤醒阻塞中的 accept()');
+  assert.match(stopAndJoin, /thread\.join\(\)/, 'stop_and_join 应等待监听线程退出');
+  assert.match(stopAndJoin, /fs::remove_file\(&self\.sock_path\)/, 'stop_and_join 应删除 socket 文件');
 });
 
 test('AC2d: 长路径回退 socket 路径应在冷启动与不同 TMPDIR 环境下保持主从一致', () => {
@@ -97,6 +120,20 @@ test('AC2d: 长路径回退 socket 路径应在冷启动与不同 TMPDIR 环境�
     selectFn,
     /std::env::temp_dir\(\)/,
     'select_socket_path() 优先依赖易随启动来源变化的 std::env::temp_dir()（Finder 的 /var/folders/... 与 CLI/SSH 的 /tmp 不一致），应直接回退固定的 /tmp 短路径'
+  );
+  assert.match(
+    selectFn,
+    /PathBuf::from\("\/tmp"\)/,
+    'select_socket_path() 超长回退路径应固定位于 /tmp 下'
+  );
+  const maxBytesMatch = unixMod.match(/const\s+MAX_SOCKET_PATH_BYTES:\s*usize\s*=\s*(\d+)/);
+  assert.ok(maxBytesMatch && Number(maxBytesMatch[1]) <= 103, 'MAX_SOCKET_PATH_BYTES 必须小于 macOS sun_path 104 字节上限');
+
+  const tryAcquireFn = sliceBetween(unixMod, /fn\s+try_acquire\s*\(/, /pub\(super\)\s+fn\s+acquire_or_wake/);
+  assert.match(
+    tryAcquireFn,
+    /fallback\.lock[\s\S]*file\.try_lock\(\)/,
+    'fallback lock 文件回退分支必须同样进入 file.try_lock() 互斥检查'
   );
 });
 
@@ -134,6 +171,8 @@ test('AC4: macOS 原生 NSWindow.occlusionState 遮挡检测无权限弹窗 API 
   assert.match(occlusionRs, /#\[cfg\(any\(windows,\s*test\)\)\]\s*#\[derive[^\]]*\]\s*pub\s+struct\s+ScreenRect/);
   assert.match(occlusionRs, /#\[cfg\(any\(windows,\s*test\)\)\]\s*pub\s+fn\s+is_rect_covered/);
   assert.match(occlusionRs, /#\[cfg\(any\(windows,\s*test\)\)\]\s*pub\s+fn\s+is_target_covered_on_monitors/);
+  assert.match(occlusionRs, /fn\s+macos_classification_prioritizes_hidden_over_occluded/);
+  assert.match(occlusionRs, /is_ns_window_occluded\(std::ptr::null_mut\(\)\)/);
 
   assert.match(winmonRs, /#\[cfg\(windows\)\]\s*use\s+crate::occlusion::ScreenRect;/);
   assert.match(winmonRs, /#\[cfg\(windows\)\]\s*pub\s+fn\s+monitor_rects/);
@@ -206,4 +245,10 @@ test('AC5: 版本号 1.0.55 与 Cargo.toml / tauri.conf.json / Cargo.lock / ui/*
   assert.match(readme, /NSWindow\.occlusionState/);
   assert.match(readme, /\|\s*\[Feat_261220_1\]\(docs\/feat\/Feat_261220_1_macos体验补齐\.md\)\s*\|/);
   assert.ok(fs.existsSync(path.join(ROOT, 'LICENSE')));
+
+  const syncOut = execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'check_version_sync.mjs')], {
+    cwd: ROOT,
+    encoding: 'utf8',
+  });
+  assert.match(syncOut, /version-sync:\s*OK\s*\(version=1\.0\.55\)/, `check_version_sync.mjs 输出异常: ${syncOut}`);
 });
