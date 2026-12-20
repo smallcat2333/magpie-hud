@@ -4,6 +4,7 @@
 //! Windows 下沿 Z-order 向上检查不透明顶层窗口，保守判断 100% 遮挡。
 
 /// 物理像素矩形，采用半开区间 `[left, right) × [top, bottom)`。
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScreenRect {
     pub left: i32,
@@ -12,6 +13,7 @@ pub struct ScreenRect {
     pub bottom: i32,
 }
 
+#[cfg(any(windows, test))]
 impl ScreenRect {
     pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
         Self {
@@ -118,6 +120,7 @@ impl VisibilityTracker {
 
 /// 判断目标矩形是否被一组不透明遮挡矩形 100% 覆盖。
 /// 碎片过多时保守返回 `false`（视为可见），避免极端叠加场景误休眠或耗 CPU。
+#[cfg(any(windows, test))]
 pub fn is_rect_covered(target: ScreenRect, occluders: &[ScreenRect]) -> bool {
     if target.is_empty() {
         return true;
@@ -144,6 +147,7 @@ pub fn is_rect_covered(target: ScreenRect, occluders: &[ScreenRect]) -> bool {
 }
 
 /// 将目标矩形裁切到显示器并集后再判断覆盖：屏幕外的部分不阻拦休眠。
+#[cfg(any(windows, test))]
 pub fn is_target_covered_on_monitors(
     target: ScreenRect,
     monitors: &[ScreenRect],
@@ -178,7 +182,82 @@ pub fn probe_hwnd(raw_hwnd: isize) -> WindowVisibility {
     probe_windows_hwnd(raw_hwnd)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn classify_macos_window(visible: bool, minimized: bool, occluded: bool) -> WindowVisibility {
+    if !visible || minimized {
+        WindowVisibility::Hidden
+    } else if occluded {
+        WindowVisibility::Occluded
+    } else {
+        WindowVisibility::Visible
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "objc")]
+extern "C" {
+    fn objc_getClass(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn sel_registerName(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn objc_msgSend();
+}
+
+/// 通过 AppKit 原生 `NSWindow.occlusionState` 判断窗口是否被完全遮挡或位于其他 Space。
+/// 该 API 不触发屏幕录制或辅助功能权限弹窗；必须在主线程调用。
+#[cfg(target_os = "macos")]
+pub fn is_ns_window_occluded(ns_window: *mut std::ffi::c_void) -> bool {
+    if ns_window.is_null() {
+        return false;
+    }
+    const NS_WINDOW_OCCLUSION_STATE_VISIBLE: usize = 1 << 1;
+    unsafe {
+        let sel = sel_registerName(c"occlusionState".as_ptr());
+        let get_state: extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> usize =
+            std::mem::transmute(objc_msgSend as *const ());
+        let state = get_state(ns_window, sel);
+        (state & NS_WINDOW_OCCLUSION_STATE_VISIBLE) == 0
+    }
+}
+
+/// 在 Accessory 纯菜单栏形态下激活应用以将唤醒后的窗口可靠置前。
+#[cfg(target_os = "macos")]
+pub fn activate_macos_app() {
+    unsafe {
+        let cls = objc_getClass(c"NSApplication".as_ptr());
+        if cls.is_null() {
+            return;
+        }
+        let shared_sel = sel_registerName(c"sharedApplication".as_ptr());
+        let get_shared: extern "C" fn(
+            *mut std::ffi::c_void,
+            *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void = std::mem::transmute(objc_msgSend as *const ());
+        let app = get_shared(cls, shared_sel);
+        if app.is_null() {
+            return;
+        }
+        let activate_sel = sel_registerName(c"activateIgnoringOtherApps:".as_ptr());
+        let activate: extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, bool) =
+            std::mem::transmute(objc_msgSend as *const ());
+        activate(app, activate_sel, true);
+    }
+}
+
+/// 在主线程安全读取 macOS 窗口的隐藏/最小化与 `NSWindow.occlusionState` 可见性。
+#[cfg(target_os = "macos")]
+pub fn probe_macos_window_on_main(window: &tauri::WebviewWindow) -> WindowVisibility {
+    let visible = window.is_visible().unwrap_or(false);
+    let minimized = window.is_minimized().unwrap_or(false);
+    if !visible || minimized {
+        return WindowVisibility::Hidden;
+    }
+    let occluded = window
+        .ns_window()
+        .map(is_ns_window_occluded)
+        .unwrap_or(false);
+    classify_macos_window(visible, minimized, occluded)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn probe_window(window: &tauri::WebviewWindow) -> WindowVisibility {
     if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
         return WindowVisibility::Hidden;
@@ -393,5 +472,27 @@ mod tests {
         // 隐藏到托盘立即休眠，不等待防抖
         assert!(!tracker.observe(WindowVisibility::Hidden));
         assert!(tracker.observe(WindowVisibility::Visible));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_classification_prioritizes_hidden_over_occluded() {
+        assert_eq!(
+            classify_macos_window(false, false, false),
+            WindowVisibility::Hidden
+        );
+        assert_eq!(
+            classify_macos_window(true, true, false),
+            WindowVisibility::Hidden
+        );
+        assert_eq!(
+            classify_macos_window(true, false, true),
+            WindowVisibility::Occluded
+        );
+        assert_eq!(
+            classify_macos_window(true, false, false),
+            WindowVisibility::Visible
+        );
+        assert!(!is_ns_window_occluded(std::ptr::null_mut()));
     }
 }
