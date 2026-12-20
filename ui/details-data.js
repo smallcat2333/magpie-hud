@@ -75,7 +75,7 @@
     if (filters.provider.size && !filters.provider.has(cycle.provider)) return false;
     if (!filters.accountKey.size) return true;
     const accounts = !cycle.localSource ? [cycle.account]
-      : cycle.provider === 'codex' ? ['ChatGPT', 'Codex Desktop', 'Codex CLI']
+      : cycle.provider === 'codex' ? ['ChatGPT', 'Codex Desktop', 'Codex CLI', 'Codex VS Code', 'Codex']
       : ['Antigravity Desktop', 'Antigravity CLI'];
     return accounts.some(account => filters.accountKey.has(JSON.stringify([cycle.provider, account])));
   }

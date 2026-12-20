@@ -1389,8 +1389,9 @@
     const scroll = list.scrollTop;
     const accounts = new Map();
     sessions.flatMap(session => [...(session.quotaRoutes || []), ...session.routes, ...(session.subagents || [])]).forEach(card => {
-      const key = JSON.stringify([card.provider.toLowerCase(), card.account]);
-      if (!accounts.has(key)) accounts.set(key, { card, models: new Set() });
+      const account = quotaRouteAccount(card);
+      const key = JSON.stringify([card.provider.toLowerCase(), account]);
+      if (!accounts.has(key)) accounts.set(key, { card: account === card.account ? card : { ...card, account }, models: new Set() });
       accounts.get(key).models.add(card.model);
     });
     const entries = [];
@@ -1591,6 +1592,19 @@
         marker.parentElement.setAttribute('aria-description', `当前时间，周期已过 ${elapsed.toFixed(1)}%${marker.dataset.monthEstimated === 'true' ? '（月周期估算）' : ''}`);
       }
     }
+  }
+
+  const LOCAL_CODEX_ACCOUNTS = new Set(['ChatGPT', 'Codex Desktop', 'Codex CLI', 'Codex VS Code', 'Codex']);
+
+  function isLocalCodexAccount(account) {
+    return LOCAL_CODEX_ACCOUNTS.has(String(account || '').trim());
+  }
+
+  function quotaRouteAccount(card) {
+    const providerLower = String(card?.provider || '').toLowerCase();
+    const account = card?.account || '';
+    if (providerLower === 'codex' && isLocalCodexAccount(account)) return 'ChatGPT';
+    return account;
   }
 
   function isChatGPTQuota(quota) {
