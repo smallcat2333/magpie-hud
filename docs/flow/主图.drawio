@@ -1,0 +1,275 @@
+<mxfile host="flow_coding">
+  <diagram id="page-1" name="主图">
+    <mxGraphModel grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1480" pageHeight="960" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <mxCell id="n1" value="启动或访问 Magpie HUD" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="610" y="30" width="240" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="note_n1" value="入口形态&lt;br&gt;1. 桌面悬浮窗（Windows / macOS，支持单实例唤醒）&lt;br&gt;2. 远端服务端提供的网页端视图&lt;br&gt;3. 宿主应用内嵌的只读运行时" style="shape=note;fcNote=1;whiteSpace=wrap;html=1;align=left;spacing=8;fillColor=#fff2cc;" vertex="1" parent="n1">
+          <mxGeometry x="1" y="0" width="300" height="110" relative="1" as="geometry">
+            <mxPoint x="16" y="16" as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="d1" value="数据源模式？" style="rhombus;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="640" y="130" width="180" height="80" as="geometry" />
+        </mxCell>
+
+        <mxCell id="n2" value="采集 Magpie 网关与日志" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="280" y="260" width="220" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="note_n2" value="只读轮询本机回环 Magpie 网关的实时路由、并发、额度与费用估值，按日增量监听完成用量日志（半行等待、去重），不修改 Magpie 也不读取模型调用密钥。" style="shape=note;fcNote=1;whiteSpace=wrap;html=1;align=left;spacing=8;fillColor=#fff2cc;" vertex="1" parent="n2">
+          <mxGeometry x="1" y="0" width="300" height="110" relative="1" as="geometry">
+            <mxPoint x="16" y="16" as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="n3" value="直采本机客户端与标题" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="530" y="260" width="220" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="note_n3" value="只读直采本机 Codex（ChatGPT / Codex CLI）与 Antigravity（Desktop / CLI）的会话、用量、运行态与额度（Antigravity 仅活跃且可见时经官方 CLI 冷却采集），并汇总本机与自定义会话标题快照，不保存聊天正文。" style="shape=note;fcNote=1;whiteSpace=wrap;html=1;align=left;spacing=8;fillColor=#fff2cc;" vertex="1" parent="n3">
+          <mxGeometry x="1" y="0" width="320" height="120" relative="1" as="geometry">
+            <mxPoint x="16" y="16" as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="n4" value="聚合账本、额度与实时快照" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="395" y="375" width="240" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="note_n4" value="归并多源主会话与子 Agent 关系，统一 Token、TPS、缓存命中与费用口径，维护账号额度历史与近 30 分钟并发/TPS 趋势，按账本变化增量推送快照。" style="shape=note;fcNote=1;whiteSpace=wrap;html=1;align=left;spacing=8;fillColor=#fff2cc;" vertex="1" parent="n4">
+          <mxGeometry x="1" y="0" width="300" height="110" relative="1" as="geometry">
+            <mxPoint x="16" y="16" as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="n5" value="远端鉴权与服务端同步" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="850" y="315" width="240" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="note_n5" value="服务器同机运行无界面 HUD Server 只读采集；桌面端凭系统凭据、网页端凭登录会话，通过独立 HUD 查看密钥鉴权接入，订阅实时快照流并代理历史与分页查询。一次仅接入单一权威数据源。" style="shape=note;fcNote=1;whiteSpace=wrap;html=1;align=left;spacing=8;fillColor=#fff2cc;" vertex="1" parent="n5">
+          <mxGeometry x="1" y="0" width="320" height="120" relative="1" as="geometry">
+            <mxPoint x="16" y="16" as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="d2" value="数据源是否正常？" style="rhombus;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="640" y="475" width="180" height="80" as="geometry" />
+        </mxCell>
+
+        <mxCell id="n6" value="保留末次数据并自动恢复" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="910" y="486" width="230" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="note_n6" value="实时路由、并发、日志监听、额度与远端连接各自维护独立健康状态；短暂断线或单通道异常时保留最后有效卡片与读数并提示过期，故障恢复后自动重同步。" style="shape=note;fcNote=1;whiteSpace=wrap;html=1;align=left;spacing=8;fillColor=#fff2cc;" vertex="1" parent="n6">
+          <mxGeometry x="1" y="0" width="300" height="110" relative="1" as="geometry">
+            <mxPoint x="16" y="16" as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="n7" value="筛选 Harness、会话与日期" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="600" y="605" width="260" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="note_n7" value="按 Harness / 调用来源、最近会话或单个会话筛选实时路由与统计；支持日期前后切换与月度用量热力日历查询历史单日统计。" style="shape=note;fcNote=1;whiteSpace=wrap;html=1;align=left;spacing=8;fillColor=#fff2cc;" vertex="1" parent="n7">
+          <mxGeometry x="1" y="0" width="300" height="100" relative="1" as="geometry">
+            <mxPoint x="16" y="16" as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="n8" value="实时路由、趋势与决策链" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="370" y="720" width="250" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="note_n8" value="展示来源经 Magpie 流向主会话与子 Agent 卡片、运行流动连线、15 秒首字未确认黄态提示、30 分钟并发/TPS 趋势、实时路由决策链与底部请求日志；随窗口宽窄与高矮自动切换横竖与紧凑密度。" style="shape=note;fcNote=1;whiteSpace=wrap;html=1;align=left;spacing=8;fillColor=#fff2cc;" vertex="1" parent="n8">
+          <mxGeometry x="1" y="0" width="320" height="120" relative="1" as="geometry">
+            <mxPoint x="16" y="16" as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="n9" value="当日统计、额度与模型分布" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="830" y="720" width="250" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="note_n9" value="展示当日 8 项核心指标（Token、TPS、费用估值、缓存命中、调用次数、均次费用、TTFT、任务耗时）及 7 日对比悬浮卡、24 小时迷你图、账号额度进度与重置倒计时（当前范围/全部账号），以及模型多维分布（Token/费用/TPS+TTFT/耗时）。" style="shape=note;fcNote=1;whiteSpace=wrap;html=1;align=left;spacing=8;fillColor=#fff2cc;" vertex="1" parent="n9">
+          <mxGeometry x="1" y="0" width="340" height="130" relative="1" as="geometry">
+            <mxPoint x="16" y="16" as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="n10" value="查看会话请求履历" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="370" y="845" width="250" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="note_n10" value="点击主会话或子 Agent 卡片展开逐次请求履历，查看完整路由组路径、执行状态、模型、耗时与费用估算；支持手动刷新并在隐藏时停止轮询。" style="shape=note;fcNote=1;whiteSpace=wrap;html=1;align=left;spacing=8;fillColor=#fff2cc;" vertex="1" parent="n10">
+          <mxGeometry x="1" y="0" width="300" height="100" relative="1" as="geometry">
+            <mxPoint x="16" y="16" as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="n11" value="用量详情多维分析" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="830" y="845" width="250" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="note_n11" value="独立用量详情窗口（网页端为同源页面），支持自定义日期区间、多维交叉筛选、时间趋势 / 分组对比 / 重置周期（含本机直采周期）分析，以及后端分页的逐次请求明细下钻。" style="shape=note;fcNote=1;whiteSpace=wrap;html=1;align=left;spacing=8;fillColor=#fff2cc;" vertex="1" parent="n11">
+          <mxGeometry x="1" y="0" width="320" height="110" relative="1" as="geometry">
+            <mxPoint x="16" y="16" as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="n12" value="偏好设置与连接管理" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="30" y="375" width="210" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="note_n12" value="常规项控制开机自启、窗口置顶、跨窗口账号打码与底部日志显隐；连接项支持测试、保存或清除远端连接并在本地/远端模式间切换（网页端仅保留连接信息、退出登录与账号打码）。" style="shape=note;fcNote=1;whiteSpace=wrap;html=1;align=left;spacing=8;fillColor=#fff2cc;" vertex="1" parent="n12">
+          <mxGeometry x="1" y="0" width="320" height="120" relative="1" as="geometry">
+            <mxPoint x="16" y="16" as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="n13" value="桌面窗口、托盘与低功耗调度" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1200" y="375" width="240" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="note_n13" value="桌面端提供单实例唤醒、多屏边界约束、主窗与详情窗位置记忆及系统托盘操作（显隐、重置位置、打开/重置配置、退出）；隐藏到托盘或完全被遮挡时切入低功耗待机，暂停采集与持续动画，恢复可见后立即重同步。" style="shape=note;fcNote=1;whiteSpace=wrap;html=1;align=left;spacing=8;fillColor=#fff2cc;" vertex="1" parent="n13">
+          <mxGeometry x="1" y="0" width="330" height="125" relative="1" as="geometry">
+            <mxPoint x="16" y="16" as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e1" value="加载数据源" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;" edge="1" parent="1" source="n1" target="d1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e2" value="桌面端运行" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="n1" target="n13">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1320" y="58" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e3" value="本地模式" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="d1" target="n2">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="730" y="232" />
+              <mxPoint x="390" y="232" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e4" value="本地模式" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="d1" target="n3">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="730" y="232" />
+              <mxPoint x="640" y="232" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e5" value="远端桌面 / 网页端" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="d1" target="n5">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="970" y="170" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e6" value="实时态与日志" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.3;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="n2" target="n4">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="390" y="346" />
+              <mxPoint x="467" y="346" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e7" value="直采与标题" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.7;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="n3" target="n4">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="640" y="346" />
+              <mxPoint x="563" y="346" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e8" value="本地快照" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="n4" target="d2">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="515" y="515" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e9" value="远端快照流" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="n5" target="d2">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="970" y="448" />
+              <mxPoint x="730" y="448" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e10" value="断线或异常" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;" edge="1" parent="1" source="d2" target="n6">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e11" value="正常" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;" edge="1" parent="1" source="d2" target="n7">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e12" value="展示旧读数" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.78;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="n6" target="n7">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1025" y="578" />
+              <mxPoint x="803" y="578" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e13" value="范围路由" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.3;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="n7" target="n8">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="678" y="690" />
+              <mxPoint x="495" y="690" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e14" value="范围统计" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.7;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="n7" target="n9">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="782" y="690" />
+              <mxPoint x="955" y="690" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e15" value="打开设置" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" edge="1" parent="1" source="n7" target="n12">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="135" y="634" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e16" value="切换连接" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="n12" target="d1">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="135" y="170" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e17" value="显隐与低功耗调度" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="n13" target="n7">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1320" y="634" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e18" value="点击会话 / 子 Agent 卡" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;" edge="1" parent="1" source="n8" target="n10">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e19" value="打开用量详情" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;" edge="1" parent="1" source="n9" target="n11">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
