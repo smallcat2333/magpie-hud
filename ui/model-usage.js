@@ -980,7 +980,20 @@
     render();
     return pending;
   }
-  setInterval(() => { if (!document.hidden && !window.HudData?.suspended) loadCosts(); }, 30000);
+  let costRefreshTimer = 0;
+  function stopCostRefresh() {
+    if (!costRefreshTimer) return;
+    if (typeof clearInterval === 'function') clearInterval(costRefreshTimer);
+    costRefreshTimer = 0;
+  }
+  function startCostRefresh() {
+    if (costRefreshTimer || document.hidden || window.HudData?.suspended) return;
+    costRefreshTimer = setInterval(() => {
+      if (document.hidden || window.HudData?.suspended) { stopCostRefresh(); return; }
+      loadCosts();
+    }, 30000);
+  }
+  startCostRefresh();
   const modeButtons = [...section.querySelectorAll('[data-model-mode]')];
   function syncModeButtons() {
     for (const button of modeButtons) {
@@ -1078,8 +1091,11 @@
     if (document.hidden || window.HudData?.suspended) {
       clearTimeout(carouselTimer);
       carouselTimer = 0;
+      stopCostRefresh();
     } else {
       scheduleCarousel();
+      loadCosts();
+      startCostRefresh();
     }
   };
   document.addEventListener('visibilitychange', syncCarouselVisibility);

@@ -38,15 +38,17 @@
   }
 
   class FlowCanvasLayer {
-    constructor(canvas) {
+    constructor(canvas, cacheKey = '') {
       this.canvas = canvas || null;
-      this.ctx = supportsFlowCanvas && this.canvas && typeof this.canvas.getContext === 'function'
+      this.cacheKey = cacheKey;
+      this.ctx = (supportsFlowCanvas || window.hudGpu?.supported) && this.canvas && typeof this.canvas.getContext === 'function'
         ? this.canvas.getContext('2d')
         : null;
-      this.supported = Boolean(this.ctx);
+      this.supported = Boolean(this.ctx && (supportsFlowCanvas || window.hudGpu?.supported));
       this.items = new Map();
       this.list = [];
       this.listDirty = false;
+      this.ribbonBatch = window.hudGpu?.RibbonBatchCache ? new window.hudGpu.RibbonBatchCache() : null;
       this.cssW = 0;
       this.cssH = 0;
       this.dpr = 0;
@@ -63,9 +65,13 @@
       return this.items.has(key);
     }
 
+    get gpuActive() {
+      return Boolean(this.ctx && this.ribbonBatch && window.hudGpu?.supported);
+    }
+
     syncSize(cssW, cssH) {
       if (!this.supported) return;
-      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const dpr = window.hudGpu ? window.hudGpu.clampDpr(window.devicePixelRatio || 1) : Math.min(2, Math.max(1, window.devicePixelRatio || 1));
       const nextW = Math.max(0, Math.round(cssW * dpr));
       const nextH = Math.max(0, Math.round(cssH * dpr));
       if (nextW !== this.pixelW || nextH !== this.pixelH || dpr !== this.dpr || cssW !== this.cssW || cssH !== this.cssH) {
@@ -81,34 +87,61 @@
 
     upsert(key, spec) {
       if (!this.supported) return;
+      const dash = spec.dash || FLOW_DASH_ACTIVE;
+      const dashOn = Array.isArray(dash) && dash.length >= 2 ? dash[0] : 0;
+      const dashPeriod = Array.isArray(dash) && dash.length >= 2 ? dash[0] + dash[1] : 0;
       let item = this.items.get(key);
       if (!item) {
+        const bornAt = spec.isEntrance ? performance.now() : 0;
+        const bornAtSec = bornAt > 0 && window.hudGpu ? window.hudGpu.elapsedSec(bornAt) : 0;
         item = {
           key,
           d: spec.d,
-          path2d: new Path2D(spec.d),
+          path2d: supportsFlowCanvas ? new Path2D(spec.d) : null,
           baseColor: spec.baseColor || null,
           strokeColor: spec.strokeColor,
           baseOpacity: spec.baseOpacity || 0,
-          dash: spec.dash || FLOW_DASH_ACTIVE,
+          dash,
           speedPxPerSec: spec.speedPxPerSec || 28,
           lineWidth: spec.lineWidth || 2,
-          bornAt: spec.isEntrance ? performance.now() : 0,
+          bornAt,
+          bornAtSec,
         };
         this.items.set(key, item);
         this.listDirty = true;
+        this.ribbonBatch?.upsert(key, {
+          d: spec.d,
+          strokeColor: spec.strokeColor,
+          baseOpacity: spec.baseOpacity || 0,
+          dashOn,
+          dashPeriod,
+          speedPxPerSec: spec.speedPxPerSec || 28,
+          lineWidth: spec.lineWidth || 2,
+          bornAtSec,
+          forceBornAt: true,
+        });
         return;
       }
       if (item.d !== spec.d) {
         item.d = spec.d;
-        item.path2d = new Path2D(spec.d);
+        item.path2d = supportsFlowCanvas ? new Path2D(spec.d) : null;
       }
       item.baseColor = spec.baseColor || null;
       item.strokeColor = spec.strokeColor;
       item.baseOpacity = spec.baseOpacity || 0;
-      item.dash = spec.dash || FLOW_DASH_ACTIVE;
+      item.dash = dash;
       item.speedPxPerSec = spec.speedPxPerSec || 28;
       item.lineWidth = spec.lineWidth || 2;
+      this.ribbonBatch?.upsert(key, {
+        d: spec.d,
+        strokeColor: spec.strokeColor,
+        baseOpacity: spec.baseOpacity || 0,
+        dashOn,
+        dashPeriod,
+        speedPxPerSec: spec.speedPxPerSec || 28,
+        lineWidth: spec.lineWidth || 2,
+        bornAtSec: item.bornAtSec,
+      });
     }
 
     prune(activeKeys) {
@@ -119,6 +152,7 @@
           this.listDirty = true;
         }
       }
+      this.ribbonBatch?.prune(activeKeys);
       if (this.items.size === 0) this.clearCanvas();
     }
 
@@ -133,6 +167,7 @@
       this.items.clear();
       this.list.length = 0;
       this.listDirty = false;
+      this.ribbonBatch?.clear();
       this.clearCanvas();
     }
 
@@ -143,6 +178,29 @@
         return false;
       }
       if (this.pixelW <= 0 || this.pixelH <= 0) return false;
+      // 优先走单共享离屏 WebGL2（GLSL 300 es）原生高刷直出，纯动画帧复用 GPU VBO 零上传
+      if (this.gpuActive) {
+        this.ribbonBatch.rebuildIfNeeded();
+        if (this.ribbonBatch.vertexCount > 0) {
+          const ok = window.hudGpu.renderRibbons(
+            this.ctx,
+            this.cssW,
+            this.cssH,
+            this.dpr,
+            this.ribbonBatch.buffer,
+            this.ribbonBatch.vertexCount,
+            window.hudGpu.elapsedSec(now),
+            isReduced,
+            this.cacheKey,
+            this.ribbonBatch.version
+          );
+          if (ok) {
+            this.hasPaintedContent = true;
+            return true;
+          }
+        }
+      }
+      if (!supportsFlowCanvas) return false;
       if (this.listDirty) {
         this.list.length = 0;
         for (const entry of this.items.values()) this.list.push(entry);
@@ -202,10 +260,11 @@
   }
 
   refreshFlowPalette();
-  const routeFlowCanvas = new FlowCanvasLayer(byId('route-lines-canvas'));
-  const sourceFlowCanvas = new FlowCanvasLayer(byId('source-lines-canvas'));
+  const routeFlowCanvas = new FlowCanvasLayer(byId('route-lines-canvas'), 'route-flow');
+  const sourceFlowCanvas = new FlowCanvasLayer(byId('source-lines-canvas'), 'source-flow');
 
   function stopFlowLoop() {
+    if (window.hudGpu) window.hudGpu.setAnimator('hud-flow-lines', null);
     if (flowFrame) {
       cancelAnimationFrame(flowFrame);
       flowFrame = 0;
@@ -230,7 +289,9 @@
       paintFlowLayers(now);
       return;
     }
-    if (now - lastFlowPaint >= 33) {
+    // WebGL2 路径直出原生高刷（120/180Hz）；仅在 2D 回退路径下限制 30fps 保护 CPU
+    const usingGpu = routeFlowCanvas.gpuActive || sourceFlowCanvas.gpuActive;
+    if (usingGpu || now - lastFlowPaint >= 33) {
       paintFlowLayers(now);
     }
     flowFrame = requestAnimationFrame(tickFlowLoop);
@@ -255,10 +316,36 @@
     if (forcePaint) {
       paintFlowLayers(performance.now());
     }
+    // 优先接入共享 GPU 主调度器（全页单 rAF，WebGL2 原生高刷无降频锁）
+    if (window.hudGpu) {
+      if (flowFrame) {
+        cancelAnimationFrame(flowFrame);
+        flowFrame = 0;
+      }
+      window.hudGpu.setAnimator('hud-flow-lines', (now, isReduced) => {
+        if (isSuspended() || !hasActiveFlowItems()) return false;
+        if (isReduced) {
+          paintFlowLayers(now);
+          return false;
+        }
+        const usingGpu = routeFlowCanvas.gpuActive || sourceFlowCanvas.gpuActive;
+        if (usingGpu || now - lastFlowPaint >= 33) {
+          paintFlowLayers(now);
+        }
+        return true;
+      });
+      return;
+    }
     if (!flowFrame) {
       flowFrame = requestAnimationFrame(tickFlowLoop);
     }
   }
+
+  window.hudGpu?.onContextChange(() => {
+    if (!isSuspended() && hasActiveFlowItems()) {
+      syncFlowLoop(true);
+    }
+  });
   let snapshot = null;
   let selectedCard = null;
   let expandedSession = null;

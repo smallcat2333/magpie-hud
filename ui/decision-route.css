@@ -36,7 +36,7 @@
 .decision-step[data-state="failed"] .decision-value,.decision-step[data-state="cancelled"] .decision-value{color:var(--failed)}
 .decision-step[data-state="success"] .decision-label{color:var(--completed)}
 .decision-step[data-activity="slot"] .decision-origin,.decision-step[data-activity="rpm"] .decision-origin,.decision-step[data-activity="retry"] .decision-origin,.decision-step[data-activity="first_response"] .decision-origin,.decision-step[data-activity="upstream"] .decision-origin{animation:decision-breathe 2.4s ease-in-out infinite}
-.decision-wires{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none}
+.decision-wires,.decision-wires-canvas{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none}
 .decision-wire{fill:none;stroke:var(--edge);stroke-width:1;vector-effect:non-scaling-stroke}
 .decision-wire-attempt{stroke-dasharray:2 3}
 .decision-wire[data-passed="true"]{stroke:var(--completed);stroke-dasharray:none}

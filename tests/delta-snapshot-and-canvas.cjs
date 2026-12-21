@@ -486,7 +486,8 @@ function testCanvasLayerMarkupAndCss() {
   assert.ok(hudJs.includes('class FlowCanvasLayer'), 'ui/hud.js must implement FlowCanvasLayer');
   assert.ok(hudJs.includes("typeof Path2D === 'function'"), 'ui/hud.js must guard Path2D for graceful SVG fallback');
   assert.ok(hudJs.includes('stopFlowLoop()'), 'ui/hud.js must stop flow loop when idle or paused');
-  assert.ok(hudJs.includes('now - lastFlowPaint >= 33'), 'ui/hud.js must throttle flow animation loop to 30fps');
+  assert.ok(hudJs.includes('usingGpu || now - lastFlowPaint >= 33'), 'ui/hud.js must run WebGL2 natively at full refresh rate and throttle 2D fallback to 30fps');
+  assert.ok(html.includes('gpu-renderer.js'), 'ui/index.html must load shared WebGL2 renderer gpu-renderer.js');
 }
 
 (async () => {

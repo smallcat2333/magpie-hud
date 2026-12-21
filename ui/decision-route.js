@@ -21,6 +21,43 @@
   const passedEdges = new Map();
   const wireLayer = document.createElementNS(ns, 'svg');
   wireLayer.classList.add('decision-wires'); wireLayer.setAttribute('aria-hidden', 'true');
+  const wireCanvas = document.createElement('canvas');
+  wireCanvas.className = 'decision-wires-canvas'; wireCanvas.setAttribute('aria-hidden', 'true');
+  const wireCtx = typeof wireCanvas.getContext === 'function' ? wireCanvas.getContext('2d') : null;
+  const wireBatch = window.hudGpu?.RibbonBatchCache ? new window.hudGpu.RibbonBatchCache() : null;
+  let wireBoxW = 0, wireBoxH = 0, wireDpr = 1, wireActiveUntil = 0, wirePalette = null;
+  const readWirePalette = () => {
+    if (wirePalette) return wirePalette;
+    const s = getComputedStyle(document.documentElement);
+    wirePalette = {
+      edge: s.getPropertyValue('--edge').trim() || 'rgb(190 192 205 / 0.2)',
+      completed: s.getPropertyValue('--completed').trim() || '#8dd7b0',
+      running: s.getPropertyValue('--running').trim() || '#9ccfff',
+    };
+    return wirePalette;
+  };
+  const stopDecisionGpuAnim = () => {
+    wireActiveUntil = 0;
+    window.hudGpu?.setAnimator('decision-wires', null);
+  };
+  const paintDecisionGpu = (now, isReduced) => {
+    const gpu = window.hudGpu;
+    if (!gpu?.supported || !wireCtx || !wireBatch || wireBoxW <= 0 || wireBoxH <= 0) return false;
+    wireBatch.rebuildIfNeeded();
+    if (wireBatch.vertexCount <= 0) {
+      wireCtx.setTransform(1, 0, 0, 1, 0, 0);
+      wireCtx.clearRect(0, 0, wireCanvas.width, wireCanvas.height);
+      return false;
+    }
+    const ok = gpu.renderRibbons(
+      wireCtx, wireBoxW, wireBoxH, wireDpr,
+      wireBatch.buffer, wireBatch.vertexCount,
+      gpu.elapsedSec(now), isReduced,
+      'decision-wires', wireBatch.version
+    );
+    if (!ok) return false;
+    return !isReduced && now < wireActiveUntil;
+  };
   const detail = document.createElement('div');
   detail.id = 'decision-detail'; detail.className = 'decision-detail'; detail.hidden = true;
   detail.setAttribute('role', 'tooltip'); document.body.append(detail);
@@ -219,14 +256,81 @@
       const remaining = passed ? 1000 - (now - passedEdges.get(edgeKey)) : 0;
       const flowing = passed && remaining > 0 && !reduced.matches;
       if (flowing) nextFinish = Math.min(nextFinish, remaining);
-      return { key: item.dataset.key, d: `M${x} ${y}C${(x + end) / 2} ${y} ${(x + end) / 2} ${endY} ${end} ${endY}`,
+      return { key: item.dataset.key, prevKey: previous.dataset.key, d: `M${x} ${y}C${(x + end) / 2} ${y} ${(x + end) / 2} ${endY} ${end} ${endY}`,
         x: (x + end) / 2, timeY: (a.top + a.height / 3 + b.top + b.height / 3) / 2 - box.top, duration: previous._duration,
         attempt: item.dataset.kind === 'attempt', passed: passed && !flowing, flowing };
     });
     if (Number.isFinite(nextFinish)) wireTimer = setTimeout(render, Math.ceil(nextFinish) + 16);
-    const signature = JSON.stringify([view.id, box.width, box.height, paths]);
+    const useGpu = Boolean(window.hudGpu?.supported && wireCtx && wireBatch && box.width > 0 && box.height > 0);
+    const signature = JSON.stringify([useGpu, view.id, box.width, box.height, paths]);
     if (geometry === signature) return;
     geometry = signature; wireLayer.replaceChildren(); wireLayer.setAttribute('viewBox', `0 0 ${box.width} ${box.height}`);
+    if (useGpu) {
+      wireCanvas.hidden = false;
+      wireDpr = window.hudGpu.clampDpr(window.devicePixelRatio || 1);
+      wireBoxW = box.width;
+      wireBoxH = box.height;
+      const pw = Math.round(box.width * wireDpr);
+      const ph = Math.round(box.height * wireDpr);
+      if (wireCanvas.width !== pw) wireCanvas.width = pw;
+      if (wireCanvas.height !== ph) wireCanvas.height = ph;
+      const pal = readWirePalette();
+      const activeKeys = new Set();
+      let maxUntil = 0;
+      for (const item of paths) {
+        activeKeys.add(item.key);
+        const edgeKey = JSON.stringify([view.id, item.prevKey, item.key]);
+        const startMs = passedEdges.get(edgeKey) || now;
+        const startSec = window.hudGpu.elapsedSec(startMs);
+        if (item.flowing && !reduced.matches) {
+          maxUntil = Math.max(maxUntil, startMs + 1040);
+          wireBatch.upsert(item.key, {
+            d: item.d,
+            strokeColor: pal.running,
+            baseOpacity: 0.32,
+            dashOn: 0,
+            dashPeriod: 0,
+            speedPxPerSec: 0,
+            lineWidth: 1.15,
+            bornAtSec: -(startSec + 1.0),
+            forceBornAt: true,
+          });
+        } else {
+          wireBatch.upsert(item.key, {
+            d: item.d,
+            strokeColor: item.passed ? pal.completed : pal.edge,
+            baseOpacity: 1,
+            dashOn: !item.passed && item.attempt ? 2 : 0,
+            dashPeriod: !item.passed && item.attempt ? 5 : 0,
+            speedPxPerSec: 0,
+            lineWidth: 1.1,
+            bornAtSec: 0,
+            forceBornAt: true,
+          });
+        }
+        if (item.duration) {
+          const time = document.createElementNS(ns, 'text'); time.classList.add('decision-duration');
+          time.dataset.level = item.duration.level; time.textContent = item.duration.text;
+          time.setAttribute('x', item.x); time.setAttribute('y', item.timeY); time.setAttribute('text-anchor', 'middle');
+          time.setAttribute('dominant-baseline', 'central');
+          wireLayer.append(time);
+        }
+      }
+      wireBatch.prune(activeKeys);
+      wireActiveUntil = maxUntil;
+      paintDecisionGpu(now, reduced.matches);
+      if (maxUntil > now && !reduced.matches) {
+        window.hudGpu.setAnimator('decision-wires', (t, isRed) => {
+          if (isSuspended()) return false;
+          return paintDecisionGpu(t, isRed);
+        });
+      } else {
+        stopDecisionGpuAnim();
+      }
+      return;
+    }
+    stopDecisionGpuAnim();
+    wireCanvas.hidden = true;
     for (const item of paths) {
       const base = document.createElementNS(ns, 'path'); base.setAttribute('d', item.d); base.classList.add('decision-wire');
       if (item.attempt) base.classList.add('decision-wire-attempt');
@@ -249,13 +353,23 @@
   new ResizeObserver(() => { if (!isSuspended() && !frame) frame = requestAnimationFrame(render); }).observe(content);
   reduced.addEventListener('change', () => render());
   window.addEventListener('hud-visibility-change', event => {
-    if (!event.detail?.suspended) return;
+    if (!event.detail?.suspended) {
+      geometry = '';
+      render();
+      return;
+    }
+    stopDecisionGpuAnim();
     closeDetail();
     clearTimeout(detailTimer);
     clearTimeout(restoreTimer);
     clearTimeout(wireTimer); wireTimer = 0;
     clearTimeout(timer); timer = 0;
     cancelAnimationFrame(frame); frame = 0;
+  });
+  window.hudGpu?.onContextChange(() => {
+    wirePalette = null;
+    geometry = '';
+    if (!isSuspended()) render();
   });
 
   function reconcile(parts, view) {
@@ -274,6 +388,7 @@
       if (siblings[index] !== item) content.insertBefore(item, siblings[index] || (wireLayer.parentNode === content ? wireLayer : null));
     }
     existing.forEach(item => { if (detailAnchor === item) closeDetail(); item.remove(); });
+    if (wireCanvas.parentNode !== content) content.append(wireCanvas);
     if (wireLayer.parentNode !== content) content.append(wireLayer);
     drawWires(view);
   }
@@ -321,6 +436,8 @@
     heading.textContent = view ? [view.label || '未命名会话', view.subagent].filter(Boolean).join(' · ') : '';
     status.textContent = view ? active(view) ? waits[view.waitReason] || states[view.state] : states[view.state] || states.unknown : '';
     if (!view || content.hidden) {
+      stopDecisionGpuAnim();
+      wireBatch?.clear();
       closeDetail();
       if (content.childElementCount) content.replaceChildren();
       clearTimeout(wireTimer);
