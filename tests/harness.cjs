@@ -21,6 +21,22 @@ vm.runInNewContext(fs.readFileSync(require.resolve('../ui/source-icons.js'), 'ut
   }
   assert.equal(icons.name('codeium/1.0'), 'Windsurf');
   assert.equal(icons.name('Codex_Desktop'), 'ChatGPT');
+  assert.equal(icons.name('pi'), 'Pi');
+  assert.equal(icons.match('pi'), 'icons/pi.svg');
+  assert.equal(icons.match('pi-coding-agent/0.5'), 'icons/pi.svg');
+  assert.equal(icons.match('amp'), 'icons/amp-color.svg');
+  assert.equal(icons.match('droid'), 'icons/factory.svg');
+  assert.equal(icons.match('openclaw'), 'icons/openclaw-color.svg');
+  assert.equal(icons.match('openhands'), 'icons/openhands-color.svg');
+  assert.equal(icons.match('hermes'), 'icons/hermesagent.svg');
+  assert.equal(icons.match('zed'), 'icons/zed.svg');
+  assert.equal(icons.match('vscode'), 'icons/vscode.svg');
+  assert.equal(icons.match('warp'), 'icons/warp.svg');
+  assert.equal(icons.match('junie'), 'icons/junie-color.svg');
+  assert.equal(icons.match('kimi-code'), 'icons/kimi-color.svg');
+  assert.equal(icons.match('omp'), 'icons/omp.svg');
+  assert.equal(icons.match('omo'), 'icons/omo.svg');
+  assert.equal(icons.match('t3code'), 'icons/t3code.svg');
   assert.equal(icons.name('my-client'), 'my-client');
   assert.equal(icons.name(''), '未知客户端');
   const rows = [['Windsurf', 'a'], ['codeium', 'b'], ['Cursor', 'a']].map(([alias, key], index) => {
