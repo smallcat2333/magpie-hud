@@ -41,3 +41,7 @@
 - 来自 `simple-icons`（CC0-1.0）：`zed`（`zedindustries.svg`）、`warp`（`warp.svg`），单色固定为 `#f2f0f2`。
 - 来自 `yetone/magpie`（`internal/gui/assets/icons/`）：`factory`、`vscode`、`t3code`、`omp`、`omo`，单色固定为 `#f2f0f2`。
 - 同步在 `ui/source-icons.json` 关联已有本地图标 `kimi-color`、`xiaomimimo`、`zcode`、`ollama`。
+
+2026-12-21 补齐 Meta Muse 与主流大模型/推理平台图标：
+- 来自 `@lobehub/icons-static-svg@1.107.0`（MIT）：`muse-color`、`nova-color`、`bytedance-color`、`microsoft-color`、`google-color`、`ling-color`、`ibm`、`upstage-color`、`liquid`、`reka`、`arcee-color`、`inception`、`ai21`、`sensenova-color`、`sakana-color`、`morph-color`、`vercel`、`cerebras-color`、`sambanova-color`、`deepinfra-color`、`novita-color`（单色与 `currentColor` 固定为 `#f2f0f2`）。
+- 同步在 `ui/hud.js` 的 `modelIcon()` 增加网关前缀 leaf 优先匹配，并补齐以上品牌及 `kwaipilot-color`、`v0`、Mistral/混元/StepFun/Z.ai/xAI/MiniMax/LongCat/Cohere/OpenAI/Anthropic 型号别名。
