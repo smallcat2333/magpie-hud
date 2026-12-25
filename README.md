@@ -158,7 +158,9 @@ python scripts/verify_routing_window.py
 
 ## 变更记录
 
-当前程序版本是 `1.0.55`，标题显示为 `Magpie HUD V.1.0.55`。上方截图来自 v0.0.32，保留为实际运行示例。
+当前程序版本是 `1.0.56`，标题显示为 `Magpie HUD V.1.0.56`。上方截图来自 v0.0.32，保留为实际运行示例。
+
+2026-12-26 | 1.0.56 | 补齐近 30 款常用开发客户端与工作流工具图标及来源识别（含 Pi、Amp、OpenClaw、OpenHands、Zed、Warp、VS Code、Dify、n8n、LM Studio、Open WebUI 等）；新增 Meta Muse、Amazon Nova、字节跳动、微软、Google、IBM、Cerebras、SambaNova、DeepInfra、Novita 等 20 余款主流大模型与推理平台品牌图标并优化带网关前缀的模型识别；路由动态流光与近 30 分钟实时趋势图升级为 GPU 加速绘制，高刷新率下画面更顺滑、CPU 占用更低，界面空闲或隐藏时自动休眠节能；并发会话数旁新增近 1 小时每小时 Token 速度（TPH）与近 15 分钟动量变色/旋转趋势箭头；本地直采来源改由图标右侧直连会话卡片不再绕经网关节点且来源文字下置对齐；简化模型展示名称并为 Google 元素系列前置化学元素小图标；24 小时图极值过滤零值空闲时段并隐藏无有效读数的额度项；同步对齐全套组件版本号与自动一致性校验。
 
 2026-12-20 | 1.0.55 | 补齐 macOS 4 项专属体验：纯菜单栏形态隐藏 Dock 图标（`LSUIElement` + `ActivationPolicy::Accessory`）；保留文件锁并新增本机 Unix Domain Socket 唤醒，二次启动可恢复并置前已有主窗后退出；菜单栏左右键交互分离（左键切换显隐、右键弹出菜单）；接入无权限弹窗的 `NSWindow.occlusionState` 原生遮挡检测与后台省电联动，并清理 macOS 编译期 `occlusion` 与 `winmon` 的 6 条 `dead_code` 告警（Feat_261220_1 macos体验补齐）。
 

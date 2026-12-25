@@ -48,6 +48,7 @@ for (const cargoFile of [
   'src-tauri/Cargo.toml',
   'crates/hud-core/Cargo.toml',
   'crates/hud-server/Cargo.toml',
+  'crates/hud-embed/Cargo.toml',
 ]) {
   const version = readCargoVersion(cargoFile);
   if (expected && version && version !== expected) {

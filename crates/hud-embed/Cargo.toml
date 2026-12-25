@@ -1,6 +1,6 @@
 [package]
 name = "magpie-hud-embed"
-version = "1.0.54"
+version = "1.0.56"
 edition = "2021"
 description = "Embeddable Magpie HUD runtime and UI assets for host applications"
 

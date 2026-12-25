@@ -196,16 +196,19 @@ test('AC4: macOS 原生 NSWindow.occlusionState 遮挡检测无权限弹窗 API 
   }
 });
 
-test('AC5: 版本号 1.0.55 与 Cargo.toml / tauri.conf.json / Cargo.lock / ui/*.html / README.md 完全一致', () => {
-  const expected = '1.0.55';
+test('AC5: 版本号与 Cargo.toml / tauri.conf.json / Cargo.lock / ui/*.html / README.md 完全一致', () => {
   const conf = JSON.parse(readRel('src-tauri/tauri.conf.json'));
-  assert.equal(conf.version, expected);
+  const expected = conf.version;
+  assert.match(expected, /^\d+\.\d+\.\d+$/, `tauri.conf.json version 格式异常: ${expected}`);
+  const [maj, min, pat] = expected.split('.').map(Number);
+  assert.ok(maj > 1 || (maj === 1 && (min > 0 || pat >= 55)), `版本号应不低于 1.0.55，实际为 ${expected}`);
   assert.ok(conf.app.windows[0].title.includes(`V.${expected}`));
 
   for (const cargoRel of [
     'src-tauri/Cargo.toml',
     'crates/hud-core/Cargo.toml',
     'crates/hud-server/Cargo.toml',
+    'crates/hud-embed/Cargo.toml',
   ]) {
     const text = readRel(cargoRel);
     const m = text.match(/^\s*version\s*=\s*"([^"]+)"/m);
@@ -214,7 +217,7 @@ test('AC5: 版本号 1.0.55 与 Cargo.toml / tauri.conf.json / Cargo.lock / ui/*
   }
 
   const lockText = readRel('Cargo.lock');
-  for (const pkg of ['magpie-hud', 'magpie-hud-core', 'magpie-hud-server']) {
+  for (const pkg of ['magpie-hud', 'magpie-hud-core', 'magpie-hud-embed', 'magpie-hud-server']) {
     const re = new RegExp(`name = "${pkg}"\\r?\\nversion = "${expected.replace(/\./g, '\\.')}"`);
     assert.match(lockText, re, `Cargo.lock 中 ${pkg} 版本应为 ${expected}`);
   }
@@ -250,5 +253,6 @@ test('AC5: 版本号 1.0.55 与 Cargo.toml / tauri.conf.json / Cargo.lock / ui/*
     cwd: ROOT,
     encoding: 'utf8',
   });
-  assert.match(syncOut, /version-sync:\s*OK\s*\(version=1\.0\.55\)/, `check_version_sync.mjs 输出异常: ${syncOut}`);
+  const syncRe = new RegExp(`version-sync:\\s*OK\\s*\\(version=${expected.replace(/\./g, '\\.')}\\)`);
+  assert.match(syncOut, syncRe, `check_version_sync.mjs 输出异常: ${syncOut}`);
 });
