@@ -160,5 +160,30 @@
     });
   }
 
-  window.hudLiveSpeed = { cardSpeed, aggregate, createAverage, createTrend, recentTrend, relativeChange };
+  const tphWindowMs = 3_600_000;
+
+  /** 近 1 小时（滑动 60 分钟窗口）每小时 Token 速度（TPH，含输入 + 输出 + 缓存读取）。 */
+  function recentTph(requests, now, hasLog) {
+    if (!hasLog || !Number.isFinite(now)) return null;
+    const from = now - tphWindowMs;
+    let total = 0;
+    for (const item of requests || []) {
+      if (!item) continue;
+      const start = item.start;
+      const end = item.end;
+      const rawTokens = validSpeed(item.tokens) ? item.tokens : validSpeed(item.output) ? item.output : 0;
+      if (!rawTokens || !Number.isFinite(start) || !Number.isFinite(end)) continue;
+      if (end <= from || start > now) continue;
+      if (end <= start) {
+        if (end >= from && end <= now) total += rawTokens;
+        continue;
+      }
+      const overlap = Math.min(end, now) - Math.max(start, from);
+      if (overlap <= 0) continue;
+      total += rawTokens * Math.min(1, overlap / (end - start));
+    }
+    return total;
+  }
+
+  window.hudLiveSpeed = { cardSpeed, aggregate, createAverage, createTrend, recentTrend, relativeChange, recentTph };
 })();

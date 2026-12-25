@@ -59,7 +59,7 @@ for (const [previous, current, expected] of [
   assert.equal(relativeChange(previous, current), expected);
 }
 
-const { createTrend, recentTrend } = window.hudLiveSpeed;
+const { createTrend, recentTrend, recentTph } = window.hudLiveSpeed;
 const minute = 60_000;
 const plain = points => structuredClone(points);
 
@@ -106,5 +106,24 @@ weighted.record(60_005);
 assert.deepEqual({ ...weighted.points.get(minute) }, { tps: 30, concurrency: 1.5 });
 weighted.record(2 * minute);
 assert.deepEqual({ ...weighted.points.get(2 * minute) }, { tps: 20, concurrency: 1 });
+
+// 近 1 小时每小时 Token 速度（TPH）：统计滑动 60 分钟窗口内总 Token，跨边界按时长占比均摊。
+const hour = 60 * minute;
+const tphNow = 10 * hour;
+assert.equal(recentTph([], tphNow, false), null);
+assert.equal(recentTph([], tphNow, true), 0);
+const tphSamples = [
+  // 超出 1 小时窗口：忽略
+  { start: tphNow - hour - 10 * minute, end: tphNow - hour - minute, tokens: 999_000 },
+  // 跨 1 小时左边界：一半落在窗口内 -> 计 500_000
+  { start: tphNow - hour - 5 * minute, end: tphNow - hour + 5 * minute, tokens: 1_000_000 },
+  // 完全落在窗口内 -> 计 2_500_000
+  { start: tphNow - 20 * minute, end: tphNow - 19 * minute, tokens: 2_500_000, output: 10_000 },
+  // 无耗时（end === start）但有总 Token -> 计 300_000
+  { start: tphNow - 5 * minute, end: tphNow - 5 * minute, tokens: 300_000 },
+  // 旧格式无 tokens 字段 -> 回退 output 计 12_000
+  { start: tphNow - 2 * minute, end: tphNow - minute, output: 12_000 },
+];
+assert.equal(Math.round(recentTph(tphSamples, tphNow, true)), 3_312_000);
 
 console.log('live-speed tests passed');

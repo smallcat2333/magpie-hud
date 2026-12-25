@@ -120,10 +120,13 @@
 .source-icon{width:44px;height:44px;font-size:30px}.source-icon img{width:42px;height:42px}
 /* 并发读数与趋势独占左侧中转栏的上部，路由卡片布局不受影响。 */
 .active-monitor{position:absolute;top:8px;left:20px;width:128px;z-index:2;font-variant-numeric:tabular-nums}
-.active-sessions{display:flex;align-items:baseline;gap:8px;color:var(--running);cursor:help;white-space:nowrap}
-#active-session-count{display:block;height:40px;overflow:hidden;font-size:32px;line-height:40px;font-weight:500;position:relative}
+.active-sessions{display:flex;align-items:center;gap:8px;color:var(--running);cursor:help;white-space:nowrap}
+#active-session-count{display:block;height:40px;overflow:hidden;font-size:32px;line-height:40px;font-weight:500;position:relative;flex:none}
 #active-session-count .metric-reel{display:block;line-height:40px}#active-session-count .metric-digit{height:40px}
-#active-tps{display:block;position:relative;margin-top:-2px;font-size:12px;line-height:16px;font-weight:600;white-space:nowrap;color:var(--muted);color:color-mix(in oklab,var(--muted),var(--tps-pole,var(--muted)) var(--tps-strength,0%));transition:color 360ms ease}
+.active-rates{display:flex;flex-direction:column;justify-content:center;gap:2px;min-width:0}
+#active-tph{display:block;position:relative;font-size:11px;line-height:15px;font-weight:600;white-space:nowrap;color:var(--stat-tokens)}
+#active-tph[hidden]{display:none}
+#active-tps{display:block;position:relative;font-size:11px;line-height:15px;font-weight:600;white-space:nowrap;color:var(--muted);color:color-mix(in oklab,var(--muted),var(--tps-pole,var(--muted)) var(--tps-strength,0%));transition:color 360ms ease}
 #active-tps[data-trend="up"]{--tps-pole:#ec5e65}
 #active-tps[data-trend="down"]{--tps-pole:#4c95f3}
 #active-tps[hidden]{display:none}

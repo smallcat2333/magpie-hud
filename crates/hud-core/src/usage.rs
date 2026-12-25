@@ -1793,8 +1793,8 @@ pub(crate) const TASK_IDLE_GAP_MS: i64 = 45_000;
 /// 单任务耗时合理上限（2 小时），过滤异常跨天时钟跳变。
 pub(crate) const MAX_TASK_DURATION_MS: f64 = 7_200_000.0;
 
-/// 趋势回填覆盖的时长。比 30 分钟图多留余量，快照缓存期间也够前端裁剪。
-const RECENT_REQUEST_SPAN_MS: i64 = 40 * 60_000;
+/// 趋势与近 1 小时 TPH 回填覆盖的时长。比 60 分钟窗口多留 10 分钟余量，快照缓存期间也够前端裁剪。
+const RECENT_REQUEST_SPAN_MS: i64 = 70 * 60_000;
 
 /// 一次已完成请求占用的时间区间（毫秒时间戳），不含正文与账号。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1810,6 +1810,9 @@ pub struct RecentRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_token: Option<i64>,
     pub output: u64,
+    /// 本次请求的总 Token（input + output + cache_read），用于近 1 小时每小时 Token 速度（TPH）。
+    #[serde(default)]
+    pub tokens: u64,
 }
 
 fn request_end(start: i64, duration: f64) -> Option<i64> {
@@ -1822,7 +1825,11 @@ impl Record {
             return None;
         }
         let start = self.timestamp_ms;
-        let end = request_end(start, self.duration_ms?)?;
+        let end = match self.duration_ms.and_then(|d| request_end(start, d)) {
+            Some(end) => end,
+            None if self.tokens > 0 => start,
+            None => return None,
+        };
         if !(cutoff..=latest).contains(&end) {
             return None;
         }
@@ -1834,11 +1841,15 @@ impl Record {
             caller_key_name: name,
             start,
             end,
-            first_token: self
-                .ttft_ms
-                .filter(|ms| *ms >= 0.0 && *ms < (end - start) as f64)
-                .map(|ms| start.saturating_add(ms as i64)),
+            first_token: (end > start)
+                .then(|| {
+                    self.ttft_ms
+                        .filter(|ms| *ms >= 0.0 && *ms < (end - start) as f64)
+                        .map(|ms| start.saturating_add(ms as i64))
+                })
+                .flatten(),
             output: self.output,
+            tokens: self.tokens,
         })
     }
 }
@@ -4172,10 +4183,10 @@ mod tests {
     }
 
     #[test]
-    fn recent_requests_keep_forty_minutes_of_spans_for_trend_backfill() {
+    fn recent_requests_keep_seventy_minutes_of_spans_for_trend_and_tph() {
         let now = Local::now();
         let mut ledger = UsageLedger::new(now.date_naive());
-        let old = now - chrono::Duration::minutes(50);
+        let old = now - chrono::Duration::minutes(80);
         for (id, time, status, out, ms, ttft, extra) in [
             (1, old, 200, 10, 2000, 500, json!({})),
             (
@@ -4199,7 +4210,7 @@ mod tests {
         }
         let recent = ledger.snapshot("", "ready", None).recent_requests;
         let start = now.timestamp_millis();
-        assert_eq!(recent.len(), 2, "超出 40 分钟与已转交的请求不回填");
+        assert_eq!(recent.len(), 2, "超出 70 分钟与已转交的请求不回填");
         assert_eq!(
             recent[0],
             RecentRequest {
@@ -4210,7 +4221,8 @@ mod tests {
                 start,
                 end: start + 4000,
                 first_token: Some(start + 1000),
-                output: 300
+                output: 300,
+                tokens: 301,
             }
         );
         // 取消请求同样占用并发时段，已记录的首字仍可用于分配输出。
@@ -4218,9 +4230,10 @@ mod tests {
             (
                 recent[1].caller_key_name.as_str(),
                 recent[1].first_token,
-                recent[1].output
+                recent[1].output,
+                recent[1].tokens,
             ),
-            ("dev", Some(start + 100), 20)
+            ("dev", Some(start + 100), 20, 21)
         );
     }
 
@@ -4233,7 +4246,7 @@ mod tests {
             .earliest()
             .unwrap();
         let mut ledger = UsageLedger::new(day);
-        for (id, minutes_ago) in [(1, 45), (2, 5)] {
+        for (id, minutes_ago) in [(1, 80), (2, 5)] {
             let start = midnight - chrono::Duration::minutes(minutes_ago);
             let row = json!({"route_id":id,"t":start.to_rfc3339(),"session":"s","status":200,
                 "in":1,"out":60,"ms":120_000,"ttft_ms":2_000});

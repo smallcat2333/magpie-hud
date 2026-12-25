@@ -1062,6 +1062,27 @@
   let activeTrendKey;
   let activeSpeedTimer;
   let previousActiveSpeed = null;
+  let previousActiveTph = null;
+
+  function showActiveTph(tph) {
+    const element = byId('active-tph');
+    if (!element) return;
+    const valid = Number.isFinite(tph) && tph >= 0;
+    element.hidden = !valid;
+    if (!valid) {
+      element.textContent = '';
+      element.title = '';
+      delete element.dataset.motionValue;
+      previousActiveTph = null;
+      return;
+    }
+    const rounded = Math.round(tph);
+    const label = `${compact(rounded)} TPH`;
+    const direction = previousActiveTph !== null && rounded < previousActiveTph ? 'down' : 'up';
+    window.hudMotion.roll(element, label, direction);
+    element.title = `近 1 小时每小时 Token 速度（TPH）\n${rounded.toLocaleString('zh-CN')} Token/h · 滑动 60 分钟窗口均值\n含输入 + 输出 + 缓存读取`;
+    previousActiveTph = rounded;
+  }
 
   function showActiveSpeed(average) {
     const element = byId('active-tps');
@@ -1087,6 +1108,7 @@
     activeSpeedWindow = undefined;
     activeTrendWindow = undefined;
     activeTrendKey = undefined;
+    showActiveTph(null);
     showActiveSpeed(null);
     window.hudLiveTrend.update([]);
   }
@@ -1147,6 +1169,7 @@
     const requests = (snapshot.recentRequests || []).filter(request =>
       (!activeTrendSession || request.session === activeTrendSession) &&
       matchesSource(request));
+    showActiveTph(window.hudLiveSpeed.recentTph(requests, clock, hasLog));
     window.hudLiveTrend.update(window.hudLiveSpeed.recentTrend(requests, activeTrendWindow.points, clock, hasLog));
     requestDraw();
   }
@@ -2801,6 +2824,7 @@
     if (!snapshot) resetActiveSpeed();
     else if (activeSpeedWindow) {
       sampleActiveSpeed(performance.now(), window.HudData.now(), null, null);
+      showActiveTph(null);
       showActiveSpeed(null);
     }
     // 连同退场动画内的卡片一起恢复上一轮读数。
