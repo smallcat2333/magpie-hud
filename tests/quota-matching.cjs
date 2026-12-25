@@ -223,4 +223,95 @@ const gatewayCodexQuota = {
   assert.equal(detailsData.cycleVisible(cycle, gwFilters), false);
 }
 
+// 6) Unreadable quotas (0 windows / no finite reading and no balance) are hidden in both current & all scopes.
+{
+  const h = createHarness();
+  const unreadableSignedOut = {
+    provider: 'workbuddy',
+    name: 'WorkBuddy',
+    user: 'account455',
+    kind: 'subscription',
+    plan: 'Free plan',
+    windows: [],
+    balance: null,
+    error: 'WorkBuddy refused this account\'s sign-in (401)',
+    readAt: '2026-12-25T19:13:42+08:00',
+  };
+  const unreadableBlankWindow = {
+    provider: 'workbuddy',
+    name: 'WorkBuddy',
+    user: 'account904',
+    kind: 'subscription',
+    windows: [{ name: '额度', used: null, remaining: null, unlimited: false }],
+    balance: '   ',
+    error: 'empty quota',
+  };
+  const readableBalanceOnly = {
+    provider: 'deepseek',
+    name: 'DeepSeek',
+    user: 'bal@example.com',
+    kind: 'balance',
+    windows: [],
+    balance: '$12.50',
+  };
+  const readableMixedWindows = {
+    provider: 'workbuddy',
+    name: 'WorkBuddy',
+    user: 'account268',
+    kind: 'subscription',
+    windows: [
+      { name: '空窗口', used: null, remaining: null },
+      { name: '积分', used: 0, remaining: 100, limit: 500, amount: 0 },
+    ],
+  };
+  const readableStaleQuota = {
+    provider: 'antigravity',
+    name: 'Gemini',
+    user: '',
+    kind: 'subscription',
+    windows: [{ name: '5h', used: 27.3, remaining: 72.7 }],
+    error: 'transient timeout',
+  };
+  const readableUnlimited = {
+    provider: 'claude',
+    name: 'Claude',
+    user: 'pro@example.com',
+    kind: 'subscription',
+    windows: [{ name: '5h', unlimited: true }],
+  };
+
+  h.setSnapshot({
+    quotas: [
+      unreadableSignedOut,
+      unreadableBlankWindow,
+      readableBalanceOnly,
+      readableMixedWindows,
+      readableStaleQuota,
+      readableUnlimited,
+    ],
+    quotaError: '',
+  });
+  h.scope.value = 'all';
+  const entries = h.render([]);
+  assert.deepEqual(
+    entries.map(e => e.quota.user || e.quota.name),
+    ['bal@example.com', 'account268', 'Gemini', 'pro@example.com']
+  );
+  assert.equal(entries[1].windows.length, 1);
+  assert.equal(entries[1].windows[0].name, '积分');
+
+  // Also hidden when matched directly in current scope.
+  h.scope.value = 'current';
+  const currentEntries = h.render([
+    {
+      routes: [
+        { provider: 'workbuddy', account: 'account455', model: 'deepseek-v4.1-flash' },
+        { provider: 'workbuddy', account: 'account268', model: 'deepseek-v4.1-flash' },
+      ],
+      subagents: [],
+    },
+  ]);
+  assert.deepEqual(currentEntries.map(e => e.quota.user), ['account268']);
+}
+
 console.log('quota-matching: local Codex CLI / Desktop / VS Code quota matching and gateway isolation passed.');

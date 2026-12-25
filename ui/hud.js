@@ -1612,11 +1612,14 @@
     };
     const pushQuota = (key, card, models, quota) => {
       if (shown.has(quota)) return;
+      const readableWindows = Array.isArray(quota?.windows) ? quota.windows.filter(isReadableQuotaWindow) : [];
+      const hasBalance = hasReadableQuotaBalance(quota);
+      if (!readableWindows.length && !hasBalance) return;
       shown.add(quota);
       const read = quota.readAt || quota.asOf;
       if (read && !Number.isNaN(Date.parse(read))) readings.push(new Date(read));
-      const windows = quota.windows.length
-        ? (isLocalQuota(quota) ? [...quota.windows] : [...quota.windows].sort((a, b) => windowRank(a) - windowRank(b)))
+      const windows = readableWindows.length
+        ? (isLocalQuota(quota) ? [...readableWindows] : [...readableWindows].sort((a, b) => windowRank(a) - windowRank(b)))
         : [null];
       entries.push({ key: uniqueKey(key), card, models, quota, windows });
     };
@@ -1819,6 +1822,14 @@
     return isChatGPTQuota(quota) || /^antigravity(?:\/|$)/i.test(String(quota?.provider || ''));
   }
 
+  function isReadableQuotaWindow(span) {
+    return Boolean(span && (span.unlimited || Number.isFinite(span.used) || Number.isFinite(span.remaining)));
+  }
+
+  function hasReadableQuotaBalance(quota) {
+    return typeof quota?.balance === 'string' && Boolean(quota.balance.trim());
+  }
+
   function quotaIcon(provider) {
     const raw = String(provider || '').trim();
     if (/^antigravity(?:\/|$)/i.test(raw)) return 'antigravity-color';
@@ -1885,13 +1896,14 @@
     if (accountText && accountText !== titleText) {
       identity.append(node('span', 'quota-tooltip-account', accountText));
     }
-    const count = quota.windows.length;
+    const readableWindows = windows.filter(Boolean);
+    const count = readableWindows.length;
     header.append(identity, node('span', 'quota-tooltip-count', `${count} 个窗口`));
     const content = [header];
     const context = [quota.plan, [...models].join(' · ')].filter(Boolean).join(' · ');
     if (context) content.push(node('p', 'quota-tooltip-context', context));
     const list = node('div', 'quota-tooltip-windows');
-    for (const span of windows.filter(Boolean)) {
+    for (const span of readableWindows) {
       const details = quotaWindowDetails(span);
       const row = node('div', 'quota-tooltip-window');
       row.dataset.severity = details.severity;
@@ -2129,7 +2141,7 @@
     view.track.parentElement.dataset.severity = severity;
     view.track.parentElement.dataset.low = String(severity === 'warning');
     const read = quota.readAt || quota.asOf;
-    const windows = (quota.windows || []).map(span => {
+    const windows = (view.entry?.windows || quota.windows || []).filter(Boolean).map(span => {
       const details = quotaWindowDetails(span);
       return [details.name, details.status, details.quantity, details.remaining, details.reset].filter(Boolean).join('，');
     });
