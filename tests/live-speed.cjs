@@ -59,7 +59,7 @@ for (const [previous, current, expected] of [
   assert.equal(relativeChange(previous, current), expected);
 }
 
-const { createTrend, recentTrend, recentTph } = window.hudLiveSpeed;
+const { createTrend, recentTrend, recentTph, recentTphTrend, tphLogScore, tphColorForScore } = window.hudLiveSpeed;
 const minute = 60_000;
 const plain = points => structuredClone(points);
 
@@ -125,5 +125,86 @@ const tphSamples = [
   { start: tphNow - 2 * minute, end: tphNow - minute, output: 12_000 },
 ];
 assert.equal(Math.round(recentTph(tphSamples, tphNow, true)), 3_312_000);
+
+// 对数趋势曲线：0% 水平(0°)，±100% 及以上满格(∓90°)，中间平滑递增（凹函数，中低区间更灵敏）。
+assert.equal(tphLogScore(0), 0);
+assert.equal(tphLogScore(1), 1);
+assert.equal(tphLogScore(3), 1);
+assert.equal(tphLogScore(-1), -1);
+assert.equal(tphLogScore(-2), -1);
+assert.ok(tphLogScore(0.25) > 0.35 && tphLogScore(0.25) < 0.45, '25% 增速应平滑落在约 0.40');
+assert.ok(tphLogScore(0.5) > 0.60 && tphLogScore(0.5) < 0.72, '50% 增速应平滑落在约 0.66');
+assert.equal(tphLogScore(-0.5), -tphLogScore(0.5), '对数曲线正负对称');
+
+// 色阶端点：冷却灰蓝 -> 平稳淡蓝 -> 爆发绯红
+assert.equal(tphColorForScore(-1), 'rgb(124, 147, 173)');
+assert.equal(tphColorForScore(0), 'rgb(169, 201, 239)');
+assert.equal(tphColorForScore(1), 'rgb(236, 94, 101)');
+
+// recentTphTrend：无日志返回 null，全零落在灰蓝静止水平态
+assert.equal(recentTphTrend([], tphNow, false), null);
+const zeroTrend = recentTphTrend([], tphNow, true);
+assert.equal(zeroTrend.tph, 0);
+assert.equal(zeroTrend.angle, 0);
+assert.equal(zeroTrend.color, 'rgb(124, 147, 173)');
+
+// 满 60 分钟平稳消耗（每 15 分钟 50M -> 1h=200M，近 15m 折算=200M -> rate=0, angle=0）
+const steadySamples = [0, 15, 30, 45].map(offset => ({
+  start: tphNow - (offset + 15) * minute,
+  end: tphNow - offset * minute,
+  tokens: 50_000_000,
+}));
+const steadyTrend = recentTphTrend(steadySamples, tphNow, true);
+assert.equal(Math.round(steadyTrend.tph), 200_000_000);
+assert.equal(Math.round(steadyTrend.shortTph), 200_000_000);
+assert.equal(steadyTrend.rate, 0);
+assert.equal(steadyTrend.angle, 0);
+assert.equal(steadyTrend.color, 'rgb(169, 201, 239)');
+
+// 明显加速爆发：前 45m 合计 50M，近 15m 飙至 100M（1h=150M，近 15m 折算=400M -> rate=+167% -> 满格 ↑ -90° 绯红）
+const surgeSamples = [
+  { start: tphNow - 60 * minute, end: tphNow - 15 * minute, tokens: 50_000_000 },
+  { start: tphNow - 15 * minute, end: tphNow, tokens: 100_000_000 },
+];
+const surgeTrend = recentTphTrend(surgeSamples, tphNow, true);
+assert.equal(Math.round(surgeTrend.tph), 150_000_000);
+assert.equal(Math.round(surgeTrend.shortTph), 400_000_000);
+assert.equal(surgeTrend.score, 1);
+assert.equal(surgeTrend.angle, -90);
+assert.equal(surgeTrend.color, 'rgb(236, 94, 101)');
+
+// 温和升温：前 45m 合计 120M，近 15m 跑 60M（1h=180M，近 15m 折算=240M -> rate=+33.3%，平滑上翘且偏暖黄）
+const warmSamples = [
+  { start: tphNow - 60 * minute, end: tphNow - 15 * minute, tokens: 120_000_000 },
+  { start: tphNow - 15 * minute, end: tphNow, tokens: 60_000_000 },
+];
+const warmTrend = recentTphTrend(warmSamples, tphNow, true);
+assert.ok(warmTrend.angle < -35 && warmTrend.angle > -55, `预期温和上翘角度，实际 ${warmTrend.angle}`);
+
+// 停火冷却：前 45m 有 120M，近 15m 为 0 -> rate=-100% -> 满格 ↓ +90° 灰蓝
+const coolSamples = [
+  { start: tphNow - 60 * minute, end: tphNow - 15 * minute, tokens: 120_000_000 },
+];
+const coolTrend = recentTphTrend(coolSamples, tphNow, true);
+assert.equal(coolTrend.score, -1);
+assert.equal(coolTrend.angle, 90);
+assert.equal(coolTrend.color, 'rgb(124, 147, 173)');
+
+// 冷启动防假爆红：刚开工 5 分钟（全部请求在最近 15 分钟内），不因 4x 折算而飙红
+const coldStartSamples = [
+  { start: tphNow - 5 * minute, end: tphNow, tokens: 30_000_000 },
+];
+const coldStartTrend = recentTphTrend(coldStartSamples, tphNow, true);
+assert.equal(coldStartTrend.rate, 0);
+assert.equal(coldStartTrend.angle, 0);
+assert.equal(coldStartTrend.color, 'rgb(169, 201, 239)');
+
+// 底噪保护：1h 极低体量（前 45m 0.5M + 近 15m 1M -> tph=1.5M, shortTph=4M），被 10M 底噪缓冲，不会冲上满红
+const lowNoiseSamples = [
+  { start: tphNow - 55 * minute, end: tphNow - 20 * minute, tokens: 500_000 },
+  { start: tphNow - 10 * minute, end: tphNow, tokens: 1_000_000 },
+];
+const lowNoiseTrend = recentTphTrend(lowNoiseSamples, tphNow, true);
+assert.ok(lowNoiseTrend.score < 0.45, `极低体量不应冲高，实际 score=${lowNoiseTrend.score}`);
 
 console.log('live-speed tests passed');

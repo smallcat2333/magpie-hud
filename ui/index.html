@@ -89,7 +89,7 @@
       <canvas id="route-lines-canvas" class="route-lines-canvas" aria-hidden="true"></canvas>
       <div class="transit">
       <div class="active-monitor">
-        <div id="active-sessions" class="active-sessions" role="status" aria-live="polite" aria-label="0 个会话正在请求"><strong id="active-session-count">0</strong><span class="active-rates"><span id="active-tph" title="" hidden></span><span id="active-tps" title="" hidden></span></span></div>
+        <div id="active-sessions" class="active-sessions" role="status" aria-live="polite" aria-label="0 个会话正在请求"><strong id="active-session-count">0</strong><span class="active-rates"><span id="active-tph" title="" hidden><span id="active-tph-value" class="tph-value"></span><svg class="tph-trend-arrow" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h7.5M6.5 3l3 3-3 3"/></svg></span><span id="active-tps" title="" hidden></span></span></div>
         <figure id="active-trend" hidden>
           <div class="active-trend-plot" tabindex="0" role="group" aria-label="过去 30 分钟的 TPS 折线与平均并发会话数柱状图，每分钟一组。按左右方向键查看。">
             <canvas aria-hidden="true"></canvas>

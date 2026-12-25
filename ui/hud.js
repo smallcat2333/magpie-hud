@@ -1064,23 +1064,43 @@
   let previousActiveSpeed = null;
   let previousActiveTph = null;
 
-  function showActiveTph(tph) {
+  function showActiveTph(info) {
     const element = byId('active-tph');
     if (!element) return;
+    const valueNode = byId('active-tph-value') || element;
+    const tph = typeof info === 'number' ? info : info?.tph;
     const valid = Number.isFinite(tph) && tph >= 0;
     element.hidden = !valid;
     if (!valid) {
-      element.textContent = '';
+      valueNode.textContent = '';
       element.title = '';
-      delete element.dataset.motionValue;
+      delete valueNode.dataset.motionValue;
+      delete element.dataset.trend;
+      element.style.removeProperty('--tph-color');
+      element.style.removeProperty('--tph-angle');
       previousActiveTph = null;
       return;
     }
     const rounded = Math.round(tph);
     const label = `${compact(rounded)} TPH`;
     const direction = previousActiveTph !== null && rounded < previousActiveTph ? 'down' : 'up';
-    window.hudMotion.roll(element, label, direction);
-    element.title = `近 1 小时每小时 Token 速度（TPH）\n${rounded.toLocaleString('zh-CN')} Token/h · 滑动 60 分钟窗口均值\n含输入 + 输出 + 缓存读取`;
+    window.hudMotion.roll(valueNode, label, direction);
+    const rate = Number.isFinite(info?.rate) ? info.rate : 0;
+    const score = Number.isFinite(info?.score) ? info.score : 0;
+    const angle = Number.isFinite(info?.angle) ? info.angle : 0;
+    const color = typeof info?.color === 'string' ? info.color : '';
+    if (color) element.style.setProperty('--tph-color', color);
+    else element.style.removeProperty('--tph-color');
+    element.style.setProperty('--tph-angle', `${angle.toFixed(1)}deg`);
+    element.dataset.trend = score > .05 ? 'up' : score < -.05 ? 'down' : 'steady';
+    const pct = Math.round(rate * 100);
+    const pctText = `${pct > 0 ? '+' : ''}${pct}%`;
+    const trendWord = score >= .72 ? '高负荷加速' : score >= .25 ? '升温提速' : score <= -.5 ? '明显回落' : score <= -.15 ? '趋缓降温' : '平稳';
+    const shortRounded = Number.isFinite(info?.shortTph) ? Math.round(info.shortTph) : rounded;
+    const trendLine = rounded === 0
+      ? '近 15 分钟暂无消耗'
+      : `近 15 分钟折算 ${compact(shortRounded)}/h（${pctText} ${trendWord}）`;
+    element.title = `近 1 小时 Token 速度（TPH）\n${rounded.toLocaleString('zh-CN')}/h · 滑动 60 分钟均值\n${trendLine}\n含输入 + 输出 + 缓存读取`;
     previousActiveTph = rounded;
   }
 
@@ -1169,7 +1189,7 @@
     const requests = (snapshot.recentRequests || []).filter(request =>
       (!activeTrendSession || request.session === activeTrendSession) &&
       matchesSource(request));
-    showActiveTph(window.hudLiveSpeed.recentTph(requests, clock, hasLog));
+    showActiveTph(window.hudLiveSpeed.recentTphTrend(requests, clock, hasLog));
     window.hudLiveTrend.update(window.hudLiveSpeed.recentTrend(requests, activeTrendWindow.points, clock, hasLog));
     requestDraw();
   }
