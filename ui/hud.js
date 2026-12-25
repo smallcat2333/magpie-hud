@@ -2550,7 +2550,6 @@
     if (isSuspended()) return;
     drawSourceLines();
     const layer = lineLayer.getBoundingClientRect();
-    const transitRect = document.querySelector('.transit').getBoundingClientRect();
     const sourceNodeRect = byId('source-node').getBoundingClientRect();
     const router = document.querySelector('.router-emblem').getBoundingClientRect();
     const node = document.querySelector('.router-node').getBoundingClientRect();
@@ -2558,9 +2557,10 @@
     const tall = hud.dataset.layout === 'tall';
     const startX = (tall ? node.left + node.width / 2 : router.right) - layer.left;
     const origin = (tall ? node.bottom : router.top + router.height / 2) - layer.top;
-    const sourceRects = new Map();
+    const sourceIconRects = new Map();
     for (const [key, entry] of sourceViews) {
-      sourceRects.set(key, entry.getBoundingClientRect());
+      const iconEl = entry.querySelector('.source-icon') || entry;
+      sourceIconRects.set(key, iconEl.getBoundingClientRect());
     }
     const cards = [...routeList.querySelectorAll('.route-card')];
     const groupParentRect = new Map();
@@ -2641,16 +2641,16 @@
         const spine = Math.round(x) - 14;
         d = `M${spine} ${y - 12}C${spine} ${y - 4} ${x - 8} ${y} ${x} ${y}`;
       } else if (isDirect) {
-        const srcRect = sourceRects.get(group?.dataset.sourceKey || '');
-        let sx = Math.min(sourceNodeRect.right, transitRect.right) - layer.left + 2;
+        const iconRect = sourceIconRects.get(group?.dataset.sourceKey || '');
+        let sx = startX;
         let sy = sourceNodeRect.top + sourceNodeRect.height / 2 - layer.top;
-        if (srcRect && srcRect.width > 0 && srcRect.height > 0) {
-          sx = Math.min(srcRect.right, transitRect.right) - layer.left + 2;
-          const clampedCenterY = Math.max(sourceNodeRect.top + 8, Math.min(sourceNodeRect.bottom - 8, srcRect.top + srcRect.height / 2));
+        if (iconRect && iconRect.width > 0 && iconRect.height > 0) {
+          sx = iconRect.right - layer.left + 4;
+          const clampedCenterY = Math.max(sourceNodeRect.top + 8, Math.min(sourceNodeRect.bottom - 8, iconRect.top + iconRect.height / 2));
           sy = clampedCenterY - layer.top;
         }
         const dx = Math.max(18, x - sx);
-        d = `M${sx} ${sy}C${sx + dx * .45} ${sy} ${sx + dx * .25} ${y} ${x} ${y}`;
+        d = `M${sx} ${sy}C${sx + Math.max(24, dx * .5)} ${sy} ${sx + Math.max(18, dx * .3)} ${y} ${x} ${y}`;
       } else {
         d = `M${startX} ${origin}C${startX + Math.max(18, (x - startX) * .45)} ${origin} ${startX + Math.max(18, (x - startX) * .25)} ${y} ${x} ${y}`;
       }

@@ -114,10 +114,12 @@
 }
 
 .hud[data-layout="wide"][data-sources] .routing{grid-template-columns:clamp(150px,19vw,180px) minmax(0,1fr)}
-.hud[data-layout="wide"][data-sources] .transit{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(44px,auto) 24px auto;align-content:center;justify-items:start;padding-inline:8px}
+.hud[data-layout="wide"][data-sources] .transit{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(44px,auto) 20px auto;align-content:center;justify-items:start;padding-inline:4px 8px}
 .hud[data-layout="wide"] .source-node{width:100%;min-height:0;justify-self:start;overflow-x:hidden;overflow-y:auto;scrollbar-width:none}
-.hud[data-layout="wide"] .source-heading{justify-content:flex-start;gap:8px;text-align:left;padding-left:12px}
-.source-icon{width:44px;height:44px;font-size:30px}.source-icon img{width:42px;height:42px}
+.hud[data-layout="wide"] .source-list{gap:10px;justify-items:start}
+.hud[data-layout="wide"] .source-entry{width:102px;max-width:100%}
+.hud[data-layout="wide"] .source-heading{flex-direction:column;align-items:center;justify-content:flex-start;gap:3px;text-align:center;padding-left:0;width:100%}
+.source-icon{width:40px;height:40px;font-size:28px}.source-icon img{width:38px;height:38px}
 /* 并发读数与趋势独占左侧中转栏的上部，路由卡片布局不受影响。 */
 .active-monitor{position:absolute;top:8px;left:20px;width:128px;z-index:2;font-variant-numeric:tabular-nums}
 .active-sessions{display:flex;align-items:center;gap:8px;color:var(--running);cursor:help;white-space:nowrap}
@@ -142,10 +144,19 @@
 @media(max-height:540px){.active-monitor{display:none}}
 @media(min-height:541px){.hud[data-layout="wide"] .transit[data-has-trend="true"]{padding-top:173px}}
 .hud[data-layout="wide"] .routes{padding-left:20px}
-.source-copy{display:flex;flex:1;flex-direction:column;gap:3px;min-width:0}
-.source-copy strong{max-width:100%;font-size:11px}
-.source-node .source-address{margin:0;font-size:10px;line-height:14px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.hud[data-layout="wide"][data-sources] .router-node{grid-column:1;grid-row:3;justify-self:start;width:68px}
+.source-copy{display:flex;flex:1;flex-direction:column;gap:2px;min-width:0}
+.source-copy strong{max-width:100%;font-size:11px;line-height:14px}
+.source-node .source-address{margin:0;font-size:10px;line-height:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hud[data-layout="wide"] .source-copy{flex:none;width:100%;align-items:center;text-align:center;gap:1px}
+.hud[data-layout="wide"] .source-copy strong{font-size:10.5px}
+.hud[data-layout="wide"] .source-node .source-address{max-width:100%}
+.hud[data-layout="tall"] .source-list{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-start}
+.hud[data-layout="tall"] .source-entry{width:88px;max-width:100%}
+.hud[data-layout="tall"] .source-heading{flex-direction:column;align-items:center;gap:3px;text-align:center}
+.hud[data-layout="tall"] .source-copy{flex:none;width:100%;align-items:center;text-align:center;gap:1px}
+.hud[data-layout="tall"] .source-copy strong{font-size:10.5px}
+.hud[data-layout="tall"] .source-node .source-address{max-width:100%}
+.hud[data-layout="wide"][data-sources] .router-node{grid-column:1;grid-row:3;justify-self:start;width:102px}
 .transit{position:relative;z-index:1;isolation:isolate}
 .route-lines{z-index:0}
 .route-lines-canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:0}
