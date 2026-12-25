@@ -121,7 +121,11 @@
   document.addEventListener('keydown', event => { if (event.key === 'Escape') closeDetail(); });
   window.addEventListener('blur', closeDetail);
 
-  function step(key, label, summary, title, lines, origin, state, kind, strategy) {
+  function displayModelName(model) {
+    if (!model) return '';
+    return window.hudModelFormat ? window.hudModelFormat.displayName(model) : model;
+  }
+  function step(key, label, summary, title, lines, origin, state, kind, strategy, modelForBadge = '') {
     const item = node('button', 'decision-step'); item.type = 'button'; item.dataset.key = key;
     item.dataset.state = state || ''; item.dataset.kind = kind;
     if (kind === 'fold') item.dataset.passed = 'true';
@@ -130,6 +134,8 @@
     if (origin) item.append(origin);
     const copy = node('span', 'decision-copy');
     const header = node('span', 'decision-header');
+    const elementBadge = modelForBadge ? window.hudModelFormat?.createElementBadge(modelForBadge, { size: 'xs' }) : null;
+    if (elementBadge) header.append(elementBadge);
     header.append(node('strong', 'decision-value', label));
     if (strategy) header.append(node('span', 'decision-strategy', strategy));
     copy.append(header, node('span', 'decision-label', summary));
@@ -158,7 +164,8 @@
   }
   function decisionLabel(rule) {
     if (!rule) return '';
-    const model = lastOf((rule.classifier || '').split('/'));
+    const rawModel = lastOf((rule.classifier || '').split('/'));
+    const model = rawModel ? displayModelName(rawModel) : '';
     if (rule.state === 'held') return model ? `沿用 ${model}` : '沿用轮初';
     if (rule.state === 'missing') return '轮初判定缺失';
     if (model) return rule.cached ? `${model} · 缓存` : model;
@@ -221,12 +228,12 @@
       const activity = last && active(view) && !view.turnContinuation ? (view.waitReason || (['slot', 'rpm'].includes(phase) ? phase : phase === 'upstream' ? 'upstream' : 'unknown')) : '';
       const summary = view.turnContinuation ? '本轮决策模型' : activity ? activity === 'upstream' ? '请求中' : waits[activity] || waits.unknown : states[attempt.state] || states.unknown;
       const chain = (attempt.groupChain || []).map(g => typeof g === 'string' ? g : g.name).filter(Boolean);
-      const item = step(`attempt:${ordinal}`, attempt.model || '模型未记录', `尝试${ordinal} · ${summary}`, `实际尝试 ${ordinal}`, [
+      const item = step(`attempt:${ordinal}`, attempt.model ? displayModelName(attempt.model) : '模型未记录', `尝试${ordinal} · ${summary}`, `实际尝试 ${ordinal}`, [
         `发送模型：${attempt.model || '未记录'}`, attempt.effort && `实际强度：${attempt.effort}`,
         `状态：${summary}`, chain.length && `已确认路径：${chain.join(' → ')}`,
         attempt.pathIncomplete && '后续组路径无法唯一确认',
         ...attempts.slice(0, -visible.length).map((a, i) => `此前尝试 ${a.ordinal || i + 1}：${a.model || '未记录'} · ${states[a.state] || states.unknown}`),
-      ].filter(Boolean), icon(null, attempt.model), attempt.state, 'attempt');
+      ].filter(Boolean), icon(null, attempt.model), attempt.state, 'attempt', '', attempt.model || '');
       item.dataset.activity = activity; item.dataset.passed = 'true'; parts.push(item);
     });
     if (!attempts.length) parts.push(view.turnOpeningMissing

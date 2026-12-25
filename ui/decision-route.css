@@ -19,7 +19,7 @@
 .decision-step:focus-visible{outline:1px solid var(--running);outline-offset:-1px;border-radius:3px}
 .decision-step[data-kind="fold"]{flex:0 0 auto;color:var(--muted)}
 .decision-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
-.decision-header{display:flex;align-items:baseline;gap:6px;min-width:0}
+.decision-header{display:flex;align-items:center;gap:5px;min-width:0}
 .decision-value{font-size:11px;font-weight:600;line-height:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .decision-strategy{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--muted);font-size:10px;line-height:14px;white-space:nowrap;padding:0 3px;border-radius:2px;background:rgb(190 192 205/.12)}
 .decision-duration{fill:currentColor;font-size:10px;line-height:14px;white-space:nowrap;font-variant-numeric:tabular-nums}

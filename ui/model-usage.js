@@ -221,6 +221,16 @@
     img.setAttribute('aria-hidden', 'true');
     return img;
   };
+  const displayModelName = name => {
+    if (!name || name === '其他') return name || '';
+    const family = typeof window.hudModelIcon === 'function' ? window.hudModelIcon(name) : null;
+    return window.hudModelFormat ? window.hudModelFormat.displayName(name, family) : name;
+  };
+  const createElementBadge = (name, opts = {}) => {
+    if (!name || name === '其他' || !window.hudModelFormat?.createElementBadge) return null;
+    const family = typeof window.hudModelIcon === 'function' ? window.hudModelIcon(name) : null;
+    return window.hudModelFormat.createElementBadge(name, { ...opts, icon: family });
+  };
   const effortLabel = effort => {
     const value = (effort || '').trim();
     if (!value || value === '强度未提供') return '未记录';
@@ -507,7 +517,14 @@
   function renderTooltip(model, total, ranges = currentRanges) {
     const value = measure(model);
     const dayPrefix = context.historical ? context.date : '今日';
-    const title = node('h3', '', model.name);
+    const shortTitle = displayModelName(model.name);
+    const title = node('h3', 'model-usage-tooltip-heading');
+    const titleIcon = createModelIcon(model.name);
+    const titleElement = createElementBadge(model.name);
+    if (titleIcon) title.append(titleIcon);
+    if (titleElement) title.append(titleElement);
+    title.append(node('span', '', shortTitle));
+    if (shortTitle && shortTitle !== model.name) title.append(node('small', 'model-usage-tooltip-raw', model.name));
     const descText = mode === 'taskTime'
       ? `${dayPrefix} 单任务 Q1–Q3 均耗时 ${formatDuration(avgTaskDuration(model))} · 共 ${number(model.taskCount)} 个任务`
       : mode === 'speed'
@@ -678,7 +695,12 @@
       const list = node('ul', 'model-usage-tooltip-list');
       for (const item of [...model.members].sort(compareModels)) {
         const li = node('li');
-        li.append(node('span', '', item.name), node('span', '', `${metricText(item)} · ${percent(measure(item), value)}`));
+        const nameWrap = node('span', 'model-usage-tooltip-list-name');
+        nameWrap.title = item.name;
+        const memberBadge = createElementBadge(item.name, { size: 'xs' });
+        if (memberBadge) nameWrap.append(memberBadge);
+        nameWrap.append(node('span', '', displayModelName(item.name)));
+        li.append(nameWrap, node('span', '', `${metricText(item)} · ${percent(measure(item), value)}`));
         list.append(li);
       }
       content.push(heading, list);
@@ -842,8 +864,10 @@
         row._total = total;
         const head = node('div', 'model-usage-bar-head');
         const icon = createModelIcon(item.name);
+        const elementBadge = createElementBadge(item.name, { size: 'xs' });
         if (icon) head.append(icon);
-        head.append(node('strong', 'model-usage-bar-name', item.name));
+        if (elementBadge) head.append(elementBadge);
+        head.append(node('strong', 'model-usage-bar-name', displayModelName(item.name)));
         if (mode === 'speed') {
           const vals = node('span', 'model-usage-bar-vals');
           const speedValNode = node('span', 'model-usage-bar-val', value.toFixed(1));
@@ -937,7 +961,9 @@
         const label = node('div', 'model-usage-cell-label');
         const heading = node('div', 'model-usage-cell-title');
         const icon = createModelIcon(item.name);
+        const elementBadge = createElementBadge(item.name, { size: 'xs' });
         if (icon) heading.append(icon);
+        if (elementBadge) heading.append(elementBadge);
         heading.append(node('strong'));
         label.append(heading, node('span')); cell.append(label);
         cell.addEventListener('pointerenter', () => openTooltip(cell, cell._model, cell._total));
@@ -955,7 +981,7 @@
       cell.dataset.compact = String(labelHeight < 56);
       const label = cell.firstElementChild;
       label.style.width = `${labelWidth}px`;
-      label.firstElementChild.lastElementChild.textContent = item.name;
+      label.firstElementChild.lastElementChild.textContent = displayModelName(item.name);
       label.lastElementChild.textContent = mode === 'tokens' ? `${compact(item.tokens)} ${percent(measure(item), total)}`
         : `$${dollars(item.priced ? item.cost : null).slice(1)} ${percent(measure(item), total)}`;
       cell.setAttribute('aria-label', `${item.name}，${metricText(item)}，占比 ${percent(measure(item), total)}`);

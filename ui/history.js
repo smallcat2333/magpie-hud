@@ -312,6 +312,19 @@
       tr.append(td);
       return td;
     };
+    const modelCellOf = (tr, rawModel, detail = '') => {
+      const td = node('td', 'history-model');
+      const wrap = node('span', 'history-cell');
+      const scrubbedRaw = window.hudRedact.scrub(rawModel || '—');
+      wrap.title = window.hudRedact.scrub(detail || scrubbedRaw);
+      const badge = rawModel ? window.hudModelFormat?.createElementBadge(rawModel, { size: 'xs' }) : null;
+      const label = rawModel && window.hudModelFormat ? window.hudModelFormat.displayName(rawModel) : scrubbedRaw;
+      if (badge) wrap.append(badge);
+      wrap.append(node('span', 'history-model-name', window.hudRedact.scrub(label || '—')));
+      td.append(wrap);
+      tr.append(td);
+      return td;
+    };
     const clockOf = timestamp => {
       const time = new Date(timestamp);
       const valid = Number.isFinite(time.getTime());
@@ -360,7 +373,7 @@
       const groups = (group.routeGroups || []).join(' → ');
       cellOf(tr, groups || group.ruleTarget || '未记录', 'history-decision', [group.ruleTarget && `规则目标 ${group.ruleTarget}`, groups && `实际路径 ${groups}`].filter(Boolean).join('\n') || '规则判定未记录');
       const models = group.models || [];
-      cellOf(tr, models[0] || '—', 'history-model', models.length > 1 ? `组内模型\n${models.join('\n')}` : models[0] || '模型未记录');
+      modelCellOf(tr, models[0] || '', models.length > 1 ? `组内模型\n${models.join('\n')}` : models[0] || '模型未记录');
       const efforts = group.efforts || [];
       effortOf(cellOf(tr, '', 'history-effort'), efforts[0]);
       if (efforts.length > 1) tr.querySelector('.history-effort .effort').title = `组内强度 ${efforts.join('、')}`;
@@ -402,8 +415,8 @@
         cellOf(child, childIntent || '—', 'history-intent', [intentSourceNote[row.ruleFallback === 'previous' ? 'previous' : ''], row.ruleIntent, childSure].filter(Boolean).join('\n') || '该请求未触发分类');
         const childGroups = (row.routeGroups || []).join(' → ');
         cellOf(child, childGroups || row.ruleTarget || '—', 'history-decision', [row.ruleTarget && `规则目标 ${row.ruleTarget}`, childGroups && `实际路径 ${childGroups}`].filter(Boolean).join('\n') || '规则判定未记录');
-        const model = row.served || row.model || '—';
-        cellOf(child, model, 'history-model', [`发送模型 ${row.model || '未记录'}`, `响应报告模型 ${row.served || '未记录'}`, row.account && `账号 ${window.hudRedact.text(row.account)}`, row.provider && `供应商 ${row.provider}`].filter(Boolean).join('\n'));
+        const model = row.served || row.model || '';
+        modelCellOf(child, model, [`发送模型 ${row.model || '未记录'}`, `响应报告模型 ${row.served || '未记录'}`, row.account && `账号 ${window.hudRedact.text(row.account)}`, row.provider && `供应商 ${row.provider}`].filter(Boolean).join('\n'));
         effortOf(cellOf(child, '', 'history-effort'), row.effort);
         cellOf(child, formatDuration(row.durationMs), 'history-number history-duration', Number.isFinite(row.durationMs) ? `单次请求总耗时 ${formatDuration(row.durationMs)}` : '耗时未记录');
         cellOf(child, compact(row.tokens), 'history-number', `最终日志条目 Token ${number(row.tokens)}\n输入 ${number(row.input)} · 输出 ${number(row.output)} · 缓存读取 ${number(row.cacheRead)}`);

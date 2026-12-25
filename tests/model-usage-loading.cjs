@@ -70,6 +70,8 @@ function panel(options = {}) {
   });
   const helper = path.join(__dirname, '../ui/model-costs.js');
   if (fs.existsSync(helper)) vm.runInContext(fs.readFileSync(helper, 'utf8'), context);
+  const formatter = path.join(__dirname, '../ui/model-format.js');
+  if (fs.existsSync(formatter)) vm.runInContext(fs.readFileSync(formatter, 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../ui/model-usage.js'), 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../ui/metric-tooltip.js'), 'utf8'), context);
   const update = (revision, session = null, extra = {}, rows = []) => window.hudModelUsage.update(rows, '测试范围', {
@@ -276,10 +278,15 @@ const modelColors = app => Object.fromEntries(app.elements.get('model-usage-plot
   const unconfiguredTip = collectText(hover.elements.get('model-usage-tooltip'));
   assert.match(unconfiguredTip, /定价\/1M\s+未配置/, '无定价配置的模型应显示未配置');
 
-  // Token 模式下应展示模型小图标；TPS 和单任务耗时页签应以水平柱状图展示全部满阈值模型（不合并为「其他」），超出高度通过滚动查看。
+  // Token 模式下应展示模型小图标与前置化学元素徽章，且模型名按 FC 规范简化；TPS 和单任务耗时页签应以水平柱状图展示全部满阈值模型。
   const neonIcons = findAll(neonCell, el => el.className === 'model-usage-icon');
   assert.equal(neonIcons.length, 1, 'Token 面积块应展示模型小图标');
   assert.equal(neonIcons[0].src, 'icons/gemini-color.svg');
+  const neonTitleChildren = neonCell.firstElementChild.firstElementChild.children;
+  assert.equal(neonTitleChildren[0].className, 'model-usage-icon');
+  assert.equal(neonTitleChildren[1].className, 'hud-model-element is-xs', 'Google 元素小图标应紧跟品牌图标位于简化模型名最前面');
+  assert.equal(neonTitleChildren[1].dataset.element, 'Ne');
+  assert.equal(neonTitleChildren[2].textContent, 'neon', 'gemini-4-neon 应简化展示为 neon');
 
   const barsApp = panel();
   // 即使容器高度仅 100px，也应独立展示全部 4 个满 5 任务的模型并支持滚动，不再合并为「其他」。
@@ -320,6 +327,12 @@ const modelColors = app => Object.fromEntries(app.elements.get('model-usage-plot
   assert.deepEqual(speedPlot.children.map(r => r.dataset.model), ['gemini-4-neon', 'claude-fable-5-2', 'gpt-6.2-sol', 'custom-small']);
   const speedFirstIcons = findAll(speedPlot.children[0], el => el.className === 'model-usage-icon');
   assert.equal(speedFirstIcons[0].src, 'icons/gemini-color.svg', 'TPS 柱条最前面应展示模型小图标');
+  const speedHeadChildren = speedPlot.children[0].firstElementChild.children;
+  assert.equal(speedHeadChildren[1].className, 'hud-model-element is-xs', 'TPS 柱条 Google 元素小图标应排在模型名前面');
+  assert.equal(speedHeadChildren[1].dataset.element, 'Ne');
+  assert.equal(speedHeadChildren[2].textContent, 'neon', 'TPS 柱条 gemini-4-neon 应简化展示为 neon');
+  assert.equal(speedPlot.children[1].firstElementChild.children[1].textContent, 'fable-5-2', 'claude-fable-5-2 应简化展示为 fable-5-2');
+  assert.equal(speedPlot.children[2].firstElementChild.children[1].textContent, '6.2-sol', 'gpt-6.2-sol 应简化展示为 6.2-sol');
   assert.match(collectText(speedPlot.children[0]), /200\.0.*400ms/, 'neon 的 Q1-Q3 均值应同时展示 200.0 TPS 与 400ms TTFT');
   const speedDualTracks = findAll(speedPlot.children[0], el => el.className === 'model-usage-bar-track');
   assert.equal(speedDualTracks.length, 2, 'TPS 页签每行应渲染双条轨道（TPS + TTFT）');

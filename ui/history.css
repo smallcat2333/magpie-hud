@@ -27,6 +27,8 @@
 .history-table tr[data-child-of] td{background:rgb(180 182 191/.04)}
 .history-table tr[data-child-of] .history-time{padding-left:2px}
 .history-cell{display:inline-block;max-width:100%;vertical-align:middle;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.history-model .history-cell{display:inline-flex;align-items:center;justify-content:center;gap:4px}
+.history-model-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .history-table th,.history-table td,.history-table .history-number{text-align:center}
 .history-time{color:var(--muted)}
 .history-effort .effort{display:inline-block;max-width:none;overflow:visible;vertical-align:middle;text-align:center}

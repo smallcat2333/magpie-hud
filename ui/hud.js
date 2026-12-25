@@ -515,6 +515,11 @@
       const leafMatch = families.find(([, pattern]) => pattern.test(leaf));
       if (leafMatch) return leafMatch[0];
     }
+    const relay = /^(?:magpie[-_/])?(?:opencode-go|openrouter)[-_/](.+)$/i.exec(name);
+    if (relay && relay[1]) {
+      const relayMatch = families.find(([, pattern]) => pattern.test(relay[1]));
+      if (relayMatch) return relayMatch[0];
+    }
     const match = families.find(([, pattern]) => pattern.test(name));
     return match ? match[0] : null;
   }
@@ -676,10 +681,18 @@
       chain.append(step);
     });
     if (groups.length) model.classList.add('has-route-groups');
+    const isRoutingPlaceholder = /^(正在选择账号|正在选择模型|模型待定)$/.test(card.model);
+    const displayModel = isRoutingPlaceholder
+      ? '正在选路'
+      : (window.hudModelFormat ? window.hudModelFormat.displayName(card.model, family) : card.model);
+    const elementBadge = isRoutingPlaceholder
+      ? null
+      : window.hudModelFormat?.createElementBadge(card.model, { icon: family });
     const modelName = document.createElement('span');
     modelName.className = 'card-model-name';
-    modelName.textContent = /^(正在选择账号|正在选择模型|模型待定)$/.test(card.model) ? '正在选路' : card.model;
-    model.append(chain, modelName);
+    modelName.textContent = displayModel;
+    if (elementBadge) model.append(chain, elementBadge, modelName);
+    else model.append(chain, modelName);
     model.title = [...groups, card.model].join(' → ');
     if (groups.length) {
       button.title += `\n路由 ${model.title}`;
@@ -777,7 +790,9 @@
       steps.forEach(step => { step.hidden = false; });
       const available = model.clientWidth;
       if (!available) return;
-      const modelWidth = model.querySelector('.card-model-name').scrollWidth;
+      const badgeEl = model.querySelector('.hud-model-element');
+      const badgeWidth = badgeEl ? badgeEl.getBoundingClientRect().width + 4 : 0;
+      const modelWidth = badgeWidth + model.querySelector('.card-model-name').scrollWidth;
       const widths = steps.map(step => step.scrollWidth);
       let pathWidth = widths.reduce((sum, width) => sum + width, 0);
       if (pathWidth + modelWidth <= available + 1 || steps.length < 2) return;
