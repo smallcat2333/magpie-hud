@@ -395,6 +395,10 @@ pub struct SessionView {
 
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub via: String,
+
+    /// 该会话全部记录来自本地直采（不经过 Magpie 网关），如 Antigravity / 本机直连 Codex。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_direct: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -945,6 +949,7 @@ impl UsageLedger {
                 caller_key_id,
                 caller_key_name,
                 via,
+                local_direct: records.iter().all(|record| record.local_source),
             });
         }
         sessions.sort_by(|a, b| {
@@ -4881,5 +4886,32 @@ mod tests {
         assert_eq!(restored.model_prices, snapshot.model_prices);
         assert_eq!(restored.recent_requests, snapshot.recent_requests);
         assert_eq!(restored.caller_key_names, snapshot.caller_key_names);
+    }
+
+    #[test]
+    fn session_view_marks_local_direct_only_when_all_records_bypass_gateway() {
+        let mut ledger = ledger();
+        let agy_row = json!({
+            "t": "2026-10-20T01:00:00+00:00",
+            "session": "agy-only",
+            "agent": "Antigravity CLI",
+            "provider": "antigravity",
+            "model": "gemini-4-neon",
+            "status": 200,
+            "in": 100,
+            "out": 50,
+            "ms": 2000,
+            "agy_local": true,
+            "rid": "agy:agy-only:1"
+        });
+        let gw_row = fixture(1, "gw-only", 200);
+        ledger.ingest(agy_row.to_string().as_bytes());
+        ledger.ingest(gw_row.to_string().as_bytes());
+
+        let snap = ledger.snapshot("127.0.0.1:3425", "ready", None);
+        let agy = snap.sessions.iter().find(|s| s.id == "agy-only").unwrap();
+        let gw = snap.sessions.iter().find(|s| s.id == "gw-only").unwrap();
+        assert!(agy.local_direct, "本地直采会话应标记 local_direct=true");
+        assert!(!gw.local_direct, "网关会话应标记 local_direct=false");
     }
 }

@@ -895,6 +895,7 @@ impl LiveState {
                         caller_key_id: source.caller_key_id.clone(),
                         caller_key_name: source.caller_key_name.clone(),
                         via: String::new(),
+                        local_direct: false,
                     });
                 }
                 continue;
@@ -909,6 +910,7 @@ impl LiveState {
                         session.caller_key_id.clone_from(&source.caller_key_id);
                         session.caller_key_name.clone_from(&source.caller_key_name);
                     }
+                    session.local_direct = false;
                     session.request = active.model.clone();
                     session.notes = [note, second];
                 }
@@ -933,6 +935,7 @@ impl LiveState {
                     caller_key_id: source.caller_key_id.clone(),
                     caller_key_name: source.caller_key_name.clone(),
                     via: String::new(),
+                    local_direct: false,
                 });
             }
         }
@@ -1044,6 +1047,7 @@ impl LiveState {
                         caller_key_id: String::new(),
                         caller_key_name: String::new(),
                         via: String::new(),
+                        local_direct: true,
                     });
                 }
                 continue;
@@ -1075,6 +1079,7 @@ impl LiveState {
                     caller_key_id: String::new(),
                     caller_key_name: String::new(),
                     via: String::new(),
+                    local_direct: true,
                 });
             }
         }
@@ -1193,6 +1198,7 @@ impl LiveState {
                         caller_key_id: String::new(),
                         caller_key_name: String::new(),
                         via: String::new(),
+                        local_direct: true,
                     });
                 }
                 continue;
@@ -1224,6 +1230,7 @@ impl LiveState {
                     caller_key_id: String::new(),
                     caller_key_name: String::new(),
                     via: String::new(),
+                    local_direct: true,
                 });
             }
         }

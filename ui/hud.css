@@ -425,6 +425,9 @@ html[data-hud-embed="1"] #connection-tab,html[data-hud-embed="1"] #connection-pa
 html[data-hud-embed="1"] .brand-name .app-version,html[data-hud-embed="1"] .brand-subtitle{display:none}
 html[data-hud-embed="1"] .window-bar{padding-inline:12px}
 html[data-hud-embed="1"] .brand-name{font-size:15px}
+.router-node[data-idle="true"] .router-emblem{opacity:.4;border-color:var(--edge)}
+.router-node[data-idle="true"]>strong{opacity:.5}
+.source-entry[data-direct="true"] .source-address{color:var(--stat-tokens);opacity:.85}
 .hud[data-logs="off"]{grid-template-rows:46px minmax(0,1fr)}
 .hud[data-logs="off"][data-layout="tall"]{grid-template-rows:76px minmax(0,1fr)}
 .hud[data-logs="off"] .route-notes{display:none}

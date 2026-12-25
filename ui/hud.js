@@ -1476,30 +1476,51 @@
     render(false);
   }
 
+  function isDirectSession(session) {
+    if (typeof session?.localDirect === 'boolean') return session.localDirect;
+    const key = String(session?.agent || '').toLowerCase().replace(/[\s_-]/g, '');
+    if (key === 'antigravitydesktop' || key === 'antigravitycli' || key === 'agycli' || key === 'antigravity') return true;
+    if ((key === 'codexdesktop' || key === 'codexcli') && !session?.callerKeyId && !session?.via) return true;
+    return false;
+  }
+
   function renderSources(sessions) {
     const agents = new Map();
     for (const session of sessions) {
       const key = sourceKey(session);
-      agents.set(key, { source: session, active: Boolean(agents.get(key)?.active) || sessionIsActive(session) });
+      const prev = agents.get(key);
+      const direct = isDirectSession(session);
+      agents.set(key, {
+        source: session,
+        active: Boolean(prev?.active) || sessionIsActive(session),
+        direct: prev ? (prev.direct && direct) : direct,
+      });
     }
     const list = byId('source-list');
     for (const [agent, entry] of sourceViews) {
       if (!agents.has(agent)) { entry.remove(); sourceViews.delete(agent); }
     }
-    for (const [key, { source, active }] of agents) {
+    let hasGatewaySource = false;
+    let hasDirectSource = false;
+    for (const [key, { source, active, direct }] of agents) {
+      if (direct) hasDirectSource = true;
+      else hasGatewaySource = true;
       const agent = sourceName(source.agent);
-      const caller = callerName(source);
+      const caller = direct ? '本机直连' : callerName(source);
+      const callerTitle = direct ? '本机直连 · 不经过 Magpie 网关' : `网关密钥：${caller}`;
       let entry = sourceViews.get(key);
       if (entry) {
         entry.dataset.active = String(active);
+        entry.dataset.direct = String(direct);
         entry.querySelector('.source-address').textContent = caller;
-        entry.querySelector('.source-address').title = `网关密钥：${caller}`;
+        entry.querySelector('.source-address').title = callerTitle;
         continue;
       }
       entry = document.createElement('div');
       entry.className = 'source-entry';
       entry.dataset.source = key;
       entry.dataset.active = String(active);
+      entry.dataset.direct = String(direct);
       const heading = document.createElement('div');
       heading.className = 'source-heading';
       const icon = sourceIcon(agent);
@@ -1511,7 +1532,7 @@
       const address = document.createElement('small');
       address.className = 'source-address';
       address.textContent = caller;
-      address.title = `网关密钥：${caller}`;
+      address.title = callerTitle;
       copy.append(name, address);
       heading.append(icon, copy);
       entry.append(heading);
@@ -1522,6 +1543,14 @@
     if (!agents.size) list.textContent = '等待请求';
     list.dataset.count = String(agents.size);
     hud.dataset.sources = agents.size <= 2 ? 'compact' : 'multiple';
+    const routerNode = document.querySelector('.router-node');
+    if (routerNode) {
+      const routerIdle = !hasGatewaySource && hasDirectSource;
+      routerNode.dataset.idle = String(routerIdle);
+      const liveLabel = routerNode.querySelector('.stats-live-label');
+      if (liveLabel) liveLabel.textContent = routerIdle ? '网关待命' : '实时路由';
+      routerNode.title = routerIdle ? '当前展示的会话均为本机直连，未经过 Magpie 网关' : 'Magpie 路由器';
+    }
   }
 
   function renderQuotas(sessions, forceOrder) {
@@ -2251,7 +2280,7 @@
       ...list.map(item => {
         const card = primaryCard(item);
         const children = subagentsForView(item, Boolean(session));
-        return `${item.id}|${cardStructSignature(card, item, false)}|${children.map(c => cardStructSignature(c, item, true)).join(',')}`;
+        return `${item.id}|${sourceKey(item)}|${isDirectSession(item)}|${cardStructSignature(card, item, false)}|${children.map(c => cardStructSignature(c, item, true)).join(',')}`;
       }),
     ].join('\n');
 
@@ -2283,6 +2312,8 @@
     if (canPatchInPlace) {
       sessions.forEach((item, idx) => {
         const group = displayedGroups[idx];
+        group.dataset.sourceKey = sourceKey(item);
+        group.dataset.direct = String(isDirectSession(item));
         const card = primaryCard(item);
         const primaryEl = group.querySelector(':scope > .route-card');
         if (primaryEl) updateCardInPlace(primaryEl, card, item);
@@ -2334,6 +2365,8 @@
       group.className = 'session-group';
       group.setAttribute('role', 'listitem');
       group.dataset.sessionId = item.id;
+      group.dataset.sourceKey = sourceKey(item);
+      group.dataset.direct = String(isDirectSession(item));
       const children = subagentsForView(item, Boolean(session));
       const card = primaryCard(item);
       const node = createCard(card, item);
@@ -2438,6 +2471,8 @@
     const router = document.querySelector('.router-emblem').getBoundingClientRect();
     const measured = [];
     for (const [agent, entry] of sourceViews) {
+      // 本机直连来源（如 Antigravity / 直连 Codex）不经过 Magpie 网关，直接连向右侧会话卡片。
+      if (entry.dataset.direct === 'true') continue;
       measured.push({
         agent,
         entry,
@@ -2515,32 +2550,49 @@
     if (isSuspended()) return;
     drawSourceLines();
     const layer = lineLayer.getBoundingClientRect();
+    const transitRect = document.querySelector('.transit').getBoundingClientRect();
+    const sourceNodeRect = byId('source-node').getBoundingClientRect();
     const router = document.querySelector('.router-emblem').getBoundingClientRect();
     const node = document.querySelector('.router-node').getBoundingClientRect();
     const area = byId('route-area').getBoundingClientRect();
     const tall = hud.dataset.layout === 'tall';
     const startX = (tall ? node.left + node.width / 2 : router.right) - layer.left;
     const origin = (tall ? node.bottom : router.top + router.height / 2) - layer.top;
+    const sourceRects = new Map();
+    for (const [key, entry] of sourceViews) {
+      sourceRects.set(key, entry.getBoundingClientRect());
+    }
     const cards = [...routeList.querySelectorAll('.route-card')];
     const groupParentRect = new Map();
     const cardMeasures = [];
     const parentRects = [];
+    let hasGatewayCard = false;
+    let hasDirectCard = false;
     for (const card of cards) {
       const rectangle = card.getBoundingClientRect();
       const isChild = card.classList.contains('subagent-row');
       const group = card.closest('.session-group');
+      const isDirect = group?.dataset.direct === 'true';
       if (!isChild) {
-        parentRects.push(rectangle);
+        parentRects.push({ rectangle, isDirect, sourceKey: group?.dataset.sourceKey || '' });
         if (group) groupParentRect.set(group, rectangle);
+        if (isDirect) hasDirectCard = true;
+        else hasGatewayCard = true;
       }
-      cardMeasures.push({ card, rectangle, isChild, group });
+      cardMeasures.push({ card, rectangle, isChild, group, isDirect });
     }
     const columns = new Map();
-    if (tall) parentRects.forEach(rect => {
-      const x = Math.round(rect.left - layer.left) - 14;
-      columns.set(x, Math.max(columns.get(x) ?? 0, rect.top + rect.height / 2 - layer.top));
+    if (tall) parentRects.forEach(({ rectangle }) => {
+      const x = Math.round(rectangle.left - layer.left) - 14;
+      columns.set(x, Math.max(columns.get(x) ?? 0, rectangle.top + rectangle.height / 2 - layer.top));
     });
-    const busY = Math.max(origin + 12, area.top - layer.top + 12);
+    const trunkStartX = hasGatewayCard
+      ? startX
+      : (sourceNodeRect.left + sourceNodeRect.width / 2) - layer.left;
+    const trunkOrigin = hasGatewayCard
+      ? origin
+      : sourceNodeRect.bottom - layer.top;
+    const busY = Math.max(trunkOrigin + 12, area.top - layer.top + 12);
     const viewBox = `0 0 ${layer.width} ${layer.height}`;
     if (lineLayer.dataset.viewBox !== viewBox) {
       lineLayer.setAttribute('viewBox', viewBox);
@@ -2557,7 +2609,7 @@
         trunk.setAttribute('class', 'branch-trunk');
       }
       const trunkD = [...columns].map(([x, end]) =>
-        `M${startX} ${origin}C${startX} ${busY} ${x} ${origin} ${x} ${busY + 12}L${x} ${Math.max(end, busY + 12)}`).join(' ');
+        `M${trunkStartX} ${trunkOrigin}C${trunkStartX} ${busY} ${x} ${trunkOrigin} ${x} ${busY + 12}L${x} ${Math.max(end, busY + 12)}`).join(' ');
       if (trunk.dataset.d !== trunkD) {
         trunk.setAttribute('d', trunkD);
         trunk.dataset.d = trunkD;
@@ -2571,7 +2623,7 @@
       previousNode = node;
     };
     const states = ['running', 'waiting', 'success', 'recovered', 'failed', 'cancelled', 'unknown', 'delegating', 'intermission'];
-    for (const { card, rectangle, isChild, group } of cardMeasures) {
+    for (const { card, rectangle, isChild, group, isDirect } of cardMeasures) {
       const x = rectangle.left - layer.left;
       const y = rectangle.top + rectangle.height / 2 - layer.top;
       const id = isChild
@@ -2588,6 +2640,17 @@
       } else if (tall) {
         const spine = Math.round(x) - 14;
         d = `M${spine} ${y - 12}C${spine} ${y - 4} ${x - 8} ${y} ${x} ${y}`;
+      } else if (isDirect) {
+        const srcRect = sourceRects.get(group?.dataset.sourceKey || '');
+        let sx = Math.min(sourceNodeRect.right, transitRect.right) - layer.left + 2;
+        let sy = sourceNodeRect.top + sourceNodeRect.height / 2 - layer.top;
+        if (srcRect && srcRect.width > 0 && srcRect.height > 0) {
+          sx = Math.min(srcRect.right, transitRect.right) - layer.left + 2;
+          const clampedCenterY = Math.max(sourceNodeRect.top + 8, Math.min(sourceNodeRect.bottom - 8, srcRect.top + srcRect.height / 2));
+          sy = clampedCenterY - layer.top;
+        }
+        const dx = Math.max(18, x - sx);
+        d = `M${sx} ${sy}C${sx + dx * .45} ${sy} ${sx + dx * .25} ${y} ${x} ${y}`;
       } else {
         d = `M${startX} ${origin}C${startX + Math.max(18, (x - startX) * .45)} ${origin} ${startX + Math.max(18, (x - startX) * .25)} ${y} ${x} ${y}`;
       }
