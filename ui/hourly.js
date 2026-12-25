@@ -120,7 +120,7 @@
     const labelGap = 13;
     measure.font = `${compact ? 8 : 9}px ${getComputedStyle(plot).fontFamily}`;
     const extremes = (field, min, max, format) => {
-      const valid = series.map((item, hour) => ({ hour, value: item[field] })).filter(item => Number.isFinite(item.value));
+      const valid = series.map((item, hour) => ({ hour, value: item[field] })).filter(item => Number.isFinite(item.value) && item.value > 0);
       if (!valid.length) return;
       const low = valid.reduce((a, b) => b.value < a.value ? b : a);
       const high = valid.reduce((a, b) => b.value > a.value ? b : a);

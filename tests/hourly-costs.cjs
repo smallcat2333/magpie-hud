@@ -96,5 +96,95 @@ const prices = (date, cost, partial = false) => ({ date, fetchFailed: false, hou
   assert.match(remote.row(15), /100/, 'UTC 客户端 8 点仍显示上海服务端 15 点已有数据');
   assert.match(remote.row(16), /100/, '采集端当前小时可见');
   assert.doesNotMatch(remote.row(17), /100/, '采集端未来小时留空');
-  console.log('hourly-costs: cache, in-flight dedupe, scope isolation, partial coverage, failure retention, history TTL and remote timezone passed');
+
+  function renderExtremes(hourly) {
+    const elements = new Map(), handlers = {}, timers = new Map();
+    let timerId = 0;
+    class Node {
+      constructor(tag = '') { this.tag = tag; this.children = []; this.attrs = {}; this.dataset = {}; this.style = {}; this.clientWidth = 220; this.clientHeight = 96; }
+      append(...values) {
+        for (const v of values) {
+          if (v && v.isFragment) this.children.push(...v.children);
+          else this.children.push(v);
+        }
+      }
+      replaceChildren(...values) { this.children = []; this.append(...values); }
+      addEventListener() {}
+      setAttribute(name, value) { this.attrs[name] = String(value); }
+      getAttribute(name) { return this.attrs[name]; }
+      removeAttribute(name) { delete this.attrs[name]; }
+      querySelector(sel) {
+        if (sel === '.hourly-cursor') return this.children.find(c => c.attrs.class === 'hourly-cursor') || null;
+        if (sel === '.hourly-cost') return this.children.find(c => c.attrs.class === 'hourly-cost') || null;
+        return null;
+      }
+      querySelectorAll(sel) {
+        if (sel === '.hourly-bar') return this.children.filter(c => c.attrs.class === 'hourly-bar');
+        return [];
+      }
+      getContext() { return { font: '', measureText: text => ({ width: String(text).length * 5 }) }; }
+    }
+    const el = name => { if (!elements.has(name)) elements.set(name, new Node(name)); return elements.get(name); };
+    const window = {
+      addEventListener: (name, fn) => { handlers[name] = fn; },
+      hudMotion: { enabled: () => false, animate() {} },
+      HudData: { preview: true, generation: 1, invoke: async () => null, listen: () => Promise.resolve(() => {}), now: () => Date.parse('2026-12-25T20:00:00Z'), timeZone: () => 'UTC', today: () => '2026-12-25' },
+    };
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../ui/hourly.js'), 'utf8'), {
+      window, Date, Intl, console,
+      getComputedStyle: () => ({ getPropertyValue: () => '', fontFamily: 'sans-serif' }),
+      document: {
+        getElementById: el, querySelector: el,
+        createElement: tag => new Node(tag),
+        createElementNS: (_, tag) => new Node(tag),
+        createDocumentFragment: () => Object.assign(new Node('#frag'), { isFragment: true }),
+      },
+      ResizeObserver: class { observe() {} },
+      setTimeout: (fn, ms) => { const id = ++timerId; timers.set(id, { fn, ms }); return id; },
+      clearTimeout: id => timers.delete(id),
+    });
+    handlers['hud-hourly-update']({ detail: { date: '2026-12-25', sourceKey: null, scope: '全部', hourly } });
+    for (const [id, timer] of [...timers]) {
+      if (timer.ms === 0) { timers.delete(id); timer.fn(); }
+    }
+    const svg = el('hourly-chart');
+    return {
+      extremes: svg.children.filter(c => c.attrs.class === 'hourly-extreme').map(c => ({
+        series: c.attrs['data-series'], extreme: c.attrs['data-extreme'], text: c.textContent,
+      })),
+      dots: svg.children.filter(c => c.attrs.class === 'hourly-dot').length,
+    };
+  }
+
+  const mixed = Array.from({ length: 24 }, (_, hour) => (
+    hour === 9 ? { tokens: 12_000_000, cost: 2.5 }
+    : hour === 15 ? { tokens: 361_000_000, cost: 111 }
+    : hour === 18 ? { tokens: 180_000_000, cost: 45 }
+    : { tokens: 0, cost: 0 }
+  ));
+  const mixedRes = renderExtremes(mixed);
+  assert.deepEqual(mixedRes.extremes, [
+    { series: 'tokens', extreme: 'max', text: '361M' },
+    { series: 'tokens', extreme: 'min', text: '12M' },
+    { series: 'cost', extreme: 'max', text: '$111' },
+    { series: 'cost', extreme: 'min', text: '$2.50' },
+  ], '有零值空闲时段时应忽略 0，标注非零最低与最高');
+  assert.equal(mixedRes.dots, 2, '仅在非零最高与非零最低费用点绘制圆点');
+
+  const allZero = Array.from({ length: 24 }, () => ({ tokens: 0, cost: 0 }));
+  const zeroRes = renderExtremes(allZero);
+  assert.deepEqual(zeroRes.extremes, [], '全零时段不应绘制 0 或 $0.00 极值标签');
+  assert.equal(zeroRes.dots, 0, '全零时段不应绘制费用圆点');
+
+  const singlePositive = Array.from({ length: 24 }, (_, hour) => (
+    hour === 10 ? { tokens: 5_000_000, cost: 0.004 } : { tokens: 0, cost: 0 }
+  ));
+  const singleRes = renderExtremes(singlePositive);
+  assert.deepEqual(singleRes.extremes, [
+    { series: 'tokens', extreme: 'max', text: '5M' },
+    { series: 'cost', extreme: 'max', text: '<$0.01' },
+  ], '仅单个非零时段时只标最高不重复标最低');
+  assert.equal(singleRes.dots, 1);
+
+  console.log('hourly-costs: cache, in-flight dedupe, scope isolation, partial coverage, failure retention, history TTL, remote timezone and non-zero extremes passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
