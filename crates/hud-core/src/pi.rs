@@ -19,8 +19,11 @@ const MIN_DURATION_MS: i64 = 100;
 const RUNNING_STALE_SECS: i64 = 15 * 60;
 const ACTIVE_SCAN_WINDOW_SECS: i64 = 10 * 60;
 const FULL_SWEEP_INTERVAL_SECS: u64 = 60;
-// 游标结构或采集范围变更时递增，升级时重扫一次，按 rid 去重。
-const CURSOR_CACHE_VERSION: u32 = 1;
+const FLOW_TTFT_CUSTOM_TYPE: &str = "flow_ttft";
+const MAX_PENDING_TTFT: usize = 16;
+const MAX_RECENT_ASSISTANTS: usize = 16;
+// 游标结构或采集范围变更时递增，升级时重扫一次，按 rid 去重并回填新增 TTFT。
+const CURSOR_CACHE_VERSION: u32 = 2;
 
 pub(crate) fn cursor_cache_name() -> String {
     format!("pi-cursors-v{CURSOR_CACHE_VERSION}.json")
@@ -131,6 +134,29 @@ struct ActiveTurn {
     updated_at: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct PendingTtft {
+    #[serde(default)]
+    response_id: Option<String>,
+    #[serde(default)]
+    msg_timestamp: Option<i64>,
+    ttft_ms: f64,
+    #[serde(default)]
+    duration_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct RecentAssistant {
+    rid: String,
+    #[serde(default)]
+    response_id: Option<String>,
+    #[serde(default)]
+    msg_timestamp: Option<i64>,
+    end_ms: i64,
+    #[serde(default)]
+    duration_ms: Option<f64>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct SessionCursor {
     stamp: FileStamp,
@@ -147,6 +173,8 @@ struct SessionCursor {
     step_start_ms: Option<i64>,
     msg_seq: u64,
     active_turn: Option<ActiveTurn>,
+    pending_ttft: Vec<PendingTtft>,
+    recent_assistants: Vec<RecentAssistant>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -183,12 +211,18 @@ struct PersistedSessionCursor {
     msg_seq: u64,
     #[serde(default)]
     active_turn: Option<ActiveTurn>,
+    #[serde(default)]
+    pending_ttft: Vec<PendingTtft>,
+    #[serde(default)]
+    recent_assistants: Vec<RecentAssistant>,
 }
 
 #[derive(Deserialize)]
 struct SeenRow<'a> {
     #[serde(default, borrow)]
     rid: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    ttft_exact: Option<bool>,
 }
 
 #[derive(Default)]
@@ -521,7 +555,8 @@ pub struct PiCollector {
     gateway_cache: GatewayProviderCache,
     key_pin_cache: PiKeyPinCache,
     files: HashMap<PathBuf, SessionCursor>,
-    seen: HashSet<String>,
+    /// `rid -> 是否仍缺精确 TTFT`，允许跨轮或升级重扫时对已有占位行做一次性回填。
+    seen: HashMap<String, bool>,
     discovered_extra_dirs: Vec<PathBuf>,
     last_titles: HashMap<String, String>,
     last_title_aliases: HashMap<String, String>,
@@ -542,7 +577,7 @@ impl PiCollector {
             gateway_cache: GatewayProviderCache::new(magpie_host),
             key_pin_cache: PiKeyPinCache::default(),
             files: HashMap::new(),
-            seen: HashSet::new(),
+            seen: HashMap::new(),
             discovered_extra_dirs,
             last_titles: HashMap::new(),
             last_title_aliases: HashMap::new(),
@@ -576,7 +611,8 @@ impl PiCollector {
         while reader.read_line(&mut line).unwrap_or(0) > 0 {
             if let Ok(row) = serde_json::from_str::<SeenRow<'_>>(&line) {
                 if let Some(rid) = row.rid.as_deref().filter(|s| !s.is_empty()) {
-                    self.seen.insert(rid.to_owned());
+                    self.seen
+                        .insert(rid.to_owned(), row.ttft_exact != Some(true));
                 }
             }
             line.clear();
@@ -625,6 +661,8 @@ impl PiCollector {
                     step_start_ms: entry.step_start_ms,
                     msg_seq: entry.msg_seq,
                     active_turn: entry.active_turn,
+                    pending_ttft: entry.pending_ttft,
+                    recent_assistants: entry.recent_assistants,
                 },
             );
         }
@@ -665,6 +703,8 @@ impl PiCollector {
                     step_start_ms: cursor.step_start_ms,
                     msg_seq: cursor.msg_seq,
                     active_turn: cursor.active_turn.clone(),
+                    pending_ttft: cursor.pending_ttft.clone(),
+                    recent_assistants: cursor.recent_assistants.clone(),
                 },
             );
         }
@@ -715,10 +755,10 @@ impl PiCollector {
             self.last_full_sweep = Some(std::time::Instant::now());
         }
 
-        let mut lines = Vec::new();
+        let mut batch = UsageBatch::default();
         let mut cursors_changed = false;
         for path in targets {
-            cursors_changed |= self.scan_session_file(&path, &mut lines);
+            cursors_changed |= self.scan_session_file(&path, &mut batch);
         }
 
         if do_full_sweep {
@@ -729,9 +769,11 @@ impl PiCollector {
             }
         }
 
-        let ledger_updated = !lines.is_empty() && append_lines(&self.ledger_path, &lines).is_ok();
-        if !lines.is_empty() && !ledger_updated {
-            // 写入失败后从上次成功保存的位置重试，不能让新游标跳过未落盘的记录。
+        let backfill = batch.backfill(&self.ledger_path);
+        let appended = !batch.lines.is_empty() && append_lines(&self.ledger_path, &batch.lines).is_ok();
+        let ledger_updated = appended || matches!(backfill, Ok(true));
+        if backfill.is_err() || (!batch.lines.is_empty() && !appended) {
+            // 写入或回填失败后从上次成功保存的位置重试，不能让新游标跳过未落盘的记录。
             self.files.clear();
             self.seen.clear();
             self.seen_loaded = false;
@@ -872,7 +914,7 @@ impl PiCollector {
         result
     }
 
-    fn scan_session_file(&mut self, path: &Path, out: &mut Vec<String>) -> bool {
+    fn scan_session_file(&mut self, path: &Path, out: &mut UsageBatch) -> bool {
         let Some(stamp) = FileStamp::read(path) else {
             return false;
         };
@@ -935,7 +977,10 @@ impl PiCollector {
                 }
                 continue;
             }
-            if find_bytes(head, b"\"type\":\"session\"").is_none()
+            let is_flow_ttft = find_bytes(head, b"\"type\":\"custom\"").is_some()
+                && find_bytes(head, b"\"flow_ttft\"").is_some();
+            if !is_flow_ttft
+                && find_bytes(head, b"\"type\":\"session\"").is_none()
                 && find_bytes(head, b"\"type\":\"model_change\"").is_none()
                 && find_bytes(head, b"\"type\":\"thinking_level_change\"").is_none()
                 && find_bytes(head, b"\"type\":\"message\"").is_none()
@@ -1004,6 +1049,34 @@ impl PiCollector {
                         .filter(|s| !s.is_empty())
                     {
                         cursor.current_effort = level.to_lowercase();
+                    }
+                }
+                "custom" => {
+                    if obj.get("customType").and_then(Value::as_str) != Some(FLOW_TTFT_CUSTOM_TYPE)
+                    {
+                        continue;
+                    }
+                    let Some(entry) = parse_flow_ttft_entry(obj.get("data")) else {
+                        continue;
+                    };
+                    if let Some(recent) = take_matching_recent_assistant(
+                        &mut cursor.recent_assistants,
+                        entry.response_id.as_deref(),
+                        entry.msg_timestamp,
+                    ) {
+                        if let Some(valid_ttft) =
+                            validate_ttft_ms(entry.ttft_ms, recent.duration_ms, entry.duration_ms)
+                        {
+                            if out.patch_pending_line(&recent.rid, valid_ttft) {
+                                self.seen.insert(recent.rid, false);
+                            } else if self.seen.get(&recent.rid) == Some(&true) {
+                                out.timings
+                                    .insert(recent.rid.clone(), (recent.end_ms, valid_ttft));
+                                self.seen.insert(recent.rid, false);
+                            }
+                        }
+                    } else {
+                        push_bounded(&mut cursor.pending_ttft, entry, MAX_PENDING_TTFT);
                     }
                 }
                 "message" => {
@@ -1075,8 +1148,21 @@ impl PiCollector {
                                 cursor.current_model = model.clone();
                             }
 
+                            let response_id = msg
+                                .get("responseId")
+                                .or_else(|| msg.get("response_id"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let msg_start_ms = msg.get("timestamp").and_then(parse_pi_timestamp_ms);
+
                             // 经过 Magpie 网关的调用已由 usage.jsonl 与 /trace 完整记录，直接跳过避免重复计数。
                             if self.gateway_cache.is_gateway_provider(&provider) {
+                                let _ = take_matching_pending_ttft(
+                                    &mut cursor.pending_ttft,
+                                    response_id,
+                                    msg_start_ms,
+                                );
                                 cursor.active_turn = None;
                                 cursor.step_start_ms = ts_ms;
                                 continue;
@@ -1111,21 +1197,39 @@ impl PiCollector {
                                 .unwrap_or(0);
                             let has_tokens = input > 0 || output > 0 || cache_read > 0;
                             if !has_tokens && !matches!(stop_reason, "error" | "aborted") {
+                                let _ = take_matching_pending_ttft(
+                                    &mut cursor.pending_ttft,
+                                    response_id,
+                                    msg_start_ms,
+                                );
                                 cursor.step_start_ms = ts_ms;
                                 continue;
                             }
 
-                            let msg_start_ms = msg.get("timestamp").and_then(parse_pi_timestamp_ms);
                             let end_ms = ts_ms.or(msg_start_ms);
                             let start_ms = msg_start_ms.or(cursor.step_start_ms);
+                            let msg_duration_ms = msg
+                                .get("durationMs")
+                                .or_else(|| msg.get("duration_ms"))
+                                .and_then(Value::as_f64)
+                                .and_then(|d| {
+                                    let raw = d.round() as i64;
+                                    compute_step_duration(0, raw, output)
+                                });
                             let duration_ms = end_ms
                                 .zip(start_ms)
-                                .and_then(|(end, start)| compute_step_duration(start, end, output));
+                                .and_then(|(end, start)| compute_step_duration(start, end, output))
+                                .or(msg_duration_ms);
                             let record_ts = if !ts_str.is_empty() {
                                 ts_str.to_owned()
                             } else if let Some(ms) = end_ms {
                                 format_utc_ms(ms)
                             } else {
+                                let _ = take_matching_pending_ttft(
+                                    &mut cursor.pending_ttft,
+                                    response_id,
+                                    msg_start_ms,
+                                );
                                 cursor.step_start_ms = ts_ms;
                                 continue;
                             };
@@ -1153,6 +1257,15 @@ impl PiCollector {
                                 }
                             };
 
+                            let matched_ttft = take_matching_pending_ttft(
+                                &mut cursor.pending_ttft,
+                                response_id,
+                                msg_start_ms,
+                            );
+                            let ttft_ms = matched_ttft.and_then(|entry| {
+                                validate_ttft_ms(entry.ttft_ms, duration_ms, entry.duration_ms)
+                            });
+
                             let local_cost = usage
                                 .and_then(|u| u.pointer("/cost/total"))
                                 .and_then(Value::as_f64)
@@ -1162,8 +1275,9 @@ impl PiCollector {
                             emit_usage_record(
                                 cursor,
                                 &mut self.seen,
-                                rid,
+                                rid.clone(),
                                 &record_ts,
+                                end_ms,
                                 &provider,
                                 provider_pin.as_deref(),
                                 &model,
@@ -1172,9 +1286,25 @@ impl PiCollector {
                                 output,
                                 cache_read,
                                 duration_ms,
+                                ttft_ms,
                                 local_cost,
                                 out,
                             );
+                            if ttft_ms.is_none() {
+                                if let (Some(end), Some(dur)) = (end_ms, duration_ms) {
+                                    push_bounded(
+                                        &mut cursor.recent_assistants,
+                                        RecentAssistant {
+                                            rid,
+                                            response_id: response_id.map(str::to_owned),
+                                            msg_timestamp: msg_start_ms,
+                                            end_ms: end,
+                                            duration_ms: Some(dur),
+                                        },
+                                        MAX_RECENT_ASSISTANTS,
+                                    );
+                                }
+                            }
                             cursor.step_start_ms = end_ms;
                         }
                         _ => {}
@@ -1187,12 +1317,211 @@ impl PiCollector {
     }
 }
 
+#[derive(Default)]
+struct UsageBatch {
+    lines: Vec<String>,
+    /// 仅当 `flow_ttft` 晚于对应 `assistant` 落盘，或升级重扫已入账记录时产生。
+    timings: HashMap<String, (i64, f64)>,
+}
+
+impl UsageBatch {
+    fn patch_pending_line(&mut self, rid: &str, ttft_ms: f64) -> bool {
+        for line in self.lines.iter_mut().rev() {
+            let Ok(mut row) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if row["rid"].as_str() != Some(rid) {
+                continue;
+            }
+            if row["ttft_exact"] == true {
+                return false;
+            }
+            if row["ms"].as_f64().is_none_or(|ms| ms <= ttft_ms) {
+                return false;
+            }
+            row["ttft_ms"] = json!(ttft_ms);
+            row["ttft_exact"] = json!(true);
+            if let Ok(serialized) = serde_json::to_string(&row) {
+                *line = serialized;
+                return true;
+            }
+            return false;
+        }
+        false
+    }
+
+    fn backfill(&self, path: &Path) -> std::io::Result<bool> {
+        if self.timings.is_empty() {
+            return Ok(false);
+        }
+        let mut reader = BufReader::new(File::open(path)?);
+        let tmp = path.with_extension(format!("ttft-{}.tmp", std::process::id()));
+        let mut writer = std::io::BufWriter::new(File::create(&tmp)?);
+        let result = (|| {
+            let mut line = Vec::new();
+            let mut changed = false;
+            while reader.read_until(b'\n', &mut line)? > 0 {
+                if let Some(row) = self.patched_row(&line) {
+                    writeln!(writer, "{row}")?;
+                    changed = true;
+                } else {
+                    writer.write_all(&line)?;
+                }
+                line.clear();
+            }
+            writer.flush()?;
+            drop(writer);
+            drop(reader);
+            if changed {
+                fs::rename(&tmp, path)?;
+            }
+            Ok(changed)
+        })();
+        if !matches!(result, Ok(true)) {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
+
+    fn patched_row(&self, line: &[u8]) -> Option<Value> {
+        let mut row: Value = serde_json::from_slice(line).ok()?;
+        let &(end, ttft) = self.timings.get(row["rid"].as_str()?)?;
+        if row["ttft_exact"] == true
+            || parse_rfc3339_ms(row["t"].as_str()?)? != end
+            || row["ms"].as_f64()? <= ttft
+        {
+            return None;
+        }
+        row["ttft_ms"] = json!(ttft);
+        row["ttft_exact"] = json!(true);
+        Some(row)
+    }
+}
+
+fn push_bounded<T>(buf: &mut Vec<T>, item: T, limit: usize) {
+    buf.push(item);
+    if buf.len() > limit {
+        let excess = buf.len() - limit;
+        buf.drain(0..excess);
+    }
+}
+
+fn parse_flow_ttft_entry(data: Option<&Value>) -> Option<PendingTtft> {
+    let map = data?.as_object()?;
+    let ttft_ms = map
+        .get("ttftMs")
+        .or_else(|| map.get("ttft_ms"))
+        .and_then(Value::as_f64)?;
+    if !ttft_ms.is_finite() || ttft_ms <= 0.0 {
+        return None;
+    }
+    let duration_ms = map
+        .get("durationMs")
+        .or_else(|| map.get("duration_ms"))
+        .and_then(Value::as_f64)
+        .filter(|d| d.is_finite() && *d > 0.0);
+    if duration_ms.is_some_and(|dur| ttft_ms >= dur) {
+        return None;
+    }
+    let response_id = map
+        .get("responseId")
+        .or_else(|| map.get("response_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let msg_timestamp = map
+        .get("msgTimestamp")
+        .or_else(|| map.get("msg_timestamp"))
+        .and_then(parse_pi_timestamp_ms);
+    Some(PendingTtft {
+        response_id,
+        msg_timestamp,
+        ttft_ms,
+        duration_ms,
+    })
+}
+
+fn validate_ttft_ms(
+    ttft_ms: f64,
+    duration_ms: Option<f64>,
+    entry_duration_ms: Option<f64>,
+) -> Option<f64> {
+    if !ttft_ms.is_finite() || ttft_ms <= 0.0 {
+        return None;
+    }
+    let dur = duration_ms?;
+    if !dur.is_finite() || dur <= 0.0 || ttft_ms >= dur {
+        return None;
+    }
+    if entry_duration_ms.is_some_and(|ed| ed.is_finite() && ed > 0.0 && ttft_ms >= ed) {
+        return None;
+    }
+    let rounded = round_tenths(ttft_ms);
+    (rounded > 0.0 && rounded < round_tenths(dur)).then_some(rounded)
+}
+
+fn take_matching_pending_ttft(
+    pending: &mut Vec<PendingTtft>,
+    response_id: Option<&str>,
+    msg_timestamp: Option<i64>,
+) -> Option<PendingTtft> {
+    if pending.is_empty() {
+        return None;
+    }
+    if let Some(rid) = response_id.filter(|s| !s.is_empty()) {
+        if let Some(idx) = pending
+            .iter()
+            .rposition(|p| p.response_id.as_deref() == Some(rid))
+        {
+            return Some(pending.remove(idx));
+        }
+    }
+    if let Some(ts) = msg_timestamp {
+        if let Some(idx) = pending.iter().rposition(|p| p.msg_timestamp == Some(ts)) {
+            return Some(pending.remove(idx));
+        }
+    }
+    if let Some(idx) = pending
+        .iter()
+        .rposition(|p| p.response_id.is_none() && p.msg_timestamp.is_none())
+    {
+        return Some(pending.remove(idx));
+    }
+    None
+}
+
+fn take_matching_recent_assistant(
+    recent: &mut Vec<RecentAssistant>,
+    response_id: Option<&str>,
+    msg_timestamp: Option<i64>,
+) -> Option<RecentAssistant> {
+    if recent.is_empty() {
+        return None;
+    }
+    if let Some(rid) = response_id.filter(|s| !s.is_empty()) {
+        if let Some(idx) = recent
+            .iter()
+            .rposition(|a| a.response_id.as_deref() == Some(rid))
+        {
+            return Some(recent.remove(idx));
+        }
+    }
+    if let Some(ts) = msg_timestamp {
+        if let Some(idx) = recent.iter().rposition(|a| a.msg_timestamp == Some(ts)) {
+            return Some(recent.remove(idx));
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_usage_record(
     cursor: &SessionCursor,
-    seen: &mut HashSet<String>,
+    seen: &mut HashMap<String, bool>,
     rid: String,
     ts_str: &str,
+    end_ms: Option<i64>,
     provider: &str,
     provider_pin: Option<&str>,
     model: &str,
@@ -1201,15 +1530,23 @@ fn emit_usage_record(
     output: u64,
     cache_read: u64,
     duration_ms: Option<f64>,
+    ttft_ms: Option<f64>,
     local_cost: Option<f64>,
-    out: &mut Vec<String>,
+    out: &mut UsageBatch,
 ) {
     if cursor.session_id.is_empty() || ts_str.is_empty() {
         return;
     }
-    if !seen.insert(rid.clone()) {
+    if let Some(needs_backfill) = seen.get_mut(&rid) {
+        if *needs_backfill {
+            if let (Some(end), Some(ttft)) = (end_ms, ttft_ms) {
+                out.timings.insert(rid, (end, ttft));
+                *needs_backfill = false;
+            }
+        }
         return;
     }
+    seen.insert(rid.clone(), ttft_ms.is_none());
     let (status, stop) = match stop_reason {
         "toolUse" | "tool_use" => (200u16, "tool_use"),
         "aborted" => (499u16, "aborted"),
@@ -1252,15 +1589,17 @@ fn emit_usage_record(
     }
     if let Some(ms) = duration_ms {
         obj.insert("ms".into(), json!(round_tenths(ms)));
-        // Pi 会话日志不含精确 TTFT：与 Codex/AGY 本地直采保持一致，置 ttft_ms=0 且不标 ttft_exact，
-        // 使 TTFT 保持「—」而不被假 0 污染，同时正常计算端到端输出速率与任务耗时。
-        obj.insert("ttft_ms".into(), json!(0.0));
+        // 命中 flow_ttft 写入精确首响与 ttft_exact=true；历史无记录仍置 0.0 且不标 ttft_exact 以展示「—」。
+        obj.insert("ttft_ms".into(), json!(ttft_ms.unwrap_or(0.0)));
+        if ttft_ms.is_some() {
+            obj.insert("ttft_exact".into(), json!(true));
+        }
     }
     if let Some(cost) = local_cost {
         obj.insert("local_cost".into(), json!(cost));
     }
     if let Ok(serialized) = serde_json::to_string(&record) {
-        out.push(serialized);
+        out.lines.push(serialized);
     }
 }
 
@@ -1844,6 +2183,130 @@ mod tests {
         let raw = fs::read_to_string(&ledger).unwrap();
         let row: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
         assert_eq!(row["providerPin"], "opencode-go/ba7816bf8f");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn collects_flow_ttft_before_and_after_assistant_with_validation_and_backfill() {
+        let root = temp_dir("flow-ttft");
+        let agent_dir = root.join("pi-agent");
+        let fc_sess_dir = root.join("fc-pi-sessions");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&fc_sess_dir).unwrap();
+        fs::write(
+            agent_dir.join("models.json"),
+            r#"{"providers":{"magpie":{"baseUrl":"http://127.0.0.1:3425/v1"}}}"#,
+        )
+        .unwrap();
+
+        let sess_file = fc_sess_dir.join("ttft-session.jsonl");
+        let lines = [
+            json!({"type":"session","version":3,"id":"ttft-sess-1","timestamp":"2026-12-28T06:00:00.000Z","cwd":"D:\\Proj\\Demo"}),
+            json!({"type":"message","id":"u1","timestamp":"2026-12-28T06:00:01.000Z","message":{"role":"user","timestamp":1798437601000i64,"content":[]}}),
+            // 0) Magpie 网关调用（即使带 flow_ttft 也应跳过且不污染后续直连步骤）
+            json!({"type":"custom","id":"c_gw","customType":"flow_ttft","timestamp":"2026-12-28T06:00:03.999Z","data":{"responseId":"resp-gw","msgTimestamp":1798437601100i64,"ttftMs":333,"durationMs":2900}}),
+            json!({"type":"message","id":"a_gw","timestamp":"2026-12-28T06:00:04.000Z","message":{"role":"assistant","provider":"magpie","model":"opencode-go/deepseek-v4.1-flash","responseId":"resp-gw","stopReason":"stop","timestamp":1798437601100i64,"durationMs":2900,"usage":{"input":1000,"output":200,"cacheRead":0}}}),
+            // 1) Pi 实际顺序：flow_ttft 在 assistant 之前（按 responseId 命中）
+            json!({"type":"custom","id":"c1","customType":"flow_ttft","timestamp":"2026-12-28T06:00:09.999Z","data":{"responseId":"resp-1","msgTimestamp":1798437605000i64,"ttftMs":1200,"durationMs":5000}}),
+            json!({"type":"message","id":"a1","timestamp":"2026-12-28T06:00:10.000Z","message":{"role":"assistant","provider":"opencode-go","model":"deepseek-v4.1-flash","responseId":"resp-1","stopReason":"toolUse","timestamp":1798437605000i64,"durationMs":5000,"usage":{"input":2000,"output":380,"cacheRead":0}}}),
+            // 2) 越界 flow_ttft（ttftMs >= durationMs）必须丢弃，不标 ttft_exact
+            json!({"type":"custom","id":"c_bad","customType":"flow_ttft","timestamp":"2026-12-28T06:00:15.999Z","data":{"responseId":"resp-bad","msgTimestamp":1798437612000i64,"ttftMs":4500,"durationMs":4000}}),
+            json!({"type":"message","id":"a_bad","timestamp":"2026-12-28T06:00:16.000Z","message":{"role":"assistant","provider":"opencode-go","model":"deepseek-v4.1-flash","responseId":"resp-bad","stopReason":"toolUse","timestamp":1798437612000i64,"durationMs":4000,"usage":{"input":1000,"output":200,"cacheRead":0}}}),
+            // 3) flow_ttft 在 assistant 之后、同轮落盘（按 msgTimestamp 命中并在内存批内回填）
+            json!({"type":"message","id":"a_after_same","timestamp":"2026-12-28T06:00:22.000Z","message":{"role":"assistant","provider":"opencode-go","model":"deepseek-v4.1-flash","stopReason":"toolUse","timestamp":1798437618000i64,"durationMs":4000,"usage":{"input":1000,"output":300,"cacheRead":0}}}),
+            json!({"type":"custom","id":"c_after_same","customType":"flow_ttft","timestamp":"2026-12-28T06:00:22.005Z","data":{"msgTimestamp":1798437618000i64,"ttftMs":1000,"durationMs":4000}}),
+            // 4) 先写 assistant，下一轮 poll 才追加 flow_ttft（触发原子回填）
+            json!({"type":"message","id":"a_backfill","timestamp":"2026-12-28T06:00:30.000Z","message":{"role":"assistant","provider":"opencode-go","model":"deepseek-v4.1-flash","responseId":"resp-bf","stopReason":"stop","timestamp":1798437625000i64,"durationMs":5000,"usage":{"input":1000,"output":400,"cacheRead":0}}}),
+            // 5) 历史无 flow_ttft 记录：保持 ttft_ms=0.0 且不标 ttft_exact
+            json!({"type":"message","id":"a_legacy","timestamp":"2026-12-28T06:00:36.000Z","message":{"role":"assistant","provider":"opencode-go","model":"deepseek-v4.1-flash","stopReason":"stop","timestamp":1798437632000i64,"usage":{"input":1000,"output":200,"cacheRead":0}}}),
+        ];
+        fs::write(
+            &sess_file,
+            lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n",
+        )
+        .unwrap();
+
+        let ledger = root.join("pi-usage.jsonl");
+        let cache = root.join(cursor_cache_name());
+        let cfg = PiConfig {
+            enabled: true,
+            agent_dir: Some(agent_dir),
+            extra_session_dirs: vec![fc_sess_dir],
+            auto_discover_flow_coding: false,
+        };
+        let mut collector = PiCollector::new(cfg.clone(), ledger.clone(), "127.0.0.1:3425".into())
+            .with_cursor_cache(cache.clone());
+        let now = DateTime::parse_from_rfc3339("2026-12-28T06:00:40Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let u1 = collector.poll_at(now);
+        assert!(u1.ledger_updated);
+
+        let read_rows = || -> Vec<Value> {
+            fs::read_to_string(&ledger)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        };
+        let rows = read_rows();
+        assert_eq!(rows.len(), 5, "Magpie 网关记录应被跳过，其余 5 条直连入账");
+        assert_eq!(rows[0]["ttft_ms"], 1200.0);
+        assert_eq!(rows[0]["ttft_exact"], true);
+        assert_eq!(rows[1]["ttft_ms"], 0.0);
+        assert!(rows[1].get("ttft_exact").is_none());
+        assert_eq!(rows[2]["ttft_ms"], 1000.0);
+        assert_eq!(rows[2]["ttft_exact"], true);
+        assert_eq!(rows[3]["ttft_ms"], 0.0);
+        assert!(rows[3].get("ttft_exact").is_none());
+        assert_eq!(rows[4]["ttft_ms"], 0.0);
+        assert!(rows[4].get("ttft_exact").is_none());
+
+        // 重启后下一轮追加滞后的 flow_ttft，验证跨 poll 原子回填
+        let mut f = OpenOptions::new().append(true).open(&sess_file).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({"type":"custom","id":"c_backfill","customType":"flow_ttft","timestamp":"2026-12-28T06:00:41.000Z","data":{"responseId":"resp-bf","msgTimestamp":1798437625000i64,"ttftMs":1500,"durationMs":5000}})
+        )
+        .unwrap();
+        let mut collector2 = PiCollector::new(cfg, ledger.clone(), "127.0.0.1:3425".into())
+            .with_cursor_cache(cache);
+        let now2 = DateTime::parse_from_rfc3339("2026-12-28T06:00:45Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let u2 = collector2.poll_at(now2);
+        assert!(u2.ledger_updated, "滞后 flow_ttft 原子回填应标记 ledger_updated");
+
+        let rows_after = read_rows();
+        assert_eq!(rows_after.len(), 5);
+        assert_eq!(rows_after[3]["ttft_ms"], 1500.0);
+        assert_eq!(rows_after[3]["ttft_exact"], true);
+        assert!(rows_after[4].get("ttft_exact").is_none());
+
+        // 送入 UsageLedger 核对精确 TTFT 样本计数与纯生成 TPS（扣除 TTFT）
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        let mut usage_ledger = crate::usage::UsageLedger::spanning(
+            day - chrono::Duration::days(1),
+            day + chrono::Duration::days(1),
+        );
+        for line in fs::read_to_string(&ledger).unwrap().lines() {
+            usage_ledger.ingest(line.as_bytes());
+        }
+        let snap = usage_ledger.snapshot("127.0.0.1:3425", "ready", None);
+        assert_eq!(snap.daily.ttft_samples, 3);
+        assert_eq!(snap.model_usage.len(), 1);
+        assert_eq!(snap.model_usage[0].ttft_samples, 3);
+        let mut ttfts = snap.model_usage[0].ttft_ms_samples.clone();
+        ttfts.sort_unstable();
+        assert_eq!(ttfts, vec![1000, 1200, 1500]);
+        // 第 1 条：380 out / (5000 - 1200)ms = 100.0 tps；第 3 条：300 / 3000ms = 100.0；第 4 条：400 / 3500ms = 114.3
+        assert!(
+            snap.model_usage[0].generation_ms < 23_000.0,
+            "generation_ms 应扣除精确 TTFT（3700ms），实际为 {}",
+            snap.model_usage[0].generation_ms
+        );
 
         let _ = fs::remove_dir_all(root);
     }
