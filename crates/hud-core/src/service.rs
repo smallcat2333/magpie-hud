@@ -1548,6 +1548,7 @@ impl Service {
                     core.live.pi_names = update.titles;
                     core.live.pi_title_aliases = update.title_aliases;
                     core.live.pi_running = update.running;
+                    core.live.pi_key_pins = update.key_pins;
                     if !background {
                         core.refresh();
                     }

@@ -192,6 +192,7 @@ pub fn parse_agy_usage_json(raw: &str, read_at: &str) -> Result<Vec<Quota>, Stri
         error: None,
         read_at: Some(read_at.to_owned()),
         as_of: None,
+        pin: None,
     }])
 }
 

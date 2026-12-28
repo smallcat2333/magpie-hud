@@ -79,6 +79,7 @@ pub struct PiRunningSession {
     pub agent: String,
     pub provider: String,
     pub account: String,
+    pub pin: Option<String>,
     pub title: String,
     pub started_at: String,
     pub started_ms: i64,
@@ -92,6 +93,7 @@ pub struct PiLiveUpdate {
     pub titles: HashMap<String, String>,
     pub title_aliases: HashMap<String, String>,
     pub running: Vec<PiRunningSession>,
+    pub key_pins: HashMap<String, String>,
     pub metadata_changed: bool,
     pub ledger_updated: bool,
 }
@@ -324,6 +326,192 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1" | "0.0.0.0")
 }
 
+#[derive(Default)]
+struct PiKeyPinCache {
+    auth_stamp: Option<FileStamp>,
+    models_stamp: Option<FileStamp>,
+    pins: HashMap<String, String>,
+}
+
+impl PiKeyPinCache {
+    fn refresh(&mut self, agent_dir: &Path) {
+        let auth_path = agent_dir.join("auth.json");
+        let models_path = agent_dir.join("models.json");
+        let auth_stamp = FileStamp::read(&auth_path);
+        let models_stamp = FileStamp::read(&models_path);
+        if auth_stamp == self.auth_stamp && models_stamp == self.models_stamp {
+            return;
+        }
+        self.auth_stamp = auth_stamp;
+        self.models_stamp = models_stamp;
+        self.pins.clear();
+        if let Ok(content) = fs::read_to_string(&models_path) {
+            parse_key_pins_models_json(&content, &mut self.pins);
+        }
+        if let Ok(content) = fs::read_to_string(&auth_path) {
+            parse_key_pins_auth_json(&content, &mut self.pins);
+        }
+    }
+
+    fn pin_for(&self, provider: &str) -> Option<String> {
+        let key = provider.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        self.pins.get(&key).cloned()
+    }
+}
+
+/// 解析 `~/.pi/agent/auth.json` 中的各供应商 API Key，仅保留 `<provider>/<sha256前10位>` 指纹，不保留明文。
+fn parse_key_pins_auth_json(content: &str, out: &mut HashMap<String, String>) {
+    let Ok(root) = serde_json::from_str::<Value>(content) else {
+        return;
+    };
+    let Some(map) = root.as_object() else {
+        return;
+    };
+    for (provider, entry) in map {
+        let key_name = provider.trim().to_ascii_lowercase();
+        if key_name.is_empty() {
+            continue;
+        }
+        let secret = entry
+            .as_object()
+            .and_then(|obj| {
+                obj.get("key")
+                    .or_else(|| obj.get("apiKey"))
+                    .or_else(|| obj.get("api_key"))
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(secret) = secret {
+            out.insert(
+                key_name.clone(),
+                format!("{key_name}/{}", sha256_prefix10(secret)),
+            );
+        }
+    }
+}
+
+/// 兜底解析 `~/.pi/agent/models.json` 中 `providers.<name>.apiKey`（支持纯大写环境变量名间接引用）。
+fn parse_key_pins_models_json(content: &str, out: &mut HashMap<String, String>) {
+    let Ok(root) = serde_json::from_str::<Value>(content) else {
+        return;
+    };
+    let Some(providers) = root.get("providers").and_then(Value::as_object) else {
+        return;
+    };
+    for (provider, cfg) in providers {
+        let key_name = provider.trim().to_ascii_lowercase();
+        if key_name.is_empty() {
+            continue;
+        }
+        let Some(raw) = cfg
+            .get("apiKey")
+            .or_else(|| cfg.get("api_key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let resolved = if raw
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            match std::env::var(raw) {
+                Ok(v) if !v.trim().is_empty() => v,
+                _ => continue,
+            }
+        } else {
+            raw.to_owned()
+        };
+        out.insert(
+            key_name.clone(),
+            format!("{key_name}/{}", sha256_prefix10(resolved.trim())),
+        );
+    }
+}
+
+/// 标准 FIPS 180-4 SHA-256，返回前 10 位小写十六进制（与 Magpie 网关 `pin` 规则一致，零外部依赖）。
+fn sha256_prefix10(input: &str) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bytes = input.as_bytes();
+    let bit_len = (bytes.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(((bytes.len() + 9 + 63) / 64) * 64);
+    msg.extend_from_slice(bytes);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    format!("{:08x}{:02x}", h[0], h[1] >> 24)
+}
+
 /// 增量读取 Pi 本地会话 JSONL（`~/.pi/agent/sessions/**` 及 Flow Coding `pi-sessions/`），
 /// 将直连记录的纯元数据追加到 `pi_usage_path`（不含聊天正文）。
 pub struct PiCollector {
@@ -331,12 +519,14 @@ pub struct PiCollector {
     ledger_path: PathBuf,
     cursor_cache_path: Option<PathBuf>,
     gateway_cache: GatewayProviderCache,
+    key_pin_cache: PiKeyPinCache,
     files: HashMap<PathBuf, SessionCursor>,
     seen: HashSet<String>,
     discovered_extra_dirs: Vec<PathBuf>,
     last_titles: HashMap<String, String>,
     last_title_aliases: HashMap<String, String>,
     last_running: Vec<PiRunningSession>,
+    last_key_pins: HashMap<String, String>,
     last_full_sweep: Option<std::time::Instant>,
     seen_loaded: bool,
     cursors_loaded: bool,
@@ -350,12 +540,14 @@ impl PiCollector {
             ledger_path,
             cursor_cache_path: None,
             gateway_cache: GatewayProviderCache::new(magpie_host),
+            key_pin_cache: PiKeyPinCache::default(),
             files: HashMap::new(),
             seen: HashSet::new(),
             discovered_extra_dirs,
             last_titles: HashMap::new(),
             last_title_aliases: HashMap::new(),
             last_running: Vec::new(),
+            last_key_pins: HashMap::new(),
             last_full_sweep: None,
             seen_loaded: false,
             cursors_loaded: false,
@@ -501,6 +693,7 @@ impl PiCollector {
         self.load_cursors();
         if let Some(agent_dir) = self.config.agent_dir.as_deref() {
             self.gateway_cache.refresh(&agent_dir.join("models.json"));
+            self.key_pin_cache.refresh(agent_dir);
         }
 
         let do_full_sweep = self
@@ -586,12 +779,14 @@ impl PiCollector {
                 if age_secs <= RUNNING_STALE_SECS {
                     let provider = effective_provider(&cursor.current_provider);
                     let account = effective_account(&cursor.current_provider);
+                    let pin = self.key_pin_cache.pin_for(provider);
                     running.push(PiRunningSession {
                         conversation_id: cursor.session_id.clone(),
                         root_session_id: cursor.session_id.clone(),
                         agent: AGENT.to_string(),
                         provider: provider.to_string(),
                         account: account.to_string(),
+                        pin,
                         title: cursor.cwd_label.clone(),
                         started_at: active.started_at.clone(),
                         started_ms: active.started_ms,
@@ -608,9 +803,11 @@ impl PiCollector {
                 .then_with(|| a.conversation_id.cmp(&b.conversation_id))
         });
 
+        let key_pins = self.key_pin_cache.pins.clone();
         let metadata_changed = titles != self.last_titles
             || title_aliases != self.last_title_aliases
-            || running != self.last_running;
+            || running != self.last_running
+            || key_pins != self.last_key_pins;
         if !metadata_changed {
             return PiLiveUpdate {
                 ledger_updated,
@@ -620,10 +817,12 @@ impl PiCollector {
         self.last_titles = titles.clone();
         self.last_title_aliases = title_aliases.clone();
         self.last_running = running.clone();
+        self.last_key_pins = key_pins.clone();
         PiLiveUpdate {
             titles,
             title_aliases,
             running,
+            key_pins,
             metadata_changed: true,
             ledger_updated,
         }
@@ -959,12 +1158,14 @@ impl PiCollector {
                                 .and_then(Value::as_f64)
                                 .filter(|c| c.is_finite() && *c > 0.0);
 
+                            let provider_pin = self.key_pin_cache.pin_for(&provider);
                             emit_usage_record(
                                 cursor,
                                 &mut self.seen,
                                 rid,
                                 &record_ts,
                                 &provider,
+                                provider_pin.as_deref(),
                                 &model,
                                 stop_reason,
                                 input,
@@ -993,6 +1194,7 @@ fn emit_usage_record(
     rid: String,
     ts_str: &str,
     provider: &str,
+    provider_pin: Option<&str>,
     model: &str,
     stop_reason: &str,
     input: u64,
@@ -1042,6 +1244,9 @@ fn emit_usage_record(
         "turn": cursor.current_turn.max(1),
     });
     let obj = record.as_object_mut().unwrap();
+    if let Some(pin) = provider_pin.filter(|s| !s.is_empty()) {
+        obj.insert("providerPin".into(), json!(pin));
+    }
     if let Some(turn_start) = cursor.current_turn_start_ms {
         obj.insert("turn_start_ms".into(), json!(turn_start));
     }
@@ -1567,5 +1772,79 @@ mod tests {
                 .join("runtime")
                 .join("pi-sessions")
         );
+    }
+
+    #[test]
+    fn sha256_prefix10_matches_standard_vectors() {
+        assert_eq!(sha256_prefix10(""), "e3b0c44298");
+        assert_eq!(sha256_prefix10("abc"), "ba7816bf8f");
+        assert_eq!(
+            sha256_prefix10("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d2"
+        );
+    }
+
+    #[test]
+    fn pi_key_pin_cache_prefers_auth_json_and_emits_provider_pin() {
+        let root = std::env::temp_dir().join(format!(
+            "magpie-hud-pi-pin-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let agent_dir = root.join("pi-agent");
+        let sess_dir = agent_dir.join("sessions").join("--demo--");
+        fs::create_dir_all(&sess_dir).unwrap();
+        fs::write(
+            agent_dir.join("models.json"),
+            r#"{"providers":{"opencode-go":{"baseUrl":"https://opencode.ai/zen/go/v1","apiKey":"old-key"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            agent_dir.join("auth.json"),
+            r#"{"opencode-go":{"type":"api_key","key":"abc"}}"#,
+        )
+        .unwrap();
+
+        let sess_file = sess_dir.join("2026-12-28T06-34-00-000Z_pin-sess.jsonl");
+        let lines = [
+            json!({"type":"session","version":3,"id":"pin-sess","timestamp":"2026-12-28T06:34:00.000Z","cwd":"D:\\Proj\\Alpha"}),
+            json!({"type":"message","id":"u1","timestamp":"2026-12-28T06:34:01.000Z","message":{"role":"user","content":"hi","timestamp":1798439641000i64}}),
+            json!({"type":"message","id":"a1","timestamp":"2026-12-28T06:34:10.000Z","message":{"role":"assistant","provider":"opencode-go","model":"deepseek-v4.1-flash","stopReason":"toolUse","timestamp":1798439642000i64,"usage":{"input":100,"output":20,"cacheRead":0}}}),
+        ];
+        fs::write(
+            &sess_file,
+            lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n",
+        )
+        .unwrap();
+
+        let ledger = root.join("pi-usage.jsonl");
+        let cfg = PiConfig {
+            enabled: true,
+            agent_dir: Some(agent_dir),
+            extra_session_dirs: Vec::new(),
+            auto_discover_flow_coding: false,
+        };
+        let mut collector = PiCollector::new(cfg, ledger.clone(), "127.0.0.1:3425".into());
+        let now = DateTime::parse_from_rfc3339("2026-12-28T06:34:15Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let update = collector.poll_at(now);
+        assert_eq!(
+            update.key_pins.get("opencode-go").map(String::as_str),
+            Some("opencode-go/ba7816bf8f")
+        );
+        assert_eq!(update.running.len(), 1);
+        assert_eq!(
+            update.running[0].pin.as_deref(),
+            Some("opencode-go/ba7816bf8f")
+        );
+
+        let raw = fs::read_to_string(&ledger).unwrap();
+        let row: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+        assert_eq!(row["providerPin"], "opencode-go/ba7816bf8f");
+
+        let _ = fs::remove_dir_all(root);
     }
 }

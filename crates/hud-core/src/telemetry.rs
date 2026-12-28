@@ -38,6 +38,8 @@ pub struct Quota {
     pub error: Option<String>,
     pub read_at: Option<String>,
     pub as_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
 }
 
 #[derive(Default, Deserialize)]

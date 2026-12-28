@@ -515,6 +515,7 @@ pub struct LiveState {
     pub pi_names: HashMap<String, String>,
     pub pi_title_aliases: HashMap<String, String>,
     pub pi_running: Vec<crate::pi::PiRunningSession>,
+    pub pi_key_pins: HashMap<String, String>,
     pub error: Option<String>,
 }
 
@@ -841,6 +842,7 @@ impl LiveState {
                     .map(|r| r.session.clone()),
                 session_label: label.clone(),
                 account: account.into(),
+                pin: None,
                 model: model.into(),
                 provider: provider.into(),
                 effort: effort.into(),
@@ -994,6 +996,7 @@ impl LiveState {
                 history_session: None,
                 session_label: label.clone(),
                 account: agy.agent.clone(),
+                pin: None,
                 model: model.clone(),
                 provider: crate::agy::PROVIDER.into(),
                 effort,
@@ -1144,6 +1147,7 @@ impl LiveState {
                 history_session: None,
                 session_label: label.clone(),
                 account: codex.agent.clone(),
+                pin: None,
                 model: model.clone(),
                 provider: crate::codex::PROVIDER.into(),
                 effort,
@@ -1293,6 +1297,7 @@ impl LiveState {
                 history_session: None,
                 session_label: label.clone(),
                 account: pi.account.clone(),
+                pin: pi.pin.clone(),
                 model: model.clone(),
                 provider: pi.provider.clone(),
                 effort,
@@ -1376,9 +1381,26 @@ impl LiveState {
             }
             for card in &mut session.routes {
                 card.session_label = session.label.clone();
+                if session.local_direct && session.agent == crate::pi::AGENT && card.pin.is_none() {
+                    if let Some(pin) = self.pi_key_pins.get(&card.provider.to_ascii_lowercase()) {
+                        card.pin = Some(pin.clone());
+                    }
+                }
+            }
+            for card in &mut session.quota_routes {
+                if session.local_direct && session.agent == crate::pi::AGENT && card.pin.is_none() {
+                    if let Some(pin) = self.pi_key_pins.get(&card.provider.to_ascii_lowercase()) {
+                        card.pin = Some(pin.clone());
+                    }
+                }
             }
             for card in &mut session.subagents {
                 card.session_label = session.label.clone();
+                if session.local_direct && session.agent == crate::pi::AGENT && card.pin.is_none() {
+                    if let Some(pin) = self.pi_key_pins.get(&card.provider.to_ascii_lowercase()) {
+                        card.pin = Some(pin.clone());
+                    }
+                }
                 if let Some(id) = card.subagent_id.as_deref() {
                     card.subagent_label = Some(self.child_label(&session.id, id));
                 }
@@ -1631,6 +1653,7 @@ impl LiveState {
                     .position(|existing| {
                         existing.provider.eq_ignore_ascii_case(&card.provider)
                             && existing.account == card.account
+                            && existing.pin == card.pin
                     });
                 match duplicate {
                     Some(index)

@@ -149,6 +149,7 @@ struct Record {
     caller_key_name: String,
     request: String,
     account: String,
+    pin: Option<String>,
 
     model: String,
     served: Option<String>,
@@ -312,6 +313,8 @@ pub struct RouteCard {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_session: Option<String>,
     pub account: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
     pub model: String,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -675,6 +678,12 @@ impl UsageLedger {
             caller_key_name: raw.caller_key_name.as_str().unwrap_or("").into(),
             request: raw.req.as_str().unwrap_or("请求模型未提供").into(),
             account: raw.display_account().into(),
+            pin: raw
+                .provider_pin
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             served: raw.served.as_str().map(str::to_owned),
             via: raw.via.as_str().unwrap_or("").into(),
             model: raw
@@ -794,6 +803,7 @@ impl UsageLedger {
                     session_label: label.clone(),
                     history_session: None,
                     account: record.account.clone(),
+                    pin: record.pin.clone(),
                     model: record.shown_model().to_owned(),
                     served: record.served.clone().filter(|served| !served.is_empty()),
                     provider: record.provider.clone(),
@@ -865,10 +875,14 @@ impl UsageLedger {
                 .into_iter()
                 .map(|(_, card)| card)
                 .collect();
-            let mut quota_by_account: HashMap<(String, String), ((i64, u64), RouteCard)> =
+            let mut quota_by_account: HashMap<(String, String, Option<String>), ((i64, u64), RouteCard)> =
                 HashMap::new();
             for record in &records {
-                let key = (record.provider.to_ascii_lowercase(), record.account.clone());
+                let key = (
+                    record.provider.to_ascii_lowercase(),
+                    record.account.clone(),
+                    record.pin.clone(),
+                );
                 let recency = record.recency_key();
                 if quota_by_account
                     .get(&key)
@@ -2682,6 +2696,8 @@ struct RawUsageLine<'a> {
     req: JsonScalar<'a>,
     #[serde(default, borrow, rename = "providerAccount")]
     provider_account: JsonScalar<'a>,
+    #[serde(default, borrow, rename = "providerPin")]
+    provider_pin: JsonScalar<'a>,
     #[serde(default, borrow)]
     host: JsonScalar<'a>,
     #[serde(default, borrow)]

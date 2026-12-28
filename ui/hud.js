@@ -1642,7 +1642,8 @@
     const accounts = new Map();
     sessions.flatMap(session => [...(session.quotaRoutes || []), ...session.routes, ...(session.subagents || [])]).forEach(card => {
       const account = quotaRouteAccount(card);
-      const key = JSON.stringify([card.provider.toLowerCase(), account]);
+      const pinKey = String(card.pin || '').trim().toLowerCase();
+      const key = JSON.stringify([card.provider.toLowerCase(), account, pinKey]);
       if (!accounts.has(key)) accounts.set(key, { card: account === card.account ? card : { ...card, account }, models: new Set() });
       accounts.get(key).models.add(card.model);
     });
@@ -1673,11 +1674,15 @@
     };
     for (const [key, { card, models }] of accounts) {
       const providerLower = card.provider.toLowerCase();
-      const candidates = (snapshot.quotas || []).filter(quota =>
-        quota.provider.toLowerCase() === providerLower &&
-        (quota.user ? quota.user === card.account
+      const cardPin = String(card.pin || '').trim().toLowerCase();
+      const candidates = (snapshot.quotas || []).filter(quota => {
+        if (quota.provider.toLowerCase() !== providerLower) return false;
+        const quotaPin = String(quota.pin || '').trim().toLowerCase();
+        if (cardPin) return Boolean(quotaPin) && quotaPin === cardPin;
+        return quota.user ? quota.user === card.account
           : quota.kind === 'balance' && quota.name === card.account
-            || quota.kind === 'plan' && quota.provider === 'opencode-go' && card.account === 'opencode.ai'));
+            || quota.kind === 'plan' && quota.provider === 'opencode-go' && card.account === 'opencode.ai';
+      });
       if (candidates.length === 1) {
         pushQuota(key, card, models, candidates[0]);
         continue;
