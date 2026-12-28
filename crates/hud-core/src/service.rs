@@ -17,6 +17,21 @@ pub enum PowerMode {
 }
 
 const AGY_ACTIVE_INTERVAL: Duration = Duration::from_secs(2);
+const CONCURRENCY_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+const CONCURRENCY_FAULT_THRESHOLD: u32 = 3;
+const TRACE_FAULT_THRESHOLD: u32 = 2;
+
+fn should_report_live_fault(
+    had_success: bool,
+    consecutive_failures: u32,
+    error: &str,
+    threshold: u32,
+) -> bool {
+    if consecutive_failures >= threshold {
+        return true;
+    }
+    !had_success && error != "连接超时"
+}
 #[cfg(not(test))]
 const AGY_BACKGROUND_INTERVAL: Duration = Duration::from_secs(15);
 #[cfg(test)]
@@ -1638,6 +1653,8 @@ impl Service {
         move || {
             let agent = http::client(Duration::from_secs(30));
             let mut resync = false;
+            let mut had_success = false;
+            let mut consecutive_failures: u32 = 0;
             while !power.is_stopped() {
                 if power.is_background() {
                     resync = true;
@@ -1653,6 +1670,8 @@ impl Service {
                 match http::read_json::<live::TraceUpdate>(&agent, &url, true) {
                     Ok(update) => {
                         resync = false;
+                        had_success = true;
+                        consecutive_failures = 0;
                         let mut core = shared.lock();
                         core.live.update(update);
                         core.health.trace.succeed();
@@ -1660,15 +1679,22 @@ impl Service {
                         core.refresh();
                     }
                     Err(error) => {
-                        let mut core = shared.lock();
-                        let changed = core.health.trace.available
-                            || core.health.trace.error.as_deref() != Some(error.as_str());
-                        core.health.trace.fail(error.clone());
-                        core.channels.set(crate::health::Source::Trace, Some(error));
-                        if changed {
-                            core.refresh();
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        if should_report_live_fault(
+                            had_success,
+                            consecutive_failures,
+                            &error,
+                            TRACE_FAULT_THRESHOLD,
+                        ) {
+                            let mut core = shared.lock();
+                            let changed = core.health.trace.available
+                                || core.health.trace.error.as_deref() != Some(error.as_str());
+                            core.health.trace.fail(error.clone());
+                            core.channels.set(crate::health::Source::Trace, Some(error));
+                            if changed {
+                                core.refresh();
+                            }
                         }
-                        drop(core);
                         if !power.sleep_or_wake(Duration::from_secs(2)) {
                             break;
                         }
@@ -1806,7 +1832,9 @@ impl Service {
         let shared = self.clone_handle();
         let power = Arc::clone(&self.power);
         move || {
-            let agent = http::client(Duration::from_secs(2));
+            let agent = http::client(CONCURRENCY_HTTP_TIMEOUT);
+            let mut had_success = false;
+            let mut consecutive_failures: u32 = 0;
             while !power.is_stopped() {
                 if power.is_background() && !power.wait_until_active() {
                     break;
@@ -1820,6 +1848,8 @@ impl Service {
                     let mut core = shared.lock();
                     let changed = match result {
                         Ok(activity) => {
+                            had_success = true;
+                            consecutive_failures = 0;
                             let changed = !core.live.activity.semantically_eq(&activity)
                                 || core.live.error.is_some()
                                 || !core.health.concurrency.available;
@@ -1830,15 +1860,25 @@ impl Service {
                             changed
                         }
                         Err(error) => {
-                            let changed = !core.live.activity.active.is_empty()
-                                || core.live.error.as_deref() != Some(error.as_str())
-                                || core.health.concurrency.available;
-                            core.live.activity = live::Activity::default();
-                            core.live.error = Some(error.clone());
-                            core.health.concurrency.fail(error.clone());
-                            core.channels
-                                .set(crate::health::Source::Concurrency, Some(error));
-                            changed
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            if should_report_live_fault(
+                                had_success,
+                                consecutive_failures,
+                                &error,
+                                CONCURRENCY_FAULT_THRESHOLD,
+                            ) {
+                                let changed = !core.live.activity.active.is_empty()
+                                    || core.live.error.as_deref() != Some(error.as_str())
+                                    || core.health.concurrency.available;
+                                core.live.activity = live::Activity::default();
+                                core.live.error = Some(error.clone());
+                                core.health.concurrency.fail(error.clone());
+                                core.channels
+                                    .set(crate::health::Source::Concurrency, Some(error));
+                                changed
+                            } else {
+                                false
+                            }
                         }
                     };
                     if changed {
@@ -2133,6 +2173,18 @@ mod tests {
         assert!(Arc::ptr_eq(&clear, &again));
         service.stop();
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn transient_live_faults_are_debounced_while_startup_refusal_reports_immediately() {
+        assert!(should_report_live_fault(false, 1, "连接被拒绝", CONCURRENCY_FAULT_THRESHOLD));
+        assert!(should_report_live_fault(false, 1, "实时路由地址必须是本机回环 HTTP 地址和端口", TRACE_FAULT_THRESHOLD));
+        assert!(!should_report_live_fault(false, 1, "连接超时", CONCURRENCY_FAULT_THRESHOLD));
+        assert!(!should_report_live_fault(true, 1, "连接超时", CONCURRENCY_FAULT_THRESHOLD));
+        assert!(!should_report_live_fault(true, 2, "连接中断", CONCURRENCY_FAULT_THRESHOLD));
+        assert!(should_report_live_fault(true, 3, "连接超时", CONCURRENCY_FAULT_THRESHOLD));
+        assert!(!should_report_live_fault(true, 1, "连接超时", TRACE_FAULT_THRESHOLD));
+        assert!(should_report_live_fault(true, 2, "连接超时", TRACE_FAULT_THRESHOLD));
     }
 
     #[cfg(feature = "agy-sqlite")]

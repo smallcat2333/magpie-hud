@@ -1019,6 +1019,24 @@
   const readLogsPref = () => { try { return localStorage.getItem(LOGS_STORAGE_KEY) !== '0'; } catch { return true; } };
   const writeLogsPref = visible => { try { localStorage.setItem(LOGS_STORAGE_KEY, visible ? '1' : '0'); } catch {} };
   let logsVisible = readLogsPref();
+  let statusNotice = null;
+
+  function formatNoticeTime(stamp = window.HudData?.now?.() ?? Date.now()) {
+    const date = new Date(Number.isFinite(stamp) ? stamp : Date.now());
+    const pad = value => String(value).padStart(2, '0');
+    return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  }
+
+  function syncStatusNotice(state, label, detail = '') {
+    const textValue = String(label || '').trim();
+    const isAlert = Boolean(textValue) && (state === 'warning' || state === 'missing' || state === 'disconnected' || linkStale());
+    if (!isAlert) {
+      statusNotice = null;
+      return;
+    }
+    const time = statusNotice && statusNotice.text === textValue ? statusNotice.time : formatNoticeTime();
+    statusNotice = { time, kind: '提示', text: textValue, detail: String(detail || textValue), tone: 'warning' };
+  }
 
   function applyLogsVisibility(visible, redraw = false) {
     logsVisible = Boolean(visible);
@@ -1035,12 +1053,13 @@
 
   function renderNotes(notes, sessions = []) {
     if (!logsVisible) return;
-    const kinds = new Set(['进行中', '完成', '恢复', '取消', '失败', '状态']);
+    const kinds = new Set(['进行中', '完成', '恢复', '取消', '失败', '状态', '提示']);
     const records = sessions.flatMap(session => [
       ...session.routes, ...(session.subagents || []), ...(session.completedSubagents || []),
     ]).sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
     const seen = new Set();
-    const actual = [...notes, ...records.map(card => card.note)].filter(note => {
+    const sourceNotes = statusNotice ? [statusNotice, ...notes] : notes;
+    const actual = [...sourceNotes, ...records.map(card => card.note)].filter(note => {
       if (!note?.text || !kinds.has(note.kind)) return false;
       const key = JSON.stringify([note.time, note.kind, note.text]);
       if (seen.has(key)) return false;
@@ -1049,10 +1068,15 @@
     }).slice(0, 2);
     for (let index = 0; index < 2; index++) {
       const note = actual[index];
-      byId(`line${index + 1}-text`).closest('.note-row').hidden = !note;
+      const textEl = byId(`line${index + 1}-text`);
+      const row = textEl.closest('.note-row');
+      row.hidden = !note;
+      if (note?.tone) row.dataset.tone = note.tone;
+      else delete row.dataset.tone;
       text(`line${index + 1}-time`, note?.time || '');
       text(`line${index + 1}-kind`, note?.kind || '');
       text(`line${index + 1}-text`, window.hudRedact.scrub(note?.text || ''));
+      if (note?.detail) textEl.title = window.hudRedact.scrub(note.detail);
     }
   }
 
@@ -2253,9 +2277,13 @@
       return [...activeSessions, ...latestCompleted.slice(0, Math.max(0, capacity - activeSessions.length))];
     };
     let sessions = chooseSessions();
-    hud.dataset.state = linkStale() ? 'disconnected' : snapshot.state;
-    text('watch-label', watchText(snapshot));
-    byId('watch-label').title = snapshot.error || window.HudData.connectionError() || watchText(snapshot);
+    const watchState = linkStale() ? 'disconnected' : snapshot.state;
+    const watchLabel = watchText(snapshot);
+    const watchDetail = snapshot.error || window.HudData.connectionError() || watchLabel;
+    hud.dataset.state = watchState;
+    text('watch-label', watchLabel);
+    byId('watch-label').title = watchDetail;
+    syncStatusNotice(watchState, watchLabel, watchDetail);
     text('router-host', snapshot.magpieHost);
     renderSources(sessions);
     renderQuotas(session ? [session] : filterAgent(snapshot.sessions), forceQuotaOrder);
@@ -2918,8 +2946,12 @@
     updateQuotaClocks();
   }
   function reportError(error) {
+    const message = String(error?.message || error);
     hud.dataset.state = 'warning';
-    text('watch-label', String(error?.message || error));
+    text('watch-label', message);
+    byId('watch-label').title = message;
+    syncStatusNotice('warning', message, message);
+    renderNotes(snapshot?.notes || [], snapshot?.sessions || []);
   }
 
   function watchText(next) {
@@ -2989,12 +3021,23 @@
     hud.dataset.stream = window.HudData.stale ? 'stale' : 'live';
     if (window.HudData.stale) softenLiveRoutes();
     if (!snapshot) {
-      if (window.HudData.stale) text('watch-label', window.HudData.connectionError() || '远端已断开 · 最后数据');
+      if (window.HudData.stale) {
+        const message = window.HudData.connectionError() || '远端已断开 · 最后数据';
+        text('watch-label', message);
+        byId('watch-label').title = message;
+        syncStatusNotice('disconnected', message, message);
+        renderNotes([], []);
+      } else {
+        syncStatusNotice('ready', '');
+        renderNotes([], []);
+      }
       return;
     }
     const label = watchText(snapshot);
+    const detail = snapshot.error || window.HudData.connectionError() || label;
     text('watch-label', label);
-    byId('watch-label').title = snapshot.error || window.HudData.connectionError() || label;
+    byId('watch-label').title = detail;
+    syncStatusNotice(linkStale() ? 'disconnected' : snapshot.state, label, detail);
 
     render(false);
   }
