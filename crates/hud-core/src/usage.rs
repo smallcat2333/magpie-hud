@@ -137,6 +137,7 @@ struct Record {
 
     subagent: String,
     timestamp_ms: i64,
+    order_ms: i64,
     day: NaiveDate,
     hour: usize,
     sequence: u64,
@@ -215,6 +216,10 @@ impl Record {
         Some(ttft)
     }
 
+    fn recency_key(&self) -> (i64, u64) {
+        (self.order_ms, self.sequence)
+    }
+
     fn shown_model(&self) -> &str {
         self.served
             .as_deref()
@@ -235,18 +240,7 @@ impl Record {
     }
 
     fn updated_at(&self) -> Option<String> {
-        let duration = self
-            .duration_ms
-            .filter(|ms| ms.is_finite() && *ms >= 0.0)
-            .map(|ms| {
-                if ms >= i64::MAX as f64 {
-                    i64::MAX
-                } else {
-                    ms as i64
-                }
-            })
-            .unwrap_or(0);
-        let finished = self.timestamp_ms.saturating_add(duration);
+        let finished = finished_timestamp_ms(self.timestamp_ms, self.duration_ms);
         DateTime::from_timestamp_millis(finished)
             .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
     }
@@ -469,6 +463,7 @@ pub struct UsageLedger {
     pub revision: u64,
     malformed: u64,
     include_unassociated: bool,
+    last_gateway_completed_ms: i64,
 }
 
 impl UsageLedger {
@@ -488,6 +483,7 @@ impl UsageLedger {
             revision: 0,
             malformed: 0,
             include_unassociated: false,
+            last_gateway_completed_ms: i64::MIN,
         }
     }
 
@@ -648,11 +644,27 @@ impl UsageLedger {
         let time = std::str::from_utf8(&time_bytes)
             .unwrap_or("00:00:00")
             .to_owned();
+        let local_source = raw.local_source.as_bool().unwrap_or(false)
+            || raw.agy_local.as_bool().unwrap_or(false)
+            || raw.rid.as_str().is_some_and(|rid| {
+                rid.starts_with(crate::agy::RID_PREFIX)
+                    || rid.starts_with(crate::codex::RID_PREFIX)
+                    || rid.starts_with(crate::pi::RID_PREFIX)
+            });
+        let finished_ms = finished_timestamp_ms(timestamp_ms, duration);
+        let order_ms = if !local_source && !prior_day {
+            let monotonic = finished_ms.max(self.last_gateway_completed_ms);
+            self.last_gateway_completed_ms = monotonic;
+            monotonic
+        } else {
+            finished_ms
+        };
         let record = Record {
             identity,
             route_id: raw.route_id.as_i64(),
             subagent: raw.subagent.as_str().unwrap_or("").into(),
             timestamp_ms,
+            order_ms,
             day: record_day,
             hour,
             sequence: self.records.len() as u64,
@@ -698,13 +710,7 @@ impl UsageLedger {
             },
             generation_ms: generation,
             credits: raw.credits.as_finite_f64(),
-            local_source: raw.local_source.as_bool().unwrap_or(false)
-                || raw.agy_local.as_bool().unwrap_or(false)
-                || raw.rid.as_str().is_some_and(|rid| {
-                    rid.starts_with(crate::agy::RID_PREFIX)
-                        || rid.starts_with(crate::codex::RID_PREFIX)
-                        || rid.starts_with(crate::pi::RID_PREFIX)
-                }),
+            local_source,
             local_cost: raw.local_cost.as_finite_f64().filter(|c| *c > 0.0),
             ttft_exact: raw.ttft_exact.as_bool().unwrap_or(false),
             stop: raw.stop.as_str().unwrap_or("").into(),
@@ -738,17 +744,15 @@ impl UsageLedger {
         }
         let mut agent_stats = agent_groups(&self.records);
         let mut sessions = Vec::new();
-        for (session, records) in grouped {
-            let latest = *records.iter().max_by_key(|record| record.sequence).unwrap();
+        for (session, mut records) in grouped {
+            records.sort_by_key(|record| record.recency_key());
+            let latest = *records.last().unwrap();
             let root_records: Vec<_> = records
                 .iter()
                 .copied()
                 .filter(|record| record.subagent.is_empty())
                 .collect();
-            let latest_root = root_records
-                .iter()
-                .copied()
-                .max_by_key(|record| record.sequence);
+            let latest_root = root_records.last().copied();
             let label: String = if session.is_empty() {
                 "未标记会话".into()
             } else {
@@ -820,7 +824,7 @@ impl UsageLedger {
                 let latest_success = root_records
                     .iter()
                     .filter(|record| record.success())
-                    .map(|record| record.sequence)
+                    .map(|record| record.recency_key())
                     .max();
                 for history in account_history.values() {
                     let Some(record) = history
@@ -833,7 +837,7 @@ impl UsageLedger {
                     let current = record.identity == latest_root.identity;
                     let retained = current
                         || (record.outcome() != "success"
-                            && latest_success.is_none_or(|sequence| record.sequence > sequence));
+                            && latest_success.is_none_or(|key| record.recency_key() > key));
                     if !retained {
                         continue;
                     }
@@ -842,7 +846,7 @@ impl UsageLedger {
                         .copied()
                         .filter(|item| item.subagent.is_empty())
                         .collect();
-                    routes.push((record.sequence, card_for(record, current, &history_refs)));
+                    routes.push((record.recency_key(), card_for(record, current, &history_refs)));
                 }
             }
             routes.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -853,7 +857,7 @@ impl UsageLedger {
                 let record = *history.last().unwrap();
                 let history_refs: Vec<_> = history.to_vec();
                 let card = card_for(record, false, &history_refs);
-                completed_subagents.push((record.sequence, card.clone()));
+                completed_subagents.push((record.recency_key(), card.clone()));
                 subagent_history.insert((*child).to_owned(), card);
             }
             completed_subagents.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
@@ -861,12 +865,14 @@ impl UsageLedger {
                 .into_iter()
                 .map(|(_, card)| card)
                 .collect();
-            let mut quota_by_account: HashMap<(String, String), (u64, RouteCard)> = HashMap::new();
+            let mut quota_by_account: HashMap<(String, String), ((i64, u64), RouteCard)> =
+                HashMap::new();
             for record in &records {
                 let key = (record.provider.to_ascii_lowercase(), record.account.clone());
+                let recency = record.recency_key();
                 if quota_by_account
                     .get(&key)
-                    .is_some_and(|(sequence, _)| *sequence >= record.sequence)
+                    .is_some_and(|(existing, _)| *existing >= recency)
                 {
                     continue;
                 }
@@ -882,7 +888,7 @@ impl UsageLedger {
                     .collect();
                 quota_by_account.insert(
                     key,
-                    (record.sequence, card_for(record, false, &history_refs)),
+                    (recency, card_for(record, false, &history_refs)),
                 );
             }
             let mut quota_routes: Vec<_> = quota_by_account.into_values().collect();
@@ -932,35 +938,36 @@ impl UsageLedger {
                     text: "该会话只有子 Agent 记录，父会话尚无已完成请求".into(),
                 }
             };
-            sessions.push(SessionView {
-                id: session.into(),
-                label,
-                timestamp_ms: latest.timestamp_ms,
-                latest_sequence: latest.sequence,
-                agent: anchor.agent.clone(),
-                request: if latest_root.is_some() {
-                    anchor.request.clone()
-                } else {
-                    String::new()
+            sessions.push((
+                latest.recency_key(),
+                SessionView {
+                    id: session.into(),
+                    label,
+                    timestamp_ms: latest.timestamp_ms,
+                    latest_sequence: latest.sequence,
+                    agent: anchor.agent.clone(),
+                    request: if latest_root.is_some() {
+                        anchor.request.clone()
+                    } else {
+                        String::new()
+                    },
+                    notes: [anchor_card, second],
+                    routes,
+                    subagents: Vec::new(),
+                    completed_subagents,
+                    subagent_history,
+                    quota_routes,
+                    daily: stats,
+                    caller_key_id,
+                    caller_key_name,
+                    via,
+                    local_direct: records.iter().all(|record| record.local_source),
                 },
-                notes: [anchor_card, second],
-                routes,
-                subagents: Vec::new(),
-                completed_subagents,
-                subagent_history,
-                quota_routes,
-                daily: stats,
-                caller_key_id,
-                caller_key_name,
-                via,
-                local_direct: records.iter().all(|record| record.local_source),
-            });
+            ));
         }
-        sessions.sort_by(|a, b| {
-            b.latest_sequence
-                .cmp(&a.latest_sequence)
-                .then(a.id.cmp(&b.id))
-        });
+        sessions.sort_by(|(a_key, a), (b_key, b)| b_key.cmp(a_key).then_with(|| a.id.cmp(&b.id)));
+        let mut sessions: Vec<SessionView> =
+            sessions.into_iter().map(|(_, session)| session).collect();
 
         let mut notes = sessions
             .first()
@@ -2342,6 +2349,20 @@ fn agent_groups(records: &[Record]) -> Vec<AgentStats> {
             .then_with(|| left.caller_key_name.cmp(&right.caller_key_name))
     });
     stats
+}
+
+fn finished_timestamp_ms(timestamp_ms: i64, duration_ms: Option<f64>) -> i64 {
+    let duration = duration_ms
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .map(|ms| {
+            if ms >= i64::MAX as f64 {
+                i64::MAX
+            } else {
+                ms as i64
+            }
+        })
+        .unwrap_or(0);
+    timestamp_ms.saturating_add(duration)
 }
 
 fn caller_identity(records: &[&Record]) -> (String, String, String) {
@@ -4927,5 +4948,103 @@ mod tests {
         let gw = snap.sessions.iter().find(|s| s.id == "gw-only").unwrap();
         assert!(agy.local_direct, "本地直采会话应标记 local_direct=true");
         assert!(!gw.local_direct, "网关会话应标记 local_direct=false");
+    }
+
+    #[test]
+    fn sessions_and_records_sort_by_timestamp_across_out_of_order_ledgers() {
+        let mut ledger = ledger();
+        // 先读入 21:45 的 AGY 记录（sequence 较小），再读入 14:27 与 11:50 的 Pi 记录（sequence 较大），
+        // 且同一会话内 11:50 晚于 14:27 被追加进账本。
+        let agy_recent = json!({
+            "t": "2026-10-20T13:45:00+00:00",
+            "session": "agy-recent",
+            "agent": "Antigravity CLI",
+            "provider": "antigravity",
+            "model": "gemini-4-neon",
+            "status": 200,
+            "in": 100,
+            "out": 50,
+            "ms": 1500,
+            "local_source": true,
+            "rid": "agy:agy-recent:1"
+        });
+        let pi_mid = json!({
+            "t": "2026-10-20T06:27:00+00:00",
+            "session": "pi-afternoon",
+            "agent": "Pi",
+            "provider": "opencode-go",
+            "model": "muse-ember-1.1",
+            "status": 200,
+            "in": 200,
+            "out": 80,
+            "ms": 2000,
+            "local_source": true,
+            "rid": "pi:pi-afternoon:2"
+        });
+        let pi_older_same_session = json!({
+            "t": "2026-10-20T03:50:00+00:00",
+            "session": "pi-afternoon",
+            "agent": "Pi",
+            "provider": "opencode-go",
+            "model": "deepseek-v4.1-flash",
+            "status": 200,
+            "in": 120,
+            "out": 40,
+            "ms": 1200,
+            "local_source": true,
+            "rid": "pi:pi-afternoon:1"
+        });
+        let pi_earliest = json!({
+            "t": "2026-10-20T03:42:00+00:00",
+            "session": "pi-morning",
+            "agent": "Pi",
+            "provider": "opencode-go",
+            "model": "muse-ember-1.1",
+            "status": 200,
+            "in": 150,
+            "out": 60,
+            "ms": 1800,
+            "local_source": true,
+            "rid": "pi:pi-morning:1"
+        });
+        let agy_tie = json!({
+            "t": "2026-10-20T13:45:00+00:00",
+            "session": "agy-recent-tie",
+            "agent": "Antigravity CLI",
+            "provider": "antigravity",
+            "model": "gemini-4-neon",
+            "status": 200,
+            "in": 90,
+            "out": 30,
+            "ms": 1500,
+            "local_source": true,
+            "rid": "agy:agy-recent-tie:1"
+        });
+        for row in [
+            agy_recent,
+            agy_tie,
+            pi_mid,
+            pi_older_same_session,
+            pi_earliest,
+        ] {
+            ledger.ingest(row.to_string().as_bytes());
+        }
+
+        let snap = ledger.snapshot("127.0.0.1:3425", "ready", None);
+        let ids: Vec<&str> = snap.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["agy-recent-tie", "agy-recent", "pi-afternoon", "pi-morning"],
+            "多账本读入顺序不应压过真实时间戳，且同毫秒仍按读入序号降序"
+        );
+        let pi_afternoon = snap
+            .sessions
+            .iter()
+            .find(|s| s.id == "pi-afternoon")
+            .unwrap();
+        assert_eq!(
+            pi_afternoon.routes[0].model, "muse-ember-1.1",
+            "会话内即使更早的记录晚于较新记录读入，也应以时间戳最新的记录为当前卡片"
+        );
     }
 }

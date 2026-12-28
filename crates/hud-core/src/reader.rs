@@ -281,4 +281,69 @@ mod tests {
         assert_eq!(tomorrow.daily.requests, 0);
         std::fs::remove_dir_all(directory).unwrap();
     }
+
+    #[test]
+    fn multi_ledger_reload_keeps_recent_sessions_ahead_of_older_last_loaded_source() {
+        let dir = std::env::temp_dir().join(format!("hud-reader-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gw_path = dir.join("usage.jsonl");
+        let agy_path = dir.join("agy-usage.jsonl");
+        let pi_path = dir.join("pi-usage.jsonl");
+        let extras = [agy_path.clone(), pi_path.clone()];
+
+        let now = chrono::Local::now();
+        let today = now.date_naive();
+        let offset = now.offset().to_owned();
+        let ts = |hour: u32, min: u32| {
+            today
+                .and_hms_opt(hour, min, 0)
+                .unwrap()
+                .and_local_timezone(offset)
+                .single()
+                .unwrap()
+                .to_rfc3339()
+        };
+
+        let gw_row = json!({
+            "route_id": 1, "t": ts(21, 40), "session": "gw-2140",
+            "agent": "Claude Desktop", "model": "claude-opus-5-6",
+            "status": 200, "in": 100, "out": 50, "ms": 2000
+        });
+        let agy_row = json!({
+            "rid": "agy:agy-2145:1", "t": ts(21, 45), "session": "agy-2145",
+            "agent": "Antigravity CLI", "model": "gemini-4-neon",
+            "status": 200, "in": 100, "out": 50, "ms": 2000, "local_source": true
+        });
+        let pi_row = json!({
+            "rid": "pi:pi-1400:1", "t": ts(14, 0), "session": "pi-1400",
+            "agent": "Pi", "model": "muse-ember-1.1",
+            "status": 200, "in": 200, "out": 80, "ms": 3000, "local_source": true
+        });
+        std::fs::write(&gw_path, format!("{gw_row}\n")).unwrap();
+        std::fs::write(&agy_path, format!("{agy_row}\n")).unwrap();
+        std::fs::write(&pi_path, format!("{pi_row}\n")).unwrap();
+
+        let mut reader = LogReader::new(today);
+        let snap = reader
+            .update_with_extras(&gw_path, &extras, "h", None)
+            .base;
+        let ids: Vec<&str> = snap.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["agy-2145", "gw-2140", "pi-1400"]);
+
+        // 模拟 AGY 账本 TTFT 回填重写触发 CursorUpdate::Replaced 全量重建，
+        // 最后读入的 pi-usage.jsonl 中的 14:00 会话仍不应顶到最上面。
+        let mut agy_backfilled = agy_row.clone();
+        agy_backfilled["ttft_ms"] = json!(650);
+        agy_backfilled["ttft_exact"] = json!(true);
+        std::fs::write(&agy_path, format!("{agy_backfilled}\n")).unwrap();
+
+        let reloaded = reader
+            .update_with_extras(&gw_path, &extras, "h", None)
+            .base;
+        let reloaded_ids: Vec<&str> = reloaded.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(reloaded_ids, vec!["agy-2145", "gw-2140", "pi-1400"]);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

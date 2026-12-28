@@ -814,8 +814,19 @@
     return session.routes.some(card => isLiveState(card.state)) || activeSubagents(session).length > 0;
   }
 
+  function sessionLastActivityMs(session) {
+    let latest = Number.isFinite(session?.timestampMs) && session.timestampMs > 0 ? session.timestampMs : 0;
+    for (const card of [...(session?.routes || []), ...(session?.subagents || []), ...(session?.completedSubagents || [])]) {
+      if (!card?.updatedAt) continue;
+      const ms = Date.parse(card.updatedAt);
+      if (Number.isFinite(ms) && ms > latest) latest = ms;
+    }
+    return latest;
+  }
+
   function updateSessionOrder(next) {
     const now = performance.now();
+    const wallNow = Date.now();
     const initial = sessionOrderDate !== next.date;
     if (initial) {
       sessionOrder.clear();
@@ -823,17 +834,30 @@
       sessionFrontRank = 0;
       sessionOrderDate = next.date;
     }
-    const newcomers = initial ? [] : next.sessions.filter(session => !sessionOrder.has(session.id));
-    sessionFrontRank -= newcomers.length;
-    const frontRanks = new Map(newcomers.map((session, index) => [session.id, sessionFrontRank + index]));
+    const freshNewcomers = initial ? [] : next.sessions.filter(session => {
+      if (sessionOrder.has(session.id)) return false;
+      if (sessionIsActive(session)) return true;
+      const lastMs = sessionLastActivityMs(session);
+      return !(lastMs > 0 && wallNow - lastMs >= sessionGraceMs);
+    });
+    sessionFrontRank -= freshNewcomers.length;
+    const frontRanks = new Map(freshNewcomers.map((session, index) => [session.id, sessionFrontRank + index]));
     const ids = new Set(next.sessions.map(session => session.id));
     for (const id of sessionOrder.keys()) if (!ids.has(id)) sessionOrder.delete(id);
     for (const session of next.sessions) {
       const active = sessionIsActive(session);
       let entry = sessionOrder.get(session.id);
       if (!entry) {
-        entry = { rank: frontRanks.has(session.id) ? frontRanks.get(session.id) : sessionOrderRank++,
-          idleAt: active ? null : initial ? -Infinity : now };
+        const lastMs = sessionLastActivityMs(session);
+        const staleHistorical = !active && lastMs > 0 && wallNow - lastMs >= sessionGraceMs;
+        const idleAt = active
+          ? null
+          : initial || staleHistorical
+            ? -Infinity
+            : lastMs > 0
+              ? now - Math.max(0, wallNow - lastMs)
+              : now;
+        entry = { rank: frontRanks.has(session.id) ? frontRanks.get(session.id) : sessionOrderRank++, idleAt };
         sessionOrder.set(session.id, entry);
       } else if (active) {
         if (entry.idleAt !== null && now - entry.idleAt >= sessionGraceMs) entry.rank = sessionOrderRank++;
