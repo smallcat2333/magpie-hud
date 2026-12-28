@@ -56,6 +56,12 @@ pub struct AppConfig {
     /// 可选自定义 Codex 数据目录；为空时默认 `$CODEX_HOME` 或 `~/.codex`。
     #[serde(default)]
     pub codex_dir: String,
+    /// 是否直采本机 Pi（独立 CLI / Flow Coding 托管）本地会话日志与运行态；默认开启。
+    #[serde(default = "default_true")]
+    pub pi_enabled: bool,
+    /// 可选自定义 Pi 数据目录；为空时默认 `$PI_CODING_AGENT_DIR` 或 `~/.pi/agent`。
+    #[serde(default)]
+    pub pi_dir: String,
 }
 
 impl Default for AppConfig {
@@ -74,6 +80,8 @@ impl Default for AppConfig {
             agy_cli_dir: String::new(),
             codex_enabled: true,
             codex_dir: String::new(),
+            pi_enabled: true,
+            pi_dir: String::new(),
         }
     }
 }

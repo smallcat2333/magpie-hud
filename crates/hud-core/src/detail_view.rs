@@ -1616,6 +1616,7 @@ mod tests {
             generation_ms: None,
             cost_matchable: true,
             local_source: false,
+            local_cost: None,
         }
     }
 

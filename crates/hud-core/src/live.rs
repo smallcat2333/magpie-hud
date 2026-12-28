@@ -511,6 +511,10 @@ pub struct LiveState {
     pub codex_names: HashMap<String, String>,
     pub codex_child_labels: HashMap<String, String>,
     pub codex_running: Vec<crate::codex::CodexRunningSession>,
+    /// Pi（独立 CLI / Flow Coding 托管）本地兜底标题、标题别名和运行中会话。
+    pub pi_names: HashMap<String, String>,
+    pub pi_title_aliases: HashMap<String, String>,
+    pub pi_running: Vec<crate::pi::PiRunningSession>,
     pub error: Option<String>,
 }
 
@@ -1234,6 +1238,113 @@ impl LiveState {
                 });
             }
         }
+        for pi in &self.pi_running {
+            let session_id = pi.root_session_id.as_str();
+            if session_id.is_empty() {
+                continue;
+            }
+            let label = self
+                .names
+                .get(session_id)
+                .or_else(|| {
+                    self.pi_title_aliases
+                        .get(session_id)
+                        .and_then(|alias| self.names.get(alias))
+                })
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if !pi.title.is_empty() {
+                        pi.title.clone()
+                    } else {
+                        self.name(session_id)
+                    }
+                });
+            let model = if !pi.model.is_empty() {
+                pi.model.clone()
+            } else {
+                "pi".into()
+            };
+            let effort = if !pi.effort.is_empty() {
+                pi.effort.clone()
+            } else {
+                "运行中".into()
+            };
+            let time = crate::pi::format_running_time(pi.started_ms);
+            let detail = "运行中 · 完成后更新 TPS";
+            let note = Note {
+                time: time.clone(),
+                kind: "进行中".into(),
+                text: format!("{label} · {} ({model}) · {effort} · {detail}", pi.agent),
+            };
+            let previous = previous_metrics.get(session_id).copied();
+            let second = Note {
+                time: time.clone(),
+                kind: "统计".into(),
+                text: if previous.is_some() {
+                    "卡片数值为上轮已完成步骤；本步完成后事后更新 Token 与 TPS".into()
+                } else {
+                    "正在处理；本步完成后更新 Token 与 TPS".into()
+                },
+            };
+            let card = RouteCard {
+                id: format!("pi-live-{}", pi.conversation_id),
+                session_id: session_id.into(),
+                history_session: None,
+                session_label: label.clone(),
+                account: pi.account.clone(),
+                model: model.clone(),
+                provider: pi.provider.clone(),
+                effort,
+                state: "running".into(),
+                detail: detail.into(),
+                error: None,
+                time,
+                current: true,
+                route_id: None,
+                tokens: previous.and_then(|(tokens, _)| tokens),
+                tokens_per_second: previous.and_then(|(_, speed)| speed),
+                live_tokens_per_second: None,
+                live_output_tokens: None,
+                metrics_are_previous: previous.is_some(),
+                subagent_id: None,
+                subagent_label: None,
+                route_groups: Vec::new(),
+                served: None,
+                updated_at: Some(pi.updated_at.clone()),
+                note: note.clone(),
+            };
+            if let Some(session) = view.sessions.iter_mut().find(|s| s.id == session_id) {
+                if active_sessions.insert(session_id.to_owned()) {
+                    session.routes.clear();
+                    session.agent = pi.agent.clone();
+                    session.request = model;
+                    session.notes = [note, second];
+                }
+                session.routes.insert(0, card);
+            } else {
+                active_sessions.insert(session_id.to_owned());
+                view.sessions.push(SessionView {
+                    id: session_id.into(),
+                    label,
+                    timestamp_ms: pi.started_ms,
+                    latest_sequence: 0,
+                    agent: pi.agent.clone(),
+                    request: model,
+                    routes: vec![card],
+                    subagents: Vec::new(),
+                    completed_subagents: Vec::new(),
+                    subagent_history: HashMap::new(),
+                    quota_routes: Vec::new(),
+                    notes: [note, second],
+                    daily: DailyStats::default(),
+                    caller_key_id: String::new(),
+                    caller_key_name: String::new(),
+                    via: String::new(),
+                    local_direct: true,
+                });
+            }
+        }
         for route in self.routes.values().filter(|route| {
             route.done
                 && route.kind.is_empty()
@@ -1653,8 +1764,14 @@ impl LiveState {
     fn name(&self, id: &str) -> String {
         self.names
             .get(id)
+            .or_else(|| {
+                self.pi_title_aliases
+                    .get(id)
+                    .and_then(|alias| self.names.get(alias))
+            })
             .or_else(|| self.agy_names.get(id))
             .or_else(|| self.codex_names.get(id))
+            .or_else(|| self.pi_names.get(id))
             .cloned()
             .unwrap_or_else(|| {
                 if id.is_empty() {

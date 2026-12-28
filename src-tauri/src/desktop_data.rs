@@ -286,6 +286,7 @@ pub(crate) fn start_source(app: AppHandle) {
             );
             let codex =
                 hud_core::codex::CodexConfig::resolve(config.codex_enabled, &config.codex_dir);
+            let pi = hud_core::pi::PiConfig::resolve(config.pi_enabled, &config.pi_dir);
             let service = Service::start(ServiceConfig {
                 usage_path: config::usage_path(&config),
                 magpie_host: config.magpie_host.clone(),
@@ -294,6 +295,7 @@ pub(crate) fn start_source(app: AppHandle) {
                 history_scan_bytes: Some(config::history_scan_bytes(&config)),
                 agy,
                 codex,
+                pi,
             });
             let any_visible = {
                 let mut runtime = lock(&state);

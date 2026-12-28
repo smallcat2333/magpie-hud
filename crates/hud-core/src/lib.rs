@@ -11,6 +11,7 @@ pub mod http;
 pub mod live;
 mod local_cycles;
 pub mod paths;
+pub mod pi;
 pub mod query;
 mod quota_history;
 pub mod reader;

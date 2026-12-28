@@ -225,8 +225,9 @@ pub fn query_mode_with_extras(
         for row in &data.rows {
             if row.local_source {
                 if row.cost_matchable {
-                    if let Some(cost) =
-                        pricing.price(&row.model, row.input, row.output, row.cache_read)
+                    if let Some(cost) = pricing
+                        .price(&row.model, row.input, row.output, row.cache_read)
+                        .or(row.local_cost)
                     {
                         data.costs.push(CostGroup {
                             session: row.session.clone(),
@@ -741,7 +742,8 @@ fn fetch_cost_matches_with_pricing(
             let cost = row
                 .cost_matchable
                 .then(|| pricing.price(&row.model, row.input, row.output, row.cache_read))
-                .flatten();
+                .flatten()
+                .or(row.local_cost);
             found.insert(
                 row.id.clone(),
                 Some(PricedRequest {
@@ -936,6 +938,7 @@ mod tests {
                 generation_ms: None,
                 cost_matchable: true,
                 local_source: false,
+                local_cost: None,
             };
         let account_key = serde_json::to_string(&["vendor", "account"]).unwrap();
         let key_for = |p: &str, a: &str| serde_json::to_string(&[p, a]).unwrap();
@@ -1308,6 +1311,7 @@ mod tests {
             generation_ms: None,
             cost_matchable: true,
             local_source: false,
+            local_cost: None,
         };
         let rows = vec![
             row("zero", "high"),
@@ -1372,6 +1376,7 @@ mod tests {
             generation_ms: None,
             cost_matchable: matchable,
             local_source: false,
+            local_cost: None,
         };
         let zero = price(1, Some(0.0), true);
         let unpriced = price(2, None, false);

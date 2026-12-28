@@ -1,4 +1,4 @@
-use crate::{agy, agy_quota, codex, details, history, http, live, query, telemetry, usage};
+use crate::{agy, agy_quota, codex, details, history, http, live, pi, query, telemetry, usage};
 use chrono::Local;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
@@ -228,6 +228,7 @@ pub struct ServiceConfig {
     pub history_scan_bytes: Option<u64>,
     pub agy: agy::AgyConfig,
     pub codex: codex::CodexConfig,
+    pub pi: pi::PiConfig,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -266,6 +267,8 @@ struct Core {
     agy_config: agy::AgyConfig,
     codex_usage_path: Option<PathBuf>,
     codex_config: codex::CodexConfig,
+    pi_usage_path: Option<PathBuf>,
+    pi_config: pi::PiConfig,
     agy_pricing: agy::AgyPricing,
     magpie_host: String,
     include_unassociated: bool,
@@ -323,9 +326,17 @@ impl Core {
                 config.cache_dir.join("codex-usage.jsonl")
             }
         });
+        let pi_usage_path = config.pi.has_sources().then(|| {
+            if config.cache_dir.as_os_str().is_empty() {
+                std::env::temp_dir().join(format!("magpie-hud-pi-{}.jsonl", std::process::id()))
+            } else {
+                config.cache_dir.join("pi-usage.jsonl")
+            }
+        });
         let extra_paths: Vec<PathBuf> = agy_usage_path
             .iter()
             .chain(codex_usage_path.iter())
+            .chain(pi_usage_path.iter())
             .cloned()
             .collect();
         let agy_pricing = agy::AgyPricing::load_with_catalog(
@@ -351,6 +362,8 @@ impl Core {
             agy_config: config.agy.clone(),
             codex_usage_path,
             codex_config: config.codex.clone(),
+            pi_usage_path,
+            pi_config: config.pi.clone(),
             agy_pricing,
             magpie_host: config.magpie_host.clone(),
             include_unassociated: config.include_unassociated,
@@ -387,6 +400,7 @@ impl Core {
         self.agy_usage_path
             .iter()
             .chain(self.codex_usage_path.iter())
+            .chain(self.pi_usage_path.iter())
             .cloned()
             .collect()
     }
@@ -488,6 +502,7 @@ impl Service {
         service.spawn_agy();
         service.spawn_agy_quota();
         service.spawn_codex();
+        service.spawn_pi();
         service
     }
 
@@ -1487,6 +1502,56 @@ impl Service {
         });
     }
 
+    fn spawn_pi(self: &Arc<Self>) {
+        let (pi_config, pi_path, cache_dir, magpie_host) = {
+            let core = self.lock();
+            (
+                core.pi_config.clone(),
+                core.pi_usage_path.clone(),
+                core.cache_dir.clone(),
+                core.magpie_host.clone(),
+            )
+        };
+        let Some(ledger_path) = pi_path else {
+            return;
+        };
+        if !pi_config.has_sources() {
+            return;
+        }
+        let shared = self.clone_handle();
+        let power = Arc::clone(&self.power);
+        self.spawn(move || {
+            let mut collector = pi::PiCollector::new(pi_config, ledger_path.clone(), magpie_host);
+            if ledger_path.parent().is_some() && !cache_dir.as_os_str().is_empty() {
+                collector = collector.with_cursor_cache(cache_dir.join(pi::cursor_cache_name()));
+            }
+            while !power.is_stopped() {
+                let update = collector.poll();
+                let background = power.is_background();
+                if update.metadata_changed {
+                    let mut core = shared.lock();
+                    core.live.pi_names = update.titles;
+                    core.live.pi_title_aliases = update.title_aliases;
+                    core.live.pi_running = update.running;
+                    if !background {
+                        core.refresh();
+                    }
+                }
+                if update.ledger_updated && !background {
+                    shared.refresh_log(false);
+                }
+                let interval = if power.is_background() {
+                    AGY_BACKGROUND_INTERVAL
+                } else {
+                    AGY_ACTIVE_INTERVAL
+                };
+                if !power.sleep_or_wake(interval) {
+                    break;
+                }
+            }
+        });
+    }
+
     fn spawn_titles(self: &Arc<Self>) {
         let shared = self.clone_handle();
         let power = Arc::clone(&self.power);
@@ -1952,6 +2017,7 @@ mod tests {
             history_scan_bytes: None,
             agy: agy::AgyConfig::disabled(),
             codex: codex::CodexConfig::disabled(),
+            pi: pi::PiConfig::disabled(),
         }
     }
 
@@ -2171,6 +2237,7 @@ mod tests {
                 cli_dir: Some(cli),
             },
             codex: codex::CodexConfig::disabled(),
+            pi: pi::PiConfig::disabled(),
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2338,6 +2405,7 @@ mod tests {
             history_scan_bytes: None,
             agy: agy::AgyConfig::disabled(),
             codex: codex::CodexConfig::disabled(),
+            pi: pi::PiConfig::disabled(),
         });
         assert_eq!(service.power_mode(), PowerMode::Active);
 
@@ -2427,6 +2495,7 @@ mod tests {
                 cli_dir: None,
             },
             codex: codex::CodexConfig::disabled(),
+            pi: pi::PiConfig::disabled(),
         });
 
         // 切入后台后才产生新的 Antigravity 对话记录
@@ -2554,6 +2623,7 @@ mod tests {
             history_scan_bytes: None,
             agy: crate::agy::AgyConfig::disabled(),
             codex: crate::codex::CodexConfig::disabled(),
+            pi: crate::pi::PiConfig::disabled(),
         });
         let value = service
             .query("query_date_stats", json!({"date": yesterday.to_string()}))
@@ -2754,6 +2824,7 @@ mod tests {
             history_scan_bytes: None,
             agy: crate::agy::AgyConfig::disabled(),
             codex: crate::codex::CodexConfig::disabled(),
+            pi: crate::pi::PiConfig::disabled(),
         });
 
         let before = http_hits.load(Ordering::SeqCst);
@@ -3064,6 +3135,7 @@ mod tests {
                 enabled: true,
                 home_dir: Some(codex_home),
             },
+            pi: pi::PiConfig::disabled(),
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -3122,6 +3194,103 @@ mod tests {
         }})).unwrap();
         assert_eq!(view["stats"]["calls"], 2);
         assert_eq!(view["rows"].as_array().unwrap().len(), 2);
+
+        service.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pi_local_collection_merges_direct_sessions_running_and_local_cost() {
+        let dir = std::env::temp_dir().join(format!(
+            "magpie-hud-service-pi-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pi_agent = dir.join("pi-agent");
+        let fc_pi = dir.join("fc-pi-sessions");
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(pi_agent.join("sessions")).unwrap();
+        std::fs::create_dir_all(&fc_pi).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let magpie_usage = dir.join("usage.jsonl");
+        std::fs::write(&magpie_usage, "").unwrap();
+
+        let now = chrono::Utc::now();
+        let t0 = (now - chrono::Duration::seconds(20)).to_rfc3339();
+        let t1 = (now - chrono::Duration::seconds(10)).to_rfc3339();
+        let t2 = (now - chrono::Duration::seconds(5)).to_rfc3339();
+        let start_ms = (now - chrono::Duration::seconds(18)).timestamp_millis();
+
+        let pi_file = fc_pi.join("fc-pi-alias-1.jsonl");
+        let rows = [
+            json!({"type":"session","version":3,"id":"pi-native-1","timestamp":t0,"cwd":"E:\\Project\\SY_Code"}),
+            json!({"type":"thinking_level_change","id":"th1","timestamp":t0,"thinkingLevel":"max"}),
+            json!({"type":"message","id":"u1","timestamp":t0,"message":{"role":"user","timestamp":start_ms,"content":[]}}),
+            json!({"type":"message","id":"a1","timestamp":t1,"message":{"role":"assistant","provider":"opencode-go","model":"deepseek-v4.1-flash","stopReason":"toolUse","timestamp":start_ms,"usage":{"input":30000,"output":600,"cacheRead":10000,"cost":{"total":0.0052}}}}),
+            json!({"type":"message","id":"tr1","timestamp":t2,"message":{"role":"toolResult","timestamp":(now - chrono::Duration::seconds(5)).timestamp_millis(),"content":[]}}),
+        ];
+        std::fs::write(
+            &pi_file,
+            rows.iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let service = Service::start(ServiceConfig {
+            usage_path: magpie_usage,
+            magpie_host: "example.com:9".into(),
+            cache_dir: cache,
+            include_unassociated: false,
+            history_scan_bytes: None,
+            agy: agy::AgyConfig::disabled(),
+            codex: codex::CodexConfig::disabled(),
+            pi: pi::PiConfig {
+                enabled: true,
+                agent_dir: Some(pi_agent),
+                extra_session_dirs: vec![fc_pi],
+                auto_discover_flow_coding: false,
+            },
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let snapshot = loop {
+            let s = service.snapshot();
+            if s.daily.requests >= 1
+                && s.sessions.iter().any(|sess| {
+                    sess.id == "pi-native-1" && sess.routes.iter().any(|c| c.state == "running")
+                })
+            {
+                break s;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待 Pi 本地直采快照超时: requests={}, sessions={}",
+                s.daily.requests,
+                s.sessions.len()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        assert!(snapshot.agent_stats.iter().any(|g| g.agent == pi::AGENT));
+        assert_eq!(snapshot.daily.tokens, 40_600);
+        assert_eq!(snapshot.daily.cache_read_tokens, 10_000);
+        let sess = snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "pi-native-1")
+            .unwrap();
+        assert!(sess.local_direct, "直连 Pi 会话应标记 local_direct=true");
+        assert_eq!(sess.agent, pi::AGENT);
+        assert!(
+            snapshot.daily.cost.is_some_and(|c| c > 0.0),
+            "直连 Pi 费用应从定价目录或自报 local_cost 得出"
+        );
 
         service.stop();
         let _ = std::fs::remove_dir_all(&dir);

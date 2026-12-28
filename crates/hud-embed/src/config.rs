@@ -1,4 +1,4 @@
-use hud_core::{agy::AgyConfig, codex::CodexConfig, paths, service::ServiceConfig};
+use hud_core::{agy::AgyConfig, codex::CodexConfig, paths, pi::PiConfig, service::ServiceConfig};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +27,10 @@ pub struct EmbedConfig {
     pub codex_enabled: bool,
     #[serde(default)]
     pub codex_dir: String,
+    #[serde(default = "default_true")]
+    pub pi_enabled: bool,
+    #[serde(default)]
+    pub pi_dir: String,
 }
 
 impl Default for EmbedConfig {
@@ -40,6 +44,8 @@ impl Default for EmbedConfig {
             agy_cli_dir: String::new(),
             codex_enabled: true,
             codex_dir: String::new(),
+            pi_enabled: true,
+            pi_dir: String::new(),
         }
     }
 }
@@ -92,6 +98,7 @@ impl EmbedConfig {
             .to_path_buf();
         let agy = AgyConfig::resolve(self.agy_enabled, &self.agy_desktop_dir, &self.agy_cli_dir);
         let codex = CodexConfig::resolve(self.codex_enabled, &self.codex_dir);
+        let pi = PiConfig::resolve(self.pi_enabled, &self.pi_dir);
         ServiceConfig {
             usage_path: self.usage_path(),
             magpie_host: self.magpie_host.clone(),
@@ -100,6 +107,7 @@ impl EmbedConfig {
             history_scan_bytes: Some(self.history_scan_bytes()),
             agy,
             codex,
+            pi,
         }
     }
 }
@@ -122,6 +130,7 @@ mod tests {
         assert_eq!(cfg.magpie_host, "127.0.0.1:4321");
         assert!(!cfg.agy_enabled);
         assert!(cfg.codex_enabled);
+        assert!(cfg.pi_enabled);
         assert_eq!(cfg.history_scan_bytes(), 12 * 1024 * 1024);
     }
 }

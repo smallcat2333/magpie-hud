@@ -15,6 +15,8 @@ fn valid() -> ServerConfig {
         agy_cli_dir: None,
         codex_enabled: false,
         codex_dir: None,
+        pi_enabled: false,
+        pi_dir: None,
     }
 }
 #[test]

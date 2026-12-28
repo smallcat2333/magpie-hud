@@ -176,6 +176,8 @@ struct Record {
     credits: Option<f64>,
     /// 本地直采（不经过 Magpie 网关）的记录标记，如 Antigravity Desktop / CLI。
     local_source: bool,
+    /// 本地直采记录自带的费用估算（USD），当定价目录未命中时作为兜底。
+    local_cost: Option<f64>,
     /// 本地直采记录是否具备经会话数据库提取的真实首响时间戳（区分占位 0.0）。
     ttft_exact: bool,
     /// 响应停止原因（如 tool_calls / tool_use / end_turn / stop / completed），用于无显式轮次时的任务切分。
@@ -701,7 +703,9 @@ impl UsageLedger {
                 || raw.rid.as_str().is_some_and(|rid| {
                     rid.starts_with(crate::agy::RID_PREFIX)
                         || rid.starts_with(crate::codex::RID_PREFIX)
+                        || rid.starts_with(crate::pi::RID_PREFIX)
                 }),
+            local_cost: raw.local_cost.as_finite_f64().filter(|c| *c > 0.0),
             ttft_exact: raw.ttft_exact.as_bool().unwrap_or(false),
             stop: raw.stop.as_str().unwrap_or("").into(),
             turn: raw.turn.as_i64(),
@@ -1107,6 +1111,7 @@ impl UsageLedger {
                     generation_ms: r.speed_duration(),
                     cost_matchable: r.tokens_known,
                     local_source: r.local_source,
+                    local_cost: r.local_cost,
                 }
             })
             .collect()
@@ -1121,7 +1126,8 @@ impl UsageLedger {
             let cost = r
                 .tokens_known
                 .then(|| pricing.price(&r.model, r.input, r.output, r.cache_read))
-                .flatten();
+                .flatten()
+                .or(r.local_cost);
             summary.record(&r.session, &r.agent, r.hour, cost);
         }
         summary
@@ -1561,6 +1567,9 @@ pub struct UsageDetailRow {
     /// 本机周期按来源隔离，完整明细也需要透传此标记。
     #[serde(default, skip_serializing_if = "is_false")]
     pub local_source: bool,
+    /// 本地直采记录自带的费用估算（USD），当定价目录未命中时作为兜底。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_cost: Option<f64>,
 }
 
 pub fn scan_detail_rows(
@@ -1632,6 +1641,7 @@ pub fn scan_detail_rows_many(
                 generation_ms: r.speed_duration(),
                 cost_matchable: r.tokens_known,
                 local_source: r.local_source,
+                local_cost: r.local_cost,
             }
         })
         .collect();
@@ -2690,6 +2700,8 @@ struct RawUsageLine<'a> {
     #[serde(default, borrow)]
     local_source: JsonScalar<'a>,
     #[serde(default, borrow)]
+    local_cost: JsonScalar<'a>,
+    #[serde(default, borrow)]
     agy_local: JsonScalar<'a>,
     #[serde(default, borrow)]
     ttft_exact: JsonScalar<'a>,
@@ -2966,7 +2978,9 @@ fn build_history_record(
         local_source: raw.local_source.as_bool().unwrap_or(false)
             || raw.agy_local.as_bool().unwrap_or(false)
             || raw.rid.as_str().is_some_and(|rid| {
-                rid.starts_with(crate::agy::RID_PREFIX) || rid.starts_with(crate::codex::RID_PREFIX)
+                rid.starts_with(crate::agy::RID_PREFIX)
+                    || rid.starts_with(crate::codex::RID_PREFIX)
+                    || rid.starts_with(crate::pi::RID_PREFIX)
             }),
     })
 }

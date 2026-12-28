@@ -58,6 +58,10 @@ pub struct ServerConfig {
     pub codex_enabled: bool,
     /// Optional custom Codex home dir (defaults to $CODEX_HOME or ~/.codex).
     pub codex_dir: Option<PathBuf>,
+    /// Enable direct local collection of Pi local sessions.
+    pub pi_enabled: bool,
+    /// Optional custom Pi agent dir (defaults to $PI_CODING_AGENT_DIR or ~/.pi/agent).
+    pub pi_dir: Option<PathBuf>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -78,6 +82,8 @@ impl Default for ServerConfig {
             agy_cli_dir: None,
             codex_enabled: false,
             codex_dir: None,
+            pi_enabled: false,
+            pi_dir: None,
         }
     }
 }
@@ -197,6 +203,14 @@ impl App {
                 .and_then(|p| p.to_str())
                 .unwrap_or(""),
         );
+        let pi = hud_core::pi::PiConfig::resolve(
+            config.pi_enabled,
+            config
+                .pi_dir
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .unwrap_or(""),
+        );
         let service = Service::start(ServiceConfig {
             usage_path: config.usage_jsonl_path.clone(),
             magpie_host: config.magpie_host.clone(),
@@ -205,6 +219,7 @@ impl App {
             history_scan_bytes: None,
             agy,
             codex,
+            pi,
         });
         let scrub_paths: Vec<String> = [&config.usage_jsonl_path, &config.data_dir]
             .iter()
