@@ -6,6 +6,9 @@
   const tooltip = document.getElementById('hourly-tooltip');
   const ns = 'http://www.w3.org/2000/svg';
   const number = new Intl.NumberFormat('en', { notation: 'compact', maximumSignificantDigits: 3 });
+  const compactToken = new Intl.NumberFormat('en', {
+    notation: 'compact', minimumSignificantDigits: 3, maximumSignificantDigits: 3, useGrouping: false,
+  });
   let series = [];
   let activeHour = null;
   let key = '';
@@ -20,6 +23,12 @@
     for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
     if (text !== undefined) node.textContent = text;
     return node;
+  }
+
+  function formatTokens(value) {
+    if (!Number.isFinite(value)) return '—';
+    const rounded = Math.round(value);
+    return Math.abs(rounded) < 1000 ? String(rounded) : compactToken.format(rounded);
   }
 
   function money(value) {
@@ -40,7 +49,7 @@
     const item = series[hour];
     const interval = `${String(hour).padStart(2, '0')}:00–${String(hour + 1).padStart(2, '0')}:00`;
     const coverage = item.requests == null ? '' : ` · 已定价 ${item.priced}/${item.requests} 次${item.unpriced ? `，未定价 ${item.unpriced}` : ''}${item.unmatched ? `，未匹配 ${item.unmatched}` : ''}`;
-    return `${interval}\n${item.tokens == null ? '—' : item.tokens.toLocaleString('zh-CN')} Token\n${item.cost == null ? '金额未提供' : `$${item.cost.toFixed(6)} USD${item.partial ? item.requests == null ? ' · 部分观测' : ' · 已知金额' : ''}`}${coverage}`;
+    return `${interval}\n${formatTokens(item.tokens)} Token\n${item.cost == null ? '金额未提供' : `$${item.cost.toFixed(6)} USD${item.partial ? item.requests == null ? ' · 部分观测' : ' · 已知金额' : ''}`}${coverage}`;
   }
 
   function inspect(hour) {

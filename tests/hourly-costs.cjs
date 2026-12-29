@@ -101,7 +101,7 @@ const prices = (date, cost, partial = false) => ({ date, fetchFailed: false, hou
     const elements = new Map(), handlers = {}, timers = new Map();
     let timerId = 0;
     class Node {
-      constructor(tag = '') { this.tag = tag; this.children = []; this.attrs = {}; this.dataset = {}; this.style = {}; this.clientWidth = 220; this.clientHeight = 96; }
+      constructor(tag = '') { this.tag = tag; this.children = []; this.attrs = {}; this.dataset = {}; this.style = {}; this.listeners = {}; this.clientWidth = 220; this.clientHeight = 96; }
       append(...values) {
         for (const v of values) {
           if (v && v.isFragment) this.children.push(...v.children);
@@ -109,7 +109,8 @@ const prices = (date, cost, partial = false) => ({ date, fetchFailed: false, hou
         }
       }
       replaceChildren(...values) { this.children = []; this.append(...values); }
-      addEventListener() {}
+      addEventListener(name, fn) { this.listeners[name] = fn; }
+      getBoundingClientRect() { return { left: 0, width: this.clientWidth }; }
       setAttribute(name, value) { this.attrs[name] = String(value); }
       getAttribute(name) { return this.attrs[name]; }
       removeAttribute(name) { delete this.attrs[name]; }
@@ -148,11 +149,18 @@ const prices = (date, cost, partial = false) => ({ date, fetchFailed: false, hou
       if (timer.ms === 0) { timers.delete(id); timer.fn(); }
     }
     const svg = el('hourly-chart');
+    const plot = el('hourly-plot');
+    const tooltip = el('hourly-tooltip');
     return {
       extremes: svg.children.filter(c => c.attrs.class === 'hourly-extreme').map(c => ({
         series: c.attrs['data-series'], extreme: c.attrs['data-extreme'], text: c.textContent,
       })),
       dots: svg.children.filter(c => c.attrs.class === 'hourly-dot').length,
+      tooltipFor(hour) {
+        const slot = (plot.clientWidth - 6) / 24;
+        plot.listeners.pointermove({ clientX: 3 + (hour + 0.5) * slot });
+        return tooltip.textContent;
+      },
     };
   }
 
@@ -185,6 +193,22 @@ const prices = (date, cost, partial = false) => ({ date, fetchFailed: false, hou
     { series: 'cost', extreme: 'max', text: '<$0.01' },
   ], '仅单个非零时段时只标最高不重复标最低');
   assert.equal(singleRes.dots, 1);
+
+  const tooltipHours = Array.from({ length: 24 }, (_, hour) => (
+    hour === 0 ? { tokens: 2_793_360, cost: 2.093139 }
+    : hour === 1 ? { tokens: 18_200_000, cost: 12.5 }
+    : hour === 2 ? { tokens: 2_260, cost: 0.002 }
+    : hour === 3 ? { tokens: 500, cost: 0.0001 }
+    : hour === 4 ? { tokens: 0, cost: 0 }
+    : { tokens: null, cost: null }
+  ));
+  const tooltipRes = renderExtremes(tooltipHours);
+  assert.match(tooltipRes.tooltipFor(0), /^00:00–01:00\n2\.79M Token\n\$2\.093139 USD$/);
+  assert.match(tooltipRes.tooltipFor(1), /^01:00–02:00\n18\.2M Token\n\$12\.500000 USD$/);
+  assert.match(tooltipRes.tooltipFor(2), /^02:00–03:00\n2\.26K Token\n\$0\.002000 USD$/);
+  assert.match(tooltipRes.tooltipFor(3), /^03:00–04:00\n500 Token\n\$0\.000100 USD$/);
+  assert.match(tooltipRes.tooltipFor(4), /^04:00–05:00\n0 Token\n\$0\.000000 USD$/);
+  assert.match(tooltipRes.tooltipFor(5), /^05:00–06:00\n— Token\n金额未提供$/);
 
   console.log('hourly-costs: cache, in-flight dedupe, scope isolation, partial coverage, failure retention, history TTL, remote timezone and non-zero extremes passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
