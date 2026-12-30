@@ -92,6 +92,37 @@ pub struct RouteHistoryRow {
     pub turn_start_ms: Option<i64>,
     #[serde(skip)]
     pub local_source: bool,
+    #[serde(skip)]
+    pub timestamp_is_end: bool,
+}
+
+impl RouteHistoryRow {
+    fn interval_ms(&self) -> (i64, i64) {
+        let dur = self
+            .duration_ms
+            .filter(|ms| ms.is_finite() && *ms > 0.0)
+            .map(|ms| {
+                if ms >= i64::MAX as f64 {
+                    i64::MAX
+                } else {
+                    ms as i64
+                }
+            })
+            .unwrap_or(0);
+        if self.timestamp_is_end {
+            (self.timestamp.saturating_sub(dur), self.timestamp)
+        } else {
+            (self.timestamp, self.timestamp.saturating_add(dur))
+        }
+    }
+
+    fn start_timestamp_ms(&self) -> i64 {
+        self.interval_ms().0
+    }
+
+    fn end_timestamp_ms(&self) -> i64 {
+        self.interval_ms().1
+    }
 }
 
 fn is_zero_usize(value: &usize) -> bool {
@@ -251,6 +282,7 @@ fn completed_row(record: RawHistoryRecord, pricing: Option<&AgyPricing>) -> Rout
         stop: record.stop,
         turn_start_ms: record.turn_start_ms,
         local_source: record.local_source,
+        timestamp_is_end: record.timestamp_is_end,
     }
 }
 
@@ -654,6 +686,7 @@ fn merge_live(rows: Vec<RouteHistoryRow>, live: &[LiveHistoryRoute]) -> Vec<Rout
             stop: String::new(),
             turn_start_ms: None,
             local_source: false,
+            timestamp_is_end: false,
         })
         .collect();
     rows.append(&mut enriched);
@@ -728,18 +761,14 @@ fn group_rows(rows: Vec<RouteHistoryRow>) -> Vec<RouteHistoryGroup> {
     for row in ordered {
         let held = row.turn_held;
         let sub_key = row.subagent.clone().unwrap_or_default();
-        let row_end = row
-            .duration_ms
-            .filter(|ms| ms.is_finite() && *ms > 0.0)
-            .map(|ms| row.timestamp.saturating_add(ms as i64))
-            .unwrap_or(row.timestamp);
+        let (row_start, row_end) = row.interval_ms();
         let row_stop = row.stop.clone();
         let row_local = row.local_source;
         let join = match row.turn {
             None => latest_unturned
                 .get(&(row.session.clone(), sub_key.clone()))
                 .and_then(|(idx, prev_end, prev_stop, prev_local)| {
-                    let gap = row.timestamp.saturating_sub(*prev_end);
+                    let gap = row_start.saturating_sub(*prev_end);
                     let chain = if is_terminal_stop(prev_stop) {
                         false
                     } else if is_continuation_stop(prev_stop) {
@@ -860,17 +889,15 @@ fn summarize_group(group: &mut RouteHistoryGroup) {
     let mut cost_priced: usize = 0;
     let first_ts = group
         .requests
-        .first()
-        .map(|r| r.timestamp)
+        .iter()
+        .map(RouteHistoryRow::start_timestamp_ms)
+        .min()
         .unwrap_or(group.timestamp);
     let start_ms = group
         .requests
         .iter()
         .filter_map(|r| r.turn_start_ms)
-        .filter(|ts| {
-            let delta = first_ts.saturating_sub(*ts);
-            (0..=600_000).contains(&delta)
-        })
+        .filter(|&ts| ts <= first_ts && first_ts - ts <= 600_000)
         .min()
         .unwrap_or(first_ts);
     let mut end_ms = first_ts;
@@ -901,9 +928,9 @@ fn summarize_group(group: &mut RouteHistoryGroup) {
         if let Some(ms) = row.duration_ms.filter(|ms| ms.is_finite() && *ms > 0.0) {
             model_ms += ms;
             model_ms_known = true;
-            end_ms = end_ms.max(row.timestamp.saturating_add(ms as i64));
+            end_ms = end_ms.max(row.end_timestamp_ms());
         } else {
-            end_ms = end_ms.max(row.timestamp);
+            end_ms = end_ms.max(row.end_timestamp_ms());
         }
         if let Some(cost) = row.cost.filter(|c| c.is_finite() && *c >= 0.0) {
             cost_sum += cost;
@@ -1815,6 +1842,7 @@ mod tests {
                     turn: None,
                     turn_start_ms: None,
                     local_source: false,
+                    timestamp_is_end: false,
                 },
                 None,
             )
@@ -1910,6 +1938,7 @@ mod tests {
                 turn: None,
                 turn_start_ms: None,
                 local_source: false,
+                timestamp_is_end: false,
             },
             None,
         );
@@ -2151,6 +2180,7 @@ mod tests {
                     turn,
                     turn_start_ms,
                     local_source: local,
+                    timestamp_is_end: false,
                 },
                 Some(&pricing),
             )

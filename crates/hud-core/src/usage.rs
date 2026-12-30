@@ -84,7 +84,7 @@ pub struct DailyStats {
 }
 
 impl DailyStats {
-    fn add(&mut self, record: &Record) {
+    fn add_with_exact_models(&mut self, record: &Record, exact_models: &HashSet<&str>) {
         if !record.handed_on {
             self.requests += 1;
         }
@@ -105,7 +105,7 @@ impl DailyStats {
             self.credits = Some(self.credits.unwrap_or(0.0) + credits);
             self.credited_requests += 1;
         }
-        if let Some(duration) = record.speed_duration() {
+        if let Some(duration) = record.speed_duration_for(exact_models) {
             self.output_tokens += record.output;
             self.generation_ms += duration;
             self.speed_samples += 1;
@@ -182,6 +182,8 @@ struct Record {
     local_cost: Option<f64>,
     /// 本地直采记录是否具备经会话数据库提取的真实首响时间戳（区分占位 0.0）。
     ttft_exact: bool,
+    /// 日志 `t` 字段是否代表响应完成时间（Codex / Pi 为 true，区间 [t - ms, t]；Gateway / AGY 为 false，区间 [t, t + ms]）。
+    timestamp_is_end: bool,
     /// 响应停止原因（如 tool_calls / tool_use / end_turn / stop / completed），用于无显式轮次时的任务切分。
     stop: String,
     /// 显式用户输入轮次序号（Antigravity transcript.jsonl 的 USER_INPUT 序号）。
@@ -196,9 +198,47 @@ impl Record {
             .is_some_and(|status| (200..300).contains(&status))
     }
 
+    fn has_exact_speed(&self) -> bool {
+        !self.local_source || self.ttft_exact
+    }
+
     fn speed_duration(&self) -> Option<f64> {
         let duration = self.generation_ms?;
         (self.success() && trustworthy_speed(self.output, duration)).then_some(duration)
+    }
+
+    fn speed_duration_for(&self, exact_models: &HashSet<&str>) -> Option<f64> {
+        if !self.has_exact_speed() && exact_models.contains(self.shown_model()) {
+            return None;
+        }
+        self.speed_duration()
+    }
+
+    fn interval_ms(&self) -> (i64, i64) {
+        let dur = self
+            .duration_ms
+            .filter(|ms| ms.is_finite() && *ms > 0.0)
+            .map(|ms| {
+                if ms >= i64::MAX as f64 {
+                    i64::MAX
+                } else {
+                    ms as i64
+                }
+            })
+            .unwrap_or(0);
+        if self.timestamp_is_end {
+            (self.timestamp_ms.saturating_sub(dur), self.timestamp_ms)
+        } else {
+            (self.timestamp_ms, self.timestamp_ms.saturating_add(dur))
+        }
+    }
+
+    fn start_timestamp_ms(&self) -> i64 {
+        self.interval_ms().0
+    }
+
+    fn end_timestamp_ms(&self) -> i64 {
+        self.interval_ms().1
     }
 
     fn valid_ttft(&self) -> Option<f64> {
@@ -241,7 +281,8 @@ impl Record {
     }
 
     fn updated_at(&self) -> Option<String> {
-        let finished = finished_timestamp_ms(self.timestamp_ms, self.duration_ms);
+        let finished =
+            finished_timestamp_ms(self.timestamp_ms, self.duration_ms, self.timestamp_is_end);
         DateTime::from_timestamp_millis(finished)
             .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
     }
@@ -654,7 +695,8 @@ impl UsageLedger {
                     || rid.starts_with(crate::codex::RID_PREFIX)
                     || rid.starts_with(crate::pi::RID_PREFIX)
             });
-        let finished_ms = finished_timestamp_ms(timestamp_ms, duration);
+        let timestamp_is_end = is_completion_timestamp(&raw, local_source, agent);
+        let finished_ms = finished_timestamp_ms(timestamp_ms, duration, timestamp_is_end);
         let order_ms = if !local_source && !prior_day {
             let monotonic = finished_ms.max(self.last_gateway_completed_ms);
             self.last_gateway_completed_ms = monotonic;
@@ -722,6 +764,7 @@ impl UsageLedger {
             local_source,
             local_cost: raw.local_cost.as_finite_f64().filter(|c| *c > 0.0),
             ttft_exact: raw.ttft_exact.as_bool().unwrap_or(false),
+            timestamp_is_end,
             stop: raw.stop.as_str().unwrap_or("").into(),
             turn: raw.turn.as_i64(),
             turn_start_ms: raw.turn_start_ms.as_i64(),
@@ -743,15 +786,16 @@ impl UsageLedger {
     }
 
     pub fn snapshot(&self, host: &str, file_state: &str, error: Option<String>) -> RouteSnapshot {
+        let exact_models = models_with_exact_speed(&self.records);
         let mut grouped: BTreeMap<&str, Vec<&Record>> = BTreeMap::new();
         let mut daily = DailyStats::default();
         for record in &self.records {
-            daily.add(record);
+            daily.add_with_exact_models(record, &exact_models);
             if !record.session.is_empty() {
                 grouped.entry(&record.session).or_default().push(record);
             }
         }
-        let mut agent_stats = agent_groups(&self.records);
+        let mut agent_stats = agent_groups(&self.records, &exact_models);
         let mut sessions = Vec::new();
         for (session, mut records) in grouped {
             records.sort_by_key(|record| record.recency_key());
@@ -771,7 +815,7 @@ impl UsageLedger {
             let mut child_history: HashMap<&str, Vec<&Record>> = HashMap::new();
             let mut stats = DailyStats::default();
             for record in &records {
-                stats.add(record);
+                stats.add_with_exact_models(record, &exact_models);
                 let key = (
                     record.provider.to_ascii_lowercase(),
                     record.account.as_str(),
@@ -1087,6 +1131,7 @@ impl UsageLedger {
         source_key: Option<&str>,
         aliases: &HashMap<String, String>,
     ) -> Vec<UsageDetailRow> {
+        let exact_models = models_with_exact_speed(&self.records);
         self.records
             .iter()
             .filter(|r| {
@@ -1130,7 +1175,7 @@ impl UsageLedger {
                     output: r.output,
                     cache_read: r.cache_read,
                     tokens: r.tokens,
-                    generation_ms: r.speed_duration(),
+                    generation_ms: r.speed_duration_for(&exact_models),
                     cost_matchable: r.tokens_known,
                     local_source: r.local_source,
                     local_cost: r.local_cost,
@@ -1159,11 +1204,12 @@ impl UsageLedger {
         self.records.iter().any(|r| !r.local_source)
     }
     pub fn day_stats(&self) -> (DailyStats, Vec<AgentStats>, Option<NaiveDate>) {
+        let exact_models = models_with_exact_speed(&self.records);
         let mut daily = DailyStats::default();
         for record in &self.records {
-            daily.add(record);
+            daily.add_with_exact_models(record, &exact_models);
         }
-        let mut agent_stats = agent_groups(&self.records);
+        let mut agent_stats = agent_groups(&self.records, &exact_models);
         let usage = model_usage_grouped(&self.records, true);
         apply_model_usage_to_daily(&mut daily, usage.iter());
         apply_model_usage_to_agents(&mut agent_stats, &usage);
@@ -1539,11 +1585,12 @@ pub fn scan_day_stats_many(
     if !any_present {
         return Err("历史日志文件未找到，无法确认所选日期统计".into());
     }
+    let exact_models = models_with_exact_speed(&ledger.records);
     let mut daily = DailyStats::default();
     for record in &ledger.records {
-        daily.add(record);
+        daily.add_with_exact_models(record, &exact_models);
     }
-    let mut agent_stats = agent_groups(&ledger.records);
+    let mut agent_stats = agent_groups(&ledger.records, &exact_models);
     let model_usage = model_usage_grouped(&ledger.records, true);
     apply_model_usage_to_daily(&mut daily, model_usage.iter());
     apply_model_usage_to_agents(&mut agent_stats, &model_usage);
@@ -1629,6 +1676,7 @@ pub fn scan_detail_rows_many(
     if !any_present {
         return Err("用量日志文件未找到".into());
     }
+    let exact_models = models_with_exact_speed(&ledger.records);
     let mut rows: Vec<_> = ledger
         .records
         .iter()
@@ -1660,7 +1708,7 @@ pub fn scan_detail_rows_many(
                 output: r.output,
                 cache_read: r.cache_read,
                 tokens: r.tokens,
-                generation_ms: r.speed_duration(),
+                generation_ms: r.speed_duration_for(&exact_models),
                 cost_matchable: r.tokens_known,
                 local_source: r.local_source,
                 local_cost: r.local_cost,
@@ -1861,11 +1909,26 @@ impl Record {
         if self.handed_on || self.session.is_empty() {
             return None;
         }
-        let start = self.timestamp_ms;
-        let end = match self.duration_ms.and_then(|d| request_end(start, d)) {
-            Some(end) => end,
-            None if self.tokens > 0 => start,
-            None => return None,
+        let (start, end) = if self.timestamp_is_end {
+            let end = self.timestamp_ms;
+            let start = match self
+                .duration_ms
+                .filter(|d| d.is_finite() && *d >= 1.0)
+                .map(|d| end.saturating_sub(d as i64))
+            {
+                Some(start) => start,
+                None if self.tokens > 0 => end,
+                None => return None,
+            };
+            (start, end)
+        } else {
+            let start = self.timestamp_ms;
+            let end = match self.duration_ms.and_then(|d| request_end(start, d)) {
+                Some(end) => end,
+                None if self.tokens > 0 => start,
+                None => return None,
+            };
+            (start, end)
         };
         if !(cutoff..=latest).contains(&end) {
             return None;
@@ -1908,11 +1971,27 @@ fn composed_source_key(agent: &str, id: &str, name: &str) -> String {
 
 type ModelUsageKey = (String, String, String, String, String, String, String);
 
+fn models_with_exact_speed(records: &[Record]) -> HashSet<&str> {
+    let mut models = HashSet::new();
+    for record in records {
+        if !record.handed_on
+            && record.output_known
+            && record.output > 0
+            && record.has_exact_speed()
+            && record.speed_duration().is_some()
+        {
+            models.insert(record.shown_model());
+        }
+    }
+    models
+}
+
 fn model_usage(records: &[Record]) -> Vec<ModelUsage> {
     model_usage_grouped(records, false)
 }
 
 fn model_usage_grouped(records: &[Record], fold_sessions: bool) -> Vec<ModelUsage> {
+    let exact_models = models_with_exact_speed(records);
     let mut order = Vec::new();
     let mut groups: HashMap<ModelUsageKey, ModelUsage> = HashMap::new();
     for record in records.iter().filter(|record| !record.handed_on) {
@@ -1988,7 +2067,7 @@ fn model_usage_grouped(records: &[Record], fold_sessions: bool) -> Vec<ModelUsag
             group.unknown_token_requests += 1;
         }
         if record.output_known {
-            if let Some(duration) = record.speed_duration() {
+            if let Some(duration) = record.speed_duration_for(&exact_models) {
                 group.output_tokens = group.output_tokens.saturating_add(record.output);
                 group.generation_ms += duration;
                 group.speed_samples += 1;
@@ -2026,58 +2105,63 @@ fn model_usage_grouped(records: &[Record], fold_sessions: bool) -> Vec<ModelUsag
     }
     for ((session_id, _subagent), mut timeline) in timelines {
         timeline.sort_by(|a, b| {
-            a.timestamp_ms
-                .cmp(&b.timestamp_ms)
+            a.start_timestamp_ms()
+                .cmp(&b.start_timestamp_ms())
+                .then_with(|| a.end_timestamp_ms().cmp(&b.end_timestamp_ms()))
                 .then_with(|| a.sequence.cmp(&b.sequence))
         });
         let mut tasks: Vec<Vec<&Record>> = Vec::new();
-        let mut prev_end_ms: i64 = 0;
-        let mut prev_turn: Option<i64> = None;
-        let mut prev_stop: &str = "";
+        let mut turned_tasks: HashMap<(i64, Option<i64>), usize> = HashMap::new();
+        let mut last_unturned: Option<(usize, i64, &str)> = None;
         for record in timeline {
-            let start_new = if session_id.is_empty() || tasks.is_empty() {
-                true
-            } else if let Some(turn) = record.turn {
-                prev_turn != Some(turn)
-            } else if prev_turn.is_some() {
-                true
-            } else {
-                let gap = record.timestamp_ms.saturating_sub(prev_end_ms);
-                if is_terminal_stop(prev_stop) {
-                    true
-                } else if is_continuation_stop(prev_stop) {
-                    gap > TASK_TOOL_GAP_MS
-                } else {
-                    gap > TASK_IDLE_GAP_MS
-                }
-            };
-            if start_new {
+            if session_id.is_empty() {
                 tasks.push(vec![record]);
-            } else if let Some(last) = tasks.last_mut() {
-                last.push(record);
+                continue;
             }
-            let end_ms = record
-                .duration_ms
-                .filter(|ms| ms.is_finite() && *ms > 0.0)
-                .map(|ms| record.timestamp_ms.saturating_add(ms as i64))
-                .unwrap_or(record.timestamp_ms);
-            prev_end_ms = prev_end_ms.max(end_ms);
-            prev_turn = record.turn;
-            prev_stop = record.stop.as_str();
+            if let Some(turn) = record.turn {
+                last_unturned = None;
+                let key = (turn, record.turn_start_ms);
+                if let Some(&idx) = turned_tasks.get(&key) {
+                    tasks[idx].push(record);
+                } else {
+                    let idx = tasks.len();
+                    tasks.push(vec![record]);
+                    turned_tasks.insert(key, idx);
+                }
+            } else {
+                let (rec_start, rec_end) = record.interval_ms();
+                let join_idx = last_unturned.and_then(|(idx, prev_end_ms, prev_stop)| {
+                    let gap = rec_start.saturating_sub(prev_end_ms);
+                    let chain = if is_terminal_stop(prev_stop) {
+                        false
+                    } else if is_continuation_stop(prev_stop) {
+                        gap <= TASK_TOOL_GAP_MS
+                    } else {
+                        gap <= TASK_IDLE_GAP_MS
+                    };
+                    chain.then_some((idx, prev_end_ms))
+                });
+                if let Some((idx, prev_end_ms)) = join_idx {
+                    tasks[idx].push(record);
+                    last_unturned = Some((idx, prev_end_ms.max(rec_end), record.stop.as_str()));
+                } else {
+                    let idx = tasks.len();
+                    tasks.push(vec![record]);
+                    last_unturned = Some((idx, rec_end, record.stop.as_str()));
+                }
+            }
         }
         for task in tasks {
-            let Some(first) = task.first() else { continue };
-            let first_ts = first.timestamp_ms;
+            let Some(first_start_ms) = task.iter().map(|r| r.start_timestamp_ms()).min() else {
+                continue;
+            };
             let start_ms = task
                 .iter()
                 .filter_map(|r| r.turn_start_ms)
-                .filter(|ts| {
-                    let delta = first_ts.saturating_sub(*ts);
-                    (0..=600_000).contains(&delta)
-                })
+                .filter(|&ts| ts <= first_start_ms && first_start_ms - ts <= 600_000)
                 .min()
-                .unwrap_or(first_ts);
-            let mut end_ms = first_ts;
+                .unwrap_or(first_start_ms);
+            let mut end_ms = first_start_ms;
             let mut raw_model_ms = 0.0;
             let mut intervals: Vec<(i64, i64)> = Vec::with_capacity(task.len());
             let mut bucket_scores: HashMap<ModelUsageKey, (u64, u64)> = HashMap::new();
@@ -2087,9 +2171,9 @@ fn model_usage_grouped(records: &[Record], fold_sessions: bool) -> Vec<ModelUsag
                     .filter(|ms| ms.is_finite() && *ms > 0.0)
                     .unwrap_or(0.0);
                 raw_model_ms += dur;
-                let r_end = r.timestamp_ms.saturating_add(dur as i64);
-                if dur > 0.0 && r_end > r.timestamp_ms {
-                    intervals.push((r.timestamp_ms, r_end));
+                let (r_start, r_end) = r.interval_ms();
+                if dur > 0.0 && r_end > r_start {
+                    intervals.push((r_start, r_end));
                 }
                 end_ms = end_ms.max(r_end);
                 let session = if fold_sessions {
@@ -2307,7 +2391,7 @@ fn apply_model_usage_to_agents(groups: &mut [AgentStats], model_usage: &[ModelUs
     }
 }
 
-fn agent_groups(records: &[Record]) -> Vec<AgentStats> {
+fn agent_groups(records: &[Record], exact_models: &HashSet<&str>) -> Vec<AgentStats> {
     let mut order: Vec<(String, String, String)> = Vec::new();
     let mut groups: HashMap<(String, String, String), AgentStats> = HashMap::new();
     for record in records {
@@ -2348,7 +2432,7 @@ fn agent_groups(records: &[Record]) -> Vec<AgentStats> {
         {
             group.cost_sessions.push(record.session.clone());
         }
-        group.daily.add(record);
+        group.daily.add_with_exact_models(record, exact_models);
     }
     let mut stats: Vec<_> = order
         .into_iter()
@@ -2366,7 +2450,14 @@ fn agent_groups(records: &[Record]) -> Vec<AgentStats> {
     stats
 }
 
-fn finished_timestamp_ms(timestamp_ms: i64, duration_ms: Option<f64>) -> i64 {
+fn finished_timestamp_ms(
+    timestamp_ms: i64,
+    duration_ms: Option<f64>,
+    timestamp_is_end: bool,
+) -> i64 {
+    if timestamp_is_end {
+        return timestamp_ms;
+    }
     let duration = duration_ms
         .filter(|ms| ms.is_finite() && *ms >= 0.0)
         .map(|ms| {
@@ -2378,6 +2469,34 @@ fn finished_timestamp_ms(timestamp_ms: i64, duration_ms: Option<f64>) -> i64 {
         })
         .unwrap_or(0);
     timestamp_ms.saturating_add(duration)
+}
+
+fn is_completion_timestamp(raw: &RawUsageLine<'_>, local_source: bool, agent: &str) -> bool {
+    if let Some(flag) = raw.t_is_end.as_bool() {
+        return flag;
+    }
+    if raw.rid.as_str().is_some_and(|rid| {
+        rid.starts_with(crate::codex::RID_PREFIX) || rid.starts_with(crate::pi::RID_PREFIX)
+    }) {
+        return true;
+    }
+    if !local_source
+        || raw.agy_local.as_bool().unwrap_or(false)
+        || raw
+            .rid
+            .as_str()
+            .is_some_and(|rid| rid.starts_with(crate::agy::RID_PREFIX))
+        || raw
+            .provider
+            .as_str()
+            .is_some_and(|p| p.eq_ignore_ascii_case(crate::agy::PROVIDER))
+    {
+        return false;
+    }
+    raw.provider.as_str().is_some_and(|p| {
+        p.eq_ignore_ascii_case(crate::codex::PROVIDER)
+            || p.eq_ignore_ascii_case(crate::pi::PROVIDER)
+    }) || agent.eq_ignore_ascii_case(crate::pi::AGENT)
 }
 
 fn caller_identity(records: &[&Record]) -> (String, String, String) {
@@ -2744,6 +2863,8 @@ struct RawUsageLine<'a> {
     #[serde(default, borrow)]
     ttft_exact: JsonScalar<'a>,
     #[serde(default, borrow)]
+    t_is_end: JsonScalar<'a>,
+    #[serde(default, borrow)]
     stop: JsonScalar<'a>,
     #[serde(default, borrow)]
     turn: JsonScalar<'a>,
@@ -2872,6 +2993,7 @@ pub(crate) struct RawHistoryRecord {
     pub turn: Option<i64>,
     pub turn_start_ms: Option<i64>,
     pub local_source: bool,
+    pub timestamp_is_end: bool,
 }
 
 #[cfg(test)]
@@ -2986,6 +3108,15 @@ fn build_history_record(
     day: NaiveDate,
 ) -> Box<RawHistoryRecord> {
     let timestamp_ms = timestamp.timestamp_millis();
+    let local_source = raw.local_source.as_bool().unwrap_or(false)
+        || raw.agy_local.as_bool().unwrap_or(false)
+        || raw.rid.as_str().is_some_and(|rid| {
+            rid.starts_with(crate::agy::RID_PREFIX)
+                || rid.starts_with(crate::codex::RID_PREFIX)
+                || rid.starts_with(crate::pi::RID_PREFIX)
+        });
+    let timestamp_is_end =
+        is_completion_timestamp(raw, local_source, raw.agent.as_str().unwrap_or(""));
     Box::new(RawHistoryRecord {
         identity: raw_record_identity(raw, timestamp_ms),
         route_id: raw.route_id.as_i64(),
@@ -3013,13 +3144,8 @@ fn build_history_record(
         stop: raw.stop.as_str().unwrap_or("").into(),
         turn: raw.turn.as_i64(),
         turn_start_ms: raw.turn_start_ms.as_i64(),
-        local_source: raw.local_source.as_bool().unwrap_or(false)
-            || raw.agy_local.as_bool().unwrap_or(false)
-            || raw.rid.as_str().is_some_and(|rid| {
-                rid.starts_with(crate::agy::RID_PREFIX)
-                    || rid.starts_with(crate::codex::RID_PREFIX)
-                    || rid.starts_with(crate::pi::RID_PREFIX)
-            }),
+        local_source,
+        timestamp_is_end,
     })
 }
 
@@ -5063,5 +5189,197 @@ mod tests {
             pi_afternoon.routes[0].model, "muse-ember-1.1",
             "会话内即使更早的记录晚于较新记录读入，也应以时间戳最新的记录为当前卡片"
         );
+    }
+
+    #[test]
+    fn interleaved_explicit_turns_do_not_fragment_tasks() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let mut ledger = UsageLedger::new(day);
+        let tz = Local::now().format("%:z").to_string();
+        let t0 = DateTime::parse_from_rfc3339(&format!("2026-12-30T08:41:00{tz}"))
+            .unwrap()
+            .timestamp_millis();
+        let ts = |sec: i64| {
+            DateTime::from_timestamp_millis(t0 + sec * 1000)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        };
+        // 同 (session, subagent="") 下，根会话 turn=1 与两条历史脏数据 turn=2（不同 turn_start_ms）在时间上交错。
+        let rows = [
+            json!({"rid":"codex:r1","t":ts(10),"session":"root-1","agent":"ChatGPT","provider":"codex","model":"gpt-6.2-sol","effort":"high","status":200,"in":1000,"out":200,"cache_read":0,"ms":10000,"ttft_ms":2000,"ttft_exact":true,"local_source":true,"turn":1,"turn_start_ms":t0}),
+            json!({"rid":"codex:c1_1","t":ts(18),"session":"root-1","agent":"ChatGPT","provider":"codex","model":"gpt-6.2-sol","effort":"high","status":200,"in":1000,"out":200,"cache_read":0,"ms":8000,"ttft_ms":2000,"ttft_exact":true,"local_source":true,"turn":2,"turn_start_ms":t0 + 10_000}),
+            json!({"rid":"codex:r2","t":ts(22),"session":"root-1","agent":"ChatGPT","provider":"codex","model":"gpt-6.2-sol","effort":"high","status":200,"in":1000,"out":200,"cache_read":0,"ms":10000,"ttft_ms":2000,"ttft_exact":true,"local_source":true,"turn":1,"turn_start_ms":t0}),
+            json!({"rid":"codex:c2_1","t":ts(25),"session":"root-1","agent":"ChatGPT","provider":"codex","model":"gpt-6.2-sol","effort":"high","status":200,"in":1000,"out":200,"cache_read":0,"ms":5000,"ttft_ms":1000,"ttft_exact":true,"local_source":true,"turn":2,"turn_start_ms":t0 + 20_000}),
+            json!({"rid":"codex:c1_2","t":ts(28),"session":"root-1","agent":"ChatGPT","provider":"codex","model":"gpt-6.2-sol","effort":"high","status":200,"in":1000,"out":200,"cache_read":0,"ms":9000,"ttft_ms":2000,"ttft_exact":true,"local_source":true,"turn":2,"turn_start_ms":t0 + 10_000}),
+            json!({"rid":"codex:r3","t":ts(33),"session":"root-1","agent":"ChatGPT","provider":"codex","model":"gpt-6.2-sol","effort":"high","status":200,"in":1000,"out":200,"cache_read":0,"ms":10000,"ttft_ms":2000,"ttft_exact":true,"local_source":true,"turn":1,"turn_start_ms":t0}),
+            json!({"rid":"codex:c2_2","t":ts(34),"session":"root-1","agent":"ChatGPT","provider":"codex","model":"gpt-6.2-sol","effort":"high","status":200,"in":1000,"out":200,"cache_read":0,"ms":8000,"ttft_ms":1000,"ttft_exact":true,"local_source":true,"turn":2,"turn_start_ms":t0 + 20_000}),
+        ];
+        for row in rows {
+            ledger.ingest(row.to_string().as_bytes());
+        }
+        let snap = ledger.snapshot("h", "ready", None);
+        let m = snap
+            .model_usage
+            .iter()
+            .find(|u| u.model == "gpt-6.2-sol")
+            .unwrap();
+        assert_eq!(m.task_count, 3, "交错 turn 不应切碎为 7 条假任务");
+        let mut wall = m.task_durations.clone();
+        wall.sort_unstable();
+        let mut model = m.task_model_durations.clone();
+        model.sort_unstable();
+        // turn=1: [0,33s] wall=33s, model=30s; turn=2(a): [10s,28s] wall=18s, model=17s; turn=2(b): [20s,34s] wall=14s, model=13s
+        assert_eq!(wall, vec![14_000, 18_000, 33_000]);
+        assert_eq!(model, vec![13_000, 17_000, 30_000]);
+    }
+
+    #[test]
+    fn codex_and_pi_completion_timestamps_avoid_false_overlap_while_gateway_and_agy_keep_start_intervals(
+    ) {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let mut ledger = UsageLedger::new(day);
+        let tz = Local::now().format("%:z").to_string();
+        let base = DateTime::parse_from_rfc3339(&format!("2026-12-30T10:00:00{tz}"))
+            .unwrap()
+            .timestamp_millis();
+        let ts = |sec: i64| {
+            DateTime::from_timestamp_millis(base + sec * 1000)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        };
+
+        // 1) Codex 串行两步：[0s, 10s] + 1s工具 + [11s, 14s]，t 为完成时间 10s / 14s
+        for row in [
+            json!({"rid":"codex:c1","t":ts(10),"session":"s-codex","agent":"ChatGPT","provider":"codex","model":"gpt-6.2-sol","effort":"high","status":200,"in":500,"out":100,"cache_read":0,"ms":10000,"ttft_ms":2000,"ttft_exact":true,"local_source":true,"turn":1,"turn_start_ms":base}),
+            json!({"rid":"codex:c2","t":ts(14),"session":"s-codex","agent":"ChatGPT","provider":"codex","model":"gpt-6.2-sol","effort":"high","status":200,"in":500,"out":100,"cache_read":0,"ms":3000,"ttft_ms":1000,"ttft_exact":true,"local_source":true,"turn":1,"turn_start_ms":base}),
+            // 2) Pi 串行两步：[0s, 8s] + 1s工具 + [9s, 12s]，t 为完成时间 8s / 12s
+            json!({"rid":"pi:s-pi:1","t":ts(8),"session":"s-pi","agent":"Pi","provider":"muse","model":"muse-ember-1.1","effort":"high","status":200,"in":500,"out":100,"cache_read":0,"ms":8000,"ttft_ms":1000,"ttft_exact":true,"local_source":true,"stop":"tool_use","turn":1,"turn_start_ms":base}),
+            json!({"rid":"pi:s-pi:2","t":ts(12),"session":"s-pi","agent":"Pi","provider":"muse","model":"muse-ember-1.1","effort":"high","status":200,"in":500,"out":100,"cache_read":0,"ms":3000,"ttft_ms":500,"ttft_exact":true,"local_source":true,"stop":"completed","turn":1,"turn_start_ms":base}),
+            // 3) Gateway（哪怕 agent 叫 Pi）：t 为开始时间 [0s, 5s] + [6s, 10s]
+            json!({"route_id":1,"t":ts(0),"session":"s-gw","agent":"Pi","provider":"anthropic","model":"claude-fable-5-2","effort":"high","status":200,"in":500,"out":100,"cache_read":0,"ms":5000,"ttft_ms":500,"stop":"tool_calls"}),
+            json!({"route_id":2,"t":ts(6),"session":"s-gw","agent":"Pi","provider":"anthropic","model":"claude-fable-5-2","effort":"high","status":200,"in":500,"out":100,"cache_read":0,"ms":4000,"ttft_ms":500,"stop":"stop"}),
+            // 4) AGY：t 为开始时间 [2s, 5s] + [8s, 12s]，turn_start_ms = 0s
+            json!({"rid":"agy:s-agy:1","t":ts(2),"session":"s-agy","agent":"Antigravity Desktop","provider":"antigravity","model":"gemini-4-neon","effort":"high","status":200,"in":500,"out":100,"cache_read":0,"ms":3000,"ttft_ms":500,"ttft_exact":true,"agy_local":true,"turn":1,"turn_start_ms":base}),
+            json!({"rid":"agy:s-agy:2","t":ts(8),"session":"s-agy","agent":"Antigravity Desktop","provider":"antigravity","model":"gemini-4-neon","effort":"high","status":200,"in":500,"out":100,"cache_read":0,"ms":4000,"ttft_ms":500,"ttft_exact":true,"agy_local":true,"turn":1,"turn_start_ms":base}),
+        ] {
+            ledger.ingest(row.to_string().as_bytes());
+        }
+
+        let snap = ledger.snapshot("h", "ready", None);
+
+        let codex = snap
+            .model_usage
+            .iter()
+            .find(|u| u.model == "gpt-6.2-sol")
+            .unwrap();
+        assert_eq!(codex.task_count, 1);
+        assert_eq!(codex.task_durations, vec![14_000]);
+        assert_eq!(codex.task_model_durations, vec![13_000]);
+        assert_eq!(codex.task_model_raw_durations, vec![13_000]);
+
+        let pi = snap
+            .model_usage
+            .iter()
+            .find(|u| u.model == "muse-ember-1.1")
+            .unwrap();
+        assert_eq!(pi.task_count, 1);
+        assert_eq!(pi.task_durations, vec![12_000]);
+        assert_eq!(pi.task_model_durations, vec![11_000]);
+        assert_eq!(pi.task_model_raw_durations, vec![11_000]);
+
+        let gw = snap
+            .model_usage
+            .iter()
+            .find(|u| u.model == "claude-fable-5-2")
+            .unwrap();
+        assert_eq!(gw.task_count, 1);
+        assert_eq!(gw.task_durations, vec![10_000]);
+        assert_eq!(gw.task_model_durations, vec![9_000]);
+        assert_eq!(gw.task_model_raw_durations, vec![9_000]);
+
+        let agy = snap
+            .model_usage
+            .iter()
+            .find(|u| u.model == "gemini-4-neon")
+            .unwrap();
+        assert_eq!(agy.task_count, 1);
+        assert_eq!(agy.task_durations, vec![12_000]);
+        assert_eq!(agy.task_model_durations, vec![7_000]);
+        assert_eq!(agy.task_model_raw_durations, vec![7_000]);
+
+        // 校验 updated_at（finished_timestamp_ms）：Codex/Pi 不再多加一次 ms，Gateway/AGY 仍为 t + ms。
+        let codex_sess = snap.sessions.iter().find(|s| s.id == "s-codex").unwrap();
+        assert_eq!(
+            codex_sess.routes[0].updated_at.as_deref(),
+            Some(ts(14).as_str())
+        );
+        let pi_sess = snap.sessions.iter().find(|s| s.id == "s-pi").unwrap();
+        assert_eq!(
+            pi_sess.routes[0].updated_at.as_deref(),
+            Some(ts(12).as_str())
+        );
+        let gw_sess = snap.sessions.iter().find(|s| s.id == "s-gw").unwrap();
+        assert_eq!(
+            gw_sess.routes[0].updated_at.as_deref(),
+            Some(ts(10).as_str())
+        );
+        let agy_sess = snap.sessions.iter().find(|s| s.id == "s-agy").unwrap();
+        assert_eq!(
+            agy_sess.routes[0].updated_at.as_deref(),
+            Some(ts(12).as_str())
+        );
+    }
+
+    #[test]
+    fn local_inexact_ttft_excluded_from_tps_when_model_has_exact_samples_and_falls_back_otherwise()
+    {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let mut ledger = UsageLedger::new(day);
+        let tz = Local::now().format("%:z").to_string();
+        for row in [
+            // 模型 A：2 条精确 ttft_exact=true（均 50.0 TPS）+ 2 条占位 ttft_ms=0.0 无 ttft_exact（整步 20.0 / 10.0 TPS）
+            json!({"rid":"codex:ex1","t":format!("2026-12-30T11:00:10{tz}"),"session":"s-a","agent":"ChatGPT","provider":"codex","model":"gpt-6.2-sol","effort":"high","status":200,"in":500,"out":200,"cache_read":0,"ms":6000,"ttft_ms":2000,"ttft_exact":true,"local_source":true,"turn":1}),
+            json!({"rid":"codex:ex2","t":format!("2026-12-30T11:00:20{tz}"),"session":"s-a","agent":"ChatGPT","provider":"codex","model":"gpt-6.2-sol","effort":"high","status":200,"in":500,"out":300,"cache_read":0,"ms":8000,"ttft_ms":2000,"ttft_exact":true,"local_source":true,"turn":1}),
+            json!({"rid":"codex:inex1","t":format!("2026-12-30T11:00:25{tz}"),"session":"s-a","agent":"ChatGPT","provider":"codex","model":"gpt-6.2-sol","effort":"high","status":200,"in":500,"out":80,"cache_read":0,"ms":4000,"ttft_ms":0.0,"local_source":true,"turn":1}),
+            json!({"rid":"codex:inex2","t":format!("2026-12-30T11:00:30{tz}"),"session":"s-a2","agent":"ChatGPT","provider":"codex","model":"gpt-6.2-sol","effort":"high","status":200,"in":500,"out":40,"cache_read":0,"ms":4000,"ttft_ms":0.0,"local_source":true,"turn":1}),
+            // 模型 B：完全没有 ttft_exact 样本，允许降级回退到整步 TPS（40.0 TPS）
+            json!({"rid":"agy:s-b:1","t":format!("2026-12-30T11:01:00{tz}"),"session":"s-b","agent":"Antigravity Desktop","provider":"antigravity","model":"legacy-local-model","effort":"high","status":200,"in":500,"out":200,"cache_read":0,"ms":5000,"ttft_ms":0.0,"agy_local":true,"turn":1}),
+        ] {
+            ledger.ingest(row.to_string().as_bytes());
+        }
+
+        let snap = ledger.snapshot("h", "ready", None);
+        let sol_rows: Vec<&ModelUsage> = snap
+            .model_usage
+            .iter()
+            .filter(|u| u.model == "gpt-6.2-sol")
+            .collect();
+        let sol_samples: u64 = sol_rows.iter().map(|u| u.speed_samples).sum();
+        let sol_gen_ms: f64 = sol_rows.iter().map(|u| u.generation_ms).sum();
+        let sol_out: u64 = sol_rows.iter().map(|u| u.output_tokens).sum();
+        let mut sol_tps: Vec<u32> = sol_rows
+            .iter()
+            .flat_map(|u| u.speed_tps_x10.iter().copied())
+            .collect();
+        sol_tps.sort_unstable();
+        assert_eq!(
+            sol_samples, 2,
+            "已有精确样本的模型不应混入无 ttft_exact 的占位记录"
+        );
+        assert_eq!(sol_out, 500);
+        assert!((sol_gen_ms - 10_000.0).abs() < 1e-6);
+        assert_eq!(sol_tps, vec![500, 500]);
+
+        let legacy = snap
+            .model_usage
+            .iter()
+            .find(|u| u.model == "legacy-local-model")
+            .unwrap();
+        assert_eq!(legacy.speed_samples, 1);
+        assert_eq!(legacy.speed_tps_x10, vec![400]);
+
+        // DailyStats 同步过滤：500/10s (sol exact) + 200/5s (legacy fallback) = 700 / 15s
+        assert_eq!(snap.daily.speed_samples, 3);
+        assert!((snap.daily.tokens_per_second.unwrap() - (700.0 * 1000.0 / 15_000.0)).abs() < 1e-6);
     }
 }

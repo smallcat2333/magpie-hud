@@ -22,7 +22,7 @@ const RUNNING_STALE_SECS: i64 = 15 * 60;
 const ACTIVE_SCAN_WINDOW_SECS: i64 = 10 * 60;
 const FULL_SWEEP_INTERVAL_SECS: u64 = 60;
 // 游标结构或采集范围变更时递增，升级时重扫一次，按 rid 去重。
-const CURSOR_CACHE_VERSION: u32 = 6;
+const CURSOR_CACHE_VERSION: u32 = 7;
 
 pub(crate) fn cursor_cache_name() -> String {
     format!("codex-cursors-v{CURSOR_CACHE_VERSION}.json")
@@ -245,6 +245,13 @@ struct RolloutCursor {
     stamp: FileStamp,
     offset: u64,
     pending: Vec<u8>,
+    session_meta_seen: bool,
+    session_created_ms: Option<i64>,
+    replay_end_ordinal: Option<u64>,
+    line_ordinal: u64,
+    replaying_parent: bool,
+    replay_anchor_ms: Option<i64>,
+    replayed_turn_id: Option<String>,
     session_id: String,
     agent: String,
     parent_session_id: Option<String>,
@@ -260,6 +267,7 @@ struct RolloutCursor {
     current_turn_start_ms: Option<i64>,
     step_start_ms: Option<i64>,
     first_output_ms: Option<i64>,
+    first_tool_output_ms: Option<i64>,
     last_total_tokens: Option<(u64, u64, u64)>,
     token_seq: u64,
     active_turn: Option<ActiveTurn>,
@@ -269,6 +277,7 @@ impl RolloutCursor {
     fn start_step(&mut self, start_ms: Option<i64>) {
         self.step_start_ms = start_ms;
         self.first_output_ms = None;
+        self.first_tool_output_ms = None;
     }
 
     fn note_output(&mut self, started_ms: Option<i64>, event_ms: Option<i64>) {
@@ -278,6 +287,17 @@ impl RolloutCursor {
         };
         if start < first && first <= end {
             self.first_output_ms = Some(self.first_output_ms.map_or(first, |ms| ms.min(first)));
+        }
+    }
+
+    fn note_tool_output(&mut self, created_ms: Option<i64>, event_ms: Option<i64>) {
+        let (Some(start), Some(first), Some(end)) = (self.step_start_ms, created_ms, event_ms)
+        else {
+            return;
+        };
+        if start < first && first <= end {
+            self.first_tool_output_ms =
+                Some(self.first_tool_output_ms.map_or(first, |ms| ms.min(first)));
         }
     }
 }
@@ -296,6 +316,20 @@ struct PersistedRolloutCursor {
     modified_nanos: Option<u32>,
     len: u64,
     offset: u64,
+    #[serde(default)]
+    session_meta_seen: bool,
+    #[serde(default)]
+    session_created_ms: Option<i64>,
+    #[serde(default)]
+    replay_end_ordinal: Option<u64>,
+    #[serde(default)]
+    line_ordinal: u64,
+    #[serde(default)]
+    replaying_parent: bool,
+    #[serde(default)]
+    replay_anchor_ms: Option<i64>,
+    #[serde(default)]
+    replayed_turn_id: Option<String>,
     #[serde(default)]
     session_id: String,
     #[serde(default)]
@@ -326,6 +360,8 @@ struct PersistedRolloutCursor {
     step_start_ms: Option<i64>,
     #[serde(default)]
     first_output_ms: Option<i64>,
+    #[serde(default)]
+    first_tool_output_ms: Option<i64>,
     #[serde(default)]
     last_total_tokens: Option<(u64, u64, u64)>,
     #[serde(default)]
@@ -528,6 +564,13 @@ impl CodexCollector {
                     },
                     offset: entry.offset,
                     pending: Vec::new(),
+                    session_meta_seen: entry.session_meta_seen,
+                    session_created_ms: entry.session_created_ms,
+                    replay_end_ordinal: entry.replay_end_ordinal,
+                    line_ordinal: entry.line_ordinal,
+                    replaying_parent: entry.replaying_parent,
+                    replay_anchor_ms: entry.replay_anchor_ms,
+                    replayed_turn_id: entry.replayed_turn_id,
                     session_id: entry.session_id,
                     agent: entry.agent,
                     parent_session_id: entry.parent_session_id,
@@ -543,6 +586,7 @@ impl CodexCollector {
                     current_turn_start_ms: entry.current_turn_start_ms,
                     step_start_ms: entry.step_start_ms,
                     first_output_ms: entry.first_output_ms,
+                    first_tool_output_ms: entry.first_tool_output_ms,
                     last_total_tokens: entry.last_total_tokens,
                     token_seq: entry.token_seq,
                     active_turn: entry.active_turn,
@@ -575,6 +619,13 @@ impl CodexCollector {
                     modified_nanos,
                     len: cursor.stamp.len,
                     offset: safe_offset,
+                    session_meta_seen: cursor.session_meta_seen,
+                    session_created_ms: cursor.session_created_ms,
+                    replay_end_ordinal: cursor.replay_end_ordinal,
+                    line_ordinal: cursor.line_ordinal,
+                    replaying_parent: cursor.replaying_parent,
+                    replay_anchor_ms: cursor.replay_anchor_ms,
+                    replayed_turn_id: cursor.replayed_turn_id.clone(),
                     session_id: cursor.session_id.clone(),
                     agent: cursor.agent.clone(),
                     parent_session_id: cursor.parent_session_id.clone(),
@@ -590,6 +641,7 @@ impl CodexCollector {
                     current_turn_start_ms: cursor.current_turn_start_ms,
                     step_start_ms: cursor.step_start_ms,
                     first_output_ms: cursor.first_output_ms,
+                    first_tool_output_ms: cursor.first_tool_output_ms,
                     last_total_tokens: cursor.last_total_tokens,
                     token_seq: cursor.token_seq,
                     active_turn: cursor.active_turn.clone(),
@@ -858,17 +910,51 @@ impl CodexCollector {
             let ts_str = obj.get("timestamp").and_then(Value::as_str).unwrap_or("");
             let ts_ms = parse_rfc3339_ms(ts_str);
             let payload = obj.get("payload").and_then(Value::as_object);
+            let line_idx = cursor.line_ordinal;
+            cursor.line_ordinal = cursor.line_ordinal.saturating_add(1);
+            let in_ordinal_replay = cursor
+                .replay_end_ordinal
+                .is_some_and(|end| line_idx > 0 && line_idx < end);
+            if cursor.replaying_parent && cursor.replay_end_ordinal.is_some() && !in_ordinal_replay
+            {
+                cursor.replaying_parent = false;
+            }
 
             match kind {
                 "session_meta" => {
                     if let Some(p) = payload {
-                        if let Some(id) = p
+                        let incoming_id = p
                             .get("id")
                             .and_then(Value::as_str)
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
+                            .filter(|s| !s.is_empty());
+                        if cursor.session_meta_seen {
+                            // 分叉子代理 rollout 会在第 2 行回放父线程 session_meta，严禁覆盖子线程身份。
+                            if incoming_id.is_some_and(|id| {
+                                !cursor.session_id.is_empty() && id != cursor.session_id
+                            }) || (cursor.parent_session_id.is_some()
+                                && incoming_id != Some(cursor.session_id.as_str()))
+                            {
+                                cursor.replaying_parent = true;
+                                cursor.replay_anchor_ms = ts_ms;
+                            }
+                            continue;
+                        }
+                        cursor.session_meta_seen = true;
+                        cursor.session_created_ms = p
+                            .get("timestamp")
+                            .and_then(Value::as_str)
+                            .and_then(parse_rfc3339_ms)
+                            .or(ts_ms);
+                        cursor.replay_end_ordinal = p
+                            .get("subagent_history_start_ordinal")
+                            .and_then(Value::as_u64);
+                        if let Some(id) = incoming_id {
                             cursor.session_id = id.to_owned();
+                        } else if cursor.session_id.is_empty() {
+                            if let Some(id) = fallback_id.as_deref() {
+                                cursor.session_id = id.to_owned();
+                            }
                         }
                         let originator = p.get("originator").and_then(Value::as_str).unwrap_or("");
                         let source_val = p.get("source");
@@ -906,23 +992,36 @@ impl CodexCollector {
                 }
                 "turn_context" => {
                     if let Some(p) = payload {
-                        if let Some(model) = p
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            cursor.current_model = model.to_owned();
-                        }
-                        if let Some(effort) = extract_effort(p) {
-                            cursor.current_effort = effort;
-                        }
                         let turn_id = p
                             .get("turn_id")
                             .and_then(Value::as_str)
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned);
+                        let is_replay = in_ordinal_replay
+                            || cursor.replaying_parent
+                            || (turn_id.is_some() && turn_id == cursor.replayed_turn_id);
+                        if let Some(model) = p
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !is_replay || cursor.current_model.is_empty() {
+                                cursor.current_model = model.to_owned();
+                            }
+                        }
+                        if let Some(effort) = extract_effort(p) {
+                            if !is_replay || cursor.current_effort.is_empty() {
+                                cursor.current_effort = effort;
+                            }
+                        }
+                        if is_replay {
+                            if turn_id.is_some() && cursor.replayed_turn_id.is_none() {
+                                cursor.replayed_turn_id = turn_id;
+                            }
+                            continue;
+                        }
                         if cursor.current_turn == 0
                             || (turn_id.is_some() && turn_id != cursor.current_turn_id)
                         {
@@ -934,6 +1033,9 @@ impl CodexCollector {
                     }
                 }
                 "response_item" => {
+                    if in_ordinal_replay || cursor.replaying_parent {
+                        continue;
+                    }
                     if let Some(p) = payload {
                         let item_type = p.get("type").and_then(Value::as_str).unwrap_or("");
                         if matches!(
@@ -944,6 +1046,30 @@ impl CodexCollector {
                                 | "mcp_tool_call_output"
                         ) {
                             cursor.start_step(ts_ms);
+                        } else if matches!(
+                            item_type,
+                            "custom_tool_call"
+                                | "function_call"
+                                | "local_shell_call"
+                                | "mcp_tool_call"
+                        ) {
+                            if let Some(meta) = p
+                                .get("internal_chat_message_metadata_passthrough")
+                                .and_then(Value::as_object)
+                            {
+                                let turn = meta.get("turn_id").and_then(Value::as_str);
+                                if turn
+                                    .zip(cursor.current_turn_id.as_deref())
+                                    .is_none_or(|(a, b)| a == b)
+                                {
+                                    let created_ms = meta
+                                        .get("create_time")
+                                        .and_then(Value::as_f64)
+                                        .filter(|s| s.is_finite() && *s > 0.0)
+                                        .map(|s| (s * 1000.0).round() as i64);
+                                    cursor.note_tool_output(created_ms, ts_ms);
+                                }
+                            }
                         }
                         if let Some(ms) = ts_ms {
                             touch_active_turn(&mut cursor.active_turn, ms, ts_str);
@@ -955,14 +1081,21 @@ impl CodexCollector {
                         continue;
                     }
                     if let Some(p) = payload {
+                        let record_thread_id = p
+                            .get("thread_id")
+                            .or_else(|| p.get("session_id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if cursor.session_meta_seen
+                            && !cursor.session_id.is_empty()
+                            && record_thread_id.is_some_and(|id| id != cursor.session_id)
+                        {
+                            continue;
+                        }
+                        cursor.replaying_parent = false;
                         if cursor.session_id.is_empty() {
-                            if let Some(id) = p
-                                .get("thread_id")
-                                .or_else(|| p.get("session_id"))
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
+                            if let Some(id) = record_thread_id {
                                 cursor.session_id = id.to_owned();
                             } else if let Some(id) = fallback_id.as_deref() {
                                 cursor.session_id = id.to_owned();
@@ -1036,18 +1169,52 @@ impl CodexCollector {
                         continue;
                     };
                     match ev_type {
+                        "thread_settings_applied" => {
+                            if cursor.replaying_parent && cursor.replay_end_ordinal.is_none() {
+                                cursor.replaying_parent = false;
+                            }
+                        }
                         "task_started" => {
-                            let started_ms = ts_ms.or_else(|| {
-                                p.get("started_at")
-                                    .and_then(Value::as_i64)
-                                    .map(|s| s * 1000)
-                            });
+                            let payload_started_ms = p
+                                .get("started_at")
+                                .and_then(Value::as_i64)
+                                .map(|s| s * 1000);
                             let turn_id = p
                                 .get("turn_id")
                                 .and_then(Value::as_str)
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_owned);
+                            let started_before_thread = payload_started_ms
+                                .zip(cursor.session_created_ms)
+                                .is_some_and(|(s, c)| s + 1000 < c);
+                            let is_root_turn_in_subagent = cursor.parent_session_id.is_some()
+                                && p.get("turn_attribution")
+                                    .and_then(|v| v.get("parent_turn_id"))
+                                    .is_some_and(Value::is_null)
+                                && turn_id.is_some()
+                                && turn_id.as_deref()
+                                    == p.get("root_turn_id").and_then(Value::as_str);
+                            let replay_without_ordinal = cursor.replaying_parent
+                                && cursor.replay_end_ordinal.is_none()
+                                && !payload_started_ms
+                                    .zip(cursor.session_created_ms)
+                                    .is_some_and(|(s, c)| s + 1000 >= c)
+                                && !ts_ms
+                                    .zip(cursor.replay_anchor_ms)
+                                    .is_some_and(|(t, a)| t - a >= 100);
+                            if in_ordinal_replay
+                                || started_before_thread
+                                || is_root_turn_in_subagent
+                                || replay_without_ordinal
+                            {
+                                if turn_id.is_some() {
+                                    cursor.replayed_turn_id = turn_id;
+                                }
+                                continue;
+                            }
+                            cursor.replaying_parent = false;
+                            let started_ms = ts_ms.or(payload_started_ms);
                             cursor.current_turn += 1;
                             cursor.current_turn_id = turn_id.clone();
                             cursor.current_turn_start_ms = started_ms;
@@ -1068,10 +1235,19 @@ impl CodexCollector {
                             }
                         }
                         "task_complete" | "turn_aborted" => {
+                            if in_ordinal_replay || cursor.replaying_parent {
+                                if cursor.replay_end_ordinal.is_none() {
+                                    cursor.replaying_parent = false;
+                                }
+                                continue;
+                            }
                             cursor.active_turn = None;
                             cursor.start_step(None);
                         }
                         "item_completed" => {
+                            if in_ordinal_replay || cursor.replaying_parent {
+                                continue;
+                            }
                             let item_type = p
                                 .get("item")
                                 .and_then(|v| v.get("type"))
@@ -1099,9 +1275,10 @@ impl CodexCollector {
                             }
                         }
                         "token_count" => {
-                            if cursor.skip_gateway {
+                            if in_ordinal_replay || cursor.skip_gateway {
                                 continue;
                             }
+                            cursor.replaying_parent = false;
                             // 额度也会随空 info 或已计入账本的重复 token_count 到达。
                             if let Some(ms) = ts_ms.filter(|_| cursor.openai_direct) {
                                 if let Some(reading) = p
@@ -1142,6 +1319,7 @@ impl CodexCollector {
                                         input_total: tot.input_total.saturating_sub(pi),
                                         cached_input: tot.cached_input.saturating_sub(pc),
                                         output: tot.output.saturating_sub(po),
+                                        reasoning_output: 0,
                                     },
                                     None => tot,
                                 });
@@ -1176,8 +1354,10 @@ impl CodexCollector {
                             }
                         }
                         _ => {
-                            if let Some(ms) = ts_ms {
-                                touch_active_turn(&mut cursor.active_turn, ms, ts_str);
+                            if !in_ordinal_replay && !cursor.replaying_parent {
+                                if let Some(ms) = ts_ms {
+                                    touch_active_turn(&mut cursor.active_turn, ms, ts_str);
+                                }
                             }
                         }
                     }
@@ -1194,6 +1374,7 @@ struct UsageCounts {
     input_total: u64,
     cached_input: u64,
     output: u64,
+    reasoning_output: u64,
 }
 
 fn parse_usage_counts(value: &Value) -> Option<UsageCounts> {
@@ -1207,10 +1388,15 @@ fn parse_usage_counts(value: &Value) -> Option<UsageCounts> {
         .get("output_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let reasoning_output = obj
+        .get("reasoning_output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     Some(UsageCounts {
         input_total,
         cached_input,
         output,
+        reasoning_output,
     })
 }
 
@@ -1290,8 +1476,13 @@ fn emit_usage_record(
     let duration_ms = ts_ms
         .zip(cursor.step_start_ms)
         .and_then(|(end, start)| compute_step_duration(start, end, usage.output));
+    let first_output_ms = cursor.first_output_ms.or_else(|| {
+        (usage.reasoning_output == 0)
+            .then_some(cursor.first_tool_output_ms)
+            .flatten()
+    });
     let ttft_ms = duration_ms.and_then(|duration| {
-        let delay = (cursor.first_output_ms? - cursor.step_start_ms?) as f64;
+        let delay = (first_output_ms? - cursor.step_start_ms?) as f64;
         (usage.output > 0 && delay > 0.0 && delay < duration).then_some(delay)
     });
     if let Some(needs_backfill) = seen.get_mut(&rid) {
@@ -1742,7 +1933,7 @@ mod tests {
         let snap = stats.snapshot("local", "ready", None);
         assert_eq!(snap.daily.ttft_samples, 2);
         assert_eq!(snap.model_usage[0].ttft_ms_samples, [1000, 500]);
-        assert_eq!(snap.model_usage[0].speed_tps_x10, [600, 600, 600]);
+        assert_eq!(snap.model_usage[0].speed_tps_x10, [600, 600]);
 
         // 模拟旧游标与占位值，保留已有真实值和无关字段。
         let mut old_cache: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
@@ -2205,5 +2396,377 @@ mod tests {
         assert_eq!(quota.windows[1].used, Some(28.0));
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn forked_subagent_ignores_replayed_parent_session_meta_and_turns() {
+        let dir = temp_dir("forked_subagent");
+        let sessions_dir = dir.join("sessions").join("2026").join("12").join("30");
+        fs::create_dir_all(&sessions_dir).unwrap();
+
+        // 1) 带 subagent_history_start_ordinal + started_at 的真实分叉子代理格式
+        let sub_with_ordinal = sessions_dir.join("rollout-2026-12-30T08-42-04-child-fork-1.jsonl");
+        let child1_start_ms = parse_rfc3339_ms("2026-12-30T00:42:05.069Z").unwrap();
+        let parent_started_sec = parse_rfc3339_ms("2026-12-30T00:41:14.000Z").unwrap() / 1000;
+        let child1_started_sec = child1_start_ms / 1000;
+        let lines_1 = [
+            json!({
+                "timestamp": "2026-12-30T00:42:04.953Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": "child-fork-1",
+                    "timestamp": "2026-12-30T00:42:04.951Z",
+                    "originator": "codex_cli_rs",
+                    "source": {
+                        "subagent": {
+                            "thread_spawn": {
+                                "parent_thread_id": "parent-root-1",
+                                "depth": 1,
+                                "agent_nickname": "Meitner"
+                            }
+                        }
+                    },
+                    "model_provider": "openai",
+                    "subagent_history_start_ordinal": 5
+                }
+            }),
+            // 第 2 行回放父线程 session_meta（id = parent-root-1, source = "vscode"）
+            json!({
+                "timestamp": "2026-12-30T00:42:04.953Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": "parent-root-1",
+                    "timestamp": "2026-12-30T00:41:11.614Z",
+                    "originator": "Codex Desktop",
+                    "source": "vscode",
+                    "model_provider": "openai"
+                }
+            }),
+            // 回放父线程历史 task_started / turn_context / turn_aborted
+            json!({
+                "timestamp": "2026-12-30T00:42:04.954Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_started",
+                    "turn_id": "parent-turn-1",
+                    "root_turn_id": "parent-turn-1",
+                    "started_at": parent_started_sec
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-30T00:42:04.955Z",
+                "type": "turn_context",
+                "payload": {
+                    "turn_id": "parent-turn-1",
+                    "model": "gpt-6.2-sol",
+                    "effort": "high"
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-30T00:42:04.956Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "turn_aborted",
+                    "turn_id": "parent-turn-1",
+                    "started_at": parent_started_sec
+                }
+            }),
+            // 子代理真正的第一轮
+            json!({
+                "timestamp": "2026-12-30T00:42:05.069Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_started",
+                    "turn_id": "child-turn-1",
+                    "root_turn_id": "parent-turn-1",
+                    "started_at": child1_started_sec
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-30T00:42:06.000Z",
+                "type": "turn_context",
+                "payload": {
+                    "turn_id": "child-turn-1",
+                    "model": "gpt-6.2-sol",
+                    "effort": "high"
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-30T00:42:15.069Z",
+                "type": "token_usage_record",
+                "payload": {
+                    "thread_id": "child-fork-1",
+                    "turn_id": "child-turn-1",
+                    "response_id": "resp_fork_1",
+                    "model": "gpt-6.2-sol",
+                    "usage": { "input_tokens": 2000, "cached_input_tokens": 1000, "output_tokens": 120 }
+                }
+            }),
+        ];
+        fs::write(
+            &sub_with_ordinal,
+            lines_1
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        // 2) 不带 subagent_history_start_ordinal 的兼容格式
+        let sub_no_ordinal = sessions_dir.join("rollout-2026-12-30T08-42-10-child-fork-2.jsonl");
+        let child2_start_ms = parse_rfc3339_ms("2026-12-30T00:42:11.000Z").unwrap();
+        let lines_2 = [
+            json!({
+                "timestamp": "2026-12-30T00:42:10.000Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": "child-fork-2",
+                    "originator": "Codex Desktop",
+                    "source": {
+                        "subagent": {
+                            "thread_spawn": {
+                                "parent_thread_id": "parent-root-1",
+                                "depth": 1,
+                                "agent_nickname": "Noether"
+                            }
+                        }
+                    },
+                    "model_provider": "openai"
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-30T00:42:10.001Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": "parent-root-1",
+                    "originator": "codex_cli_rs",
+                    "source": "cli",
+                    "model_provider": "openai"
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-30T00:42:10.002Z",
+                "type": "event_msg",
+                "payload": { "type": "task_started", "turn_id": "parent-turn-1" }
+            }),
+            json!({
+                "timestamp": "2026-12-30T00:42:10.003Z",
+                "type": "turn_context",
+                "payload": { "turn_id": "parent-turn-1", "model": "gpt-6.2-sol", "effort": "high" }
+            }),
+            json!({
+                "timestamp": "2026-12-30T00:42:10.004Z",
+                "type": "event_msg",
+                "payload": { "type": "turn_aborted", "turn_id": "parent-turn-1" }
+            }),
+            json!({
+                "timestamp": "2026-12-30T00:42:11.000Z",
+                "type": "event_msg",
+                "payload": { "type": "task_started", "turn_id": "child-turn-2" }
+            }),
+            json!({
+                "timestamp": "2026-12-30T00:42:16.000Z",
+                "type": "token_usage_record",
+                "payload": {
+                    "thread_id": "child-fork-2",
+                    "turn_id": "child-turn-2",
+                    "response_id": "resp_fork_2",
+                    "model": "gpt-6.2-sol",
+                    "usage": { "input_tokens": 1500, "cached_input_tokens": 500, "output_tokens": 80 }
+                }
+            }),
+        ];
+        fs::write(
+            &sub_no_ordinal,
+            lines_2
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let ledger_path = dir.join("codex-usage.jsonl");
+        let mut collector = CodexCollector::new(
+            CodexConfig {
+                enabled: true,
+                home_dir: Some(dir.clone()),
+            },
+            ledger_path.clone(),
+        );
+        let update = collector.poll_at(
+            DateTime::parse_from_rfc3339("2026-12-30T00:43:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        );
+        assert!(update.ledger_updated);
+        assert_eq!(
+            update.child_labels.get("child-fork-1").map(String::as_str),
+            Some("Meitner")
+        );
+        assert_eq!(
+            update.child_labels.get("child-fork-2").map(String::as_str),
+            Some("Noether")
+        );
+
+        let rows: Vec<Value> = fs::read_to_string(&ledger_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+
+        let r1 = rows
+            .iter()
+            .find(|r| r["rid"] == "codex:resp_fork_1")
+            .unwrap();
+        assert_eq!(r1["session"], "parent-root-1");
+        assert_eq!(r1["subagent"], "child-fork-1");
+        assert_eq!(r1["agent"], AGENT_CLI);
+        assert_eq!(r1["turn"], 1);
+        assert_eq!(r1["turn_start_ms"], child1_start_ms);
+
+        let r2 = rows
+            .iter()
+            .find(|r| r["rid"] == "codex:resp_fork_2")
+            .unwrap();
+        assert_eq!(r2["session"], "parent-root-1");
+        assert_eq!(r2["subagent"], "child-fork-2");
+        assert_eq!(r2["agent"], AGENT_DESKTOP);
+        assert_eq!(r2["turn"], 1);
+        assert_eq!(r2["turn_start_ms"], child2_start_ms);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn extracts_ttft_exact_from_pure_tool_call_create_time_and_skips_hidden_reasoning() {
+        let dir = temp_dir("tool_call_ttft");
+        let sessions = dir.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join("rollout-tool-ttft.jsonl");
+        let ledger = dir.join("usage.jsonl");
+        let cache = dir.join("cursor.json");
+        let collector = || {
+            CodexCollector::new(
+                CodexConfig {
+                    enabled: true,
+                    home_dir: Some(dir.clone()),
+                },
+                ledger.clone(),
+            )
+            .with_cursor_cache(cache.clone())
+        };
+        let t0 = parse_rfc3339_ms("2026-12-30T07:44:00Z").unwrap();
+        let event = |offset: i64, kind: &str, payload: Value| {
+            json!({"timestamp": format_utc_ms(t0 + offset), "type": kind, "payload": payload})
+                .to_string()
+        };
+        let tool_call = |offset: i64, kind: &str, create_offset: i64| {
+            event(
+                offset,
+                "response_item",
+                json!({
+                    "type": kind,
+                    "internal_chat_message_metadata_passthrough": {
+                        "turn_id": "t1",
+                        "create_time": (t0 + create_offset) as f64 / 1000.0
+                    }
+                }),
+            )
+        };
+        let usage = |id: &str, offset: i64, out: u64, reasoning: u64| {
+            event(
+                offset,
+                "token_usage_record",
+                json!({
+                    "turn_id": "t1",
+                    "response_id": id,
+                    "model": "gpt-6.2-sol",
+                    "usage": {
+                        "input_tokens": 1000,
+                        "output_tokens": out,
+                        "reasoning_output_tokens": reasoning
+                    }
+                }),
+            )
+        };
+
+        append_lines(
+            &rollout,
+            &[
+                event(
+                    0,
+                    "session_meta",
+                    json!({"id": "s-tool", "originator": "Codex Desktop"}),
+                ),
+                event(
+                    0,
+                    "event_msg",
+                    json!({"type": "task_started", "turn_id": "t1"}),
+                ),
+                // 1) 纯 custom_tool_call（reasoning=0）：应通过 create_time 写入精确 ttft_exact=true
+                tool_call(4500, "custom_tool_call", 2000),
+                usage("step1", 4500, 125, 0),
+                // 2) 纯 function_call（reasoning=0）：同样写入精确 ttft_exact=true
+                event(
+                    5000,
+                    "response_item",
+                    json!({"type": "custom_tool_call_output"}),
+                ),
+                tool_call(9000, "function_call", 7000),
+                usage("step2", 9000, 100, 0),
+                // 3) 带隐藏 reasoning_output_tokens>0 且无 Reasoning item_completed：不得误把 tool create_time 当首响
+                event(
+                    10000,
+                    "response_item",
+                    json!({"type": "function_call_output"}),
+                ),
+                tool_call(15000, "custom_tool_call", 14000),
+                usage("step3", 15000, 150, 80),
+                // 4) 既有 Reasoning item_completed 又有 custom_tool_call：优先使用 Reasoning.started_at_ms
+                event(
+                    16000,
+                    "response_item",
+                    json!({"type": "custom_tool_call_output"}),
+                ),
+                event(
+                    19000,
+                    "event_msg",
+                    json!({
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {"type": "Reasoning"},
+                        "started_at_ms": t0 + 17500,
+                        "completed_at_ms": t0 + 19000
+                    }),
+                ),
+                tool_call(21000, "custom_tool_call", 19500),
+                usage("step4", 21000, 175, 50),
+            ],
+        )
+        .unwrap();
+
+        assert!(collector().poll().ledger_updated);
+        let rows: Vec<Value> = fs::read_to_string(&ledger)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 4);
+
+        assert_eq!(rows[0]["ttft_ms"], 2000.0);
+        assert_eq!(rows[0]["ttft_exact"], true);
+        assert_eq!(rows[1]["ttft_ms"], 2000.0);
+        assert_eq!(rows[1]["ttft_exact"], true);
+        assert_eq!(rows[2]["ttft_ms"], 0.0);
+        assert!(rows[2].get("ttft_exact").is_none());
+        assert_eq!(rows[3]["ttft_ms"], 1500.0);
+        assert_eq!(rows[3]["ttft_exact"], true);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
