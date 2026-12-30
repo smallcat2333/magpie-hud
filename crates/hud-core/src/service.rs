@@ -2178,14 +2178,54 @@ mod tests {
 
     #[test]
     fn transient_live_faults_are_debounced_while_startup_refusal_reports_immediately() {
-        assert!(should_report_live_fault(false, 1, "连接被拒绝", CONCURRENCY_FAULT_THRESHOLD));
-        assert!(should_report_live_fault(false, 1, "实时路由地址必须是本机回环 HTTP 地址和端口", TRACE_FAULT_THRESHOLD));
-        assert!(!should_report_live_fault(false, 1, "连接超时", CONCURRENCY_FAULT_THRESHOLD));
-        assert!(!should_report_live_fault(true, 1, "连接超时", CONCURRENCY_FAULT_THRESHOLD));
-        assert!(!should_report_live_fault(true, 2, "连接中断", CONCURRENCY_FAULT_THRESHOLD));
-        assert!(should_report_live_fault(true, 3, "连接超时", CONCURRENCY_FAULT_THRESHOLD));
-        assert!(!should_report_live_fault(true, 1, "连接超时", TRACE_FAULT_THRESHOLD));
-        assert!(should_report_live_fault(true, 2, "连接超时", TRACE_FAULT_THRESHOLD));
+        assert!(should_report_live_fault(
+            false,
+            1,
+            "连接被拒绝",
+            CONCURRENCY_FAULT_THRESHOLD
+        ));
+        assert!(should_report_live_fault(
+            false,
+            1,
+            "实时路由地址必须是本机回环 HTTP 地址和端口",
+            TRACE_FAULT_THRESHOLD
+        ));
+        assert!(!should_report_live_fault(
+            false,
+            1,
+            "连接超时",
+            CONCURRENCY_FAULT_THRESHOLD
+        ));
+        assert!(!should_report_live_fault(
+            true,
+            1,
+            "连接超时",
+            CONCURRENCY_FAULT_THRESHOLD
+        ));
+        assert!(!should_report_live_fault(
+            true,
+            2,
+            "连接中断",
+            CONCURRENCY_FAULT_THRESHOLD
+        ));
+        assert!(should_report_live_fault(
+            true,
+            3,
+            "连接超时",
+            CONCURRENCY_FAULT_THRESHOLD
+        ));
+        assert!(!should_report_live_fault(
+            true,
+            1,
+            "连接超时",
+            TRACE_FAULT_THRESHOLD
+        ));
+        assert!(should_report_live_fault(
+            true,
+            2,
+            "连接超时",
+            TRACE_FAULT_THRESHOLD
+        ));
     }
 
     #[cfg(feature = "agy-sqlite")]

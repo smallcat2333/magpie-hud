@@ -488,14 +488,14 @@ fn sha256_prefix10(input: &str) -> String {
     ];
     let bytes = input.as_bytes();
     let bit_len = (bytes.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(((bytes.len() + 9 + 63) / 64) * 64);
+    let mut msg = Vec::with_capacity((bytes.len() + 9).div_ceil(64) * 64);
     msg.extend_from_slice(bytes);
     msg.push(0x80);
     while msg.len() % 64 != 56 {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -770,7 +770,8 @@ impl PiCollector {
         }
 
         let backfill = batch.backfill(&self.ledger_path);
-        let appended = !batch.lines.is_empty() && append_lines(&self.ledger_path, &batch.lines).is_ok();
+        let appended =
+            !batch.lines.is_empty() && append_lines(&self.ledger_path, &batch.lines).is_ok();
         let ledger_updated = appended || matches!(backfill, Ok(true));
         if backfill.is_err() || (!batch.lines.is_empty() && !appended) {
             // 写入或回填失败后从上次成功保存的位置重试，不能让新游标跳过未落盘的记录。
@@ -2154,7 +2155,12 @@ mod tests {
         ];
         fs::write(
             &sess_file,
-            lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n",
+            lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
         )
         .unwrap();
 
@@ -2223,7 +2229,12 @@ mod tests {
         ];
         fs::write(
             &sess_file,
-            lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n",
+            lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
         )
         .unwrap();
 
@@ -2271,13 +2282,16 @@ mod tests {
             json!({"type":"custom","id":"c_backfill","customType":"flow_ttft","timestamp":"2026-12-28T06:00:41.000Z","data":{"responseId":"resp-bf","msgTimestamp":1798437625000i64,"ttftMs":1500,"durationMs":5000}})
         )
         .unwrap();
-        let mut collector2 = PiCollector::new(cfg, ledger.clone(), "127.0.0.1:3425".into())
-            .with_cursor_cache(cache);
+        let mut collector2 =
+            PiCollector::new(cfg, ledger.clone(), "127.0.0.1:3425".into()).with_cursor_cache(cache);
         let now2 = DateTime::parse_from_rfc3339("2026-12-28T06:00:45Z")
             .unwrap()
             .with_timezone(&Utc);
         let u2 = collector2.poll_at(now2);
-        assert!(u2.ledger_updated, "滞后 flow_ttft 原子回填应标记 ledger_updated");
+        assert!(
+            u2.ledger_updated,
+            "滞后 flow_ttft 原子回填应标记 ledger_updated"
+        );
 
         let rows_after = read_rows();
         assert_eq!(rows_after.len(), 5);

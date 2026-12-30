@@ -325,9 +325,7 @@ mod tests {
         std::fs::write(&pi_path, format!("{pi_row}\n")).unwrap();
 
         let mut reader = LogReader::new(today);
-        let snap = reader
-            .update_with_extras(&gw_path, &extras, "h", None)
-            .base;
+        let snap = reader.update_with_extras(&gw_path, &extras, "h", None).base;
         let ids: Vec<&str> = snap.sessions.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["agy-2145", "gw-2140", "pi-1400"]);
 
@@ -338,9 +336,7 @@ mod tests {
         agy_backfilled["ttft_exact"] = json!(true);
         std::fs::write(&agy_path, format!("{agy_backfilled}\n")).unwrap();
 
-        let reloaded = reader
-            .update_with_extras(&gw_path, &extras, "h", None)
-            .base;
+        let reloaded = reader.update_with_extras(&gw_path, &extras, "h", None).base;
         let reloaded_ids: Vec<&str> = reloaded.sessions.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(reloaded_ids, vec!["agy-2145", "gw-2140", "pi-1400"]);
 

@@ -290,7 +290,7 @@ fn iqr_summary_u32(
         }
     }
     let mean = sum / count as f64;
-    let paired_mean = (paired_count > 0).then(|| paired_sum / paired_count as f64);
+    let paired_mean = (paired_count > 0).then_some(paired_sum / paired_count as f64);
     Some((mean, paired_mean))
 }
 

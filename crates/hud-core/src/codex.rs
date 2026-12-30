@@ -194,16 +194,16 @@ pub(crate) fn cached_quota(dir: &Path) -> Option<Quota> {
         "codex-cursors-v5.json".into(),
         "codex-cursors-v1.json".into(),
     ]
-        .into_iter()
-        .find_map(|name| {
-            let cache: Cache = serde_json::from_slice(&fs::read(dir.join(name)).ok()?).ok()?;
-            cache
-                .cursors
-                .into_values()
-                .filter_map(|entry| entry.quota)
-                .max_by_key(|q| q.timestamp_ms)?
-                .current(Utc::now())
-        })
+    .into_iter()
+    .find_map(|name| {
+        let cache: Cache = serde_json::from_slice(&fs::read(dir.join(name)).ok()?).ok()?;
+        cache
+            .cursors
+            .into_values()
+            .filter_map(|entry| entry.quota)
+            .max_by_key(|q| q.timestamp_ms)?
+            .current(Utc::now())
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

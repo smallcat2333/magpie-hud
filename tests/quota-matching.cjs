@@ -161,7 +161,7 @@ const gatewayCodexQuota = {
   assert.equal(entries[0].quota, localCodexQuota);
   assert.equal(entries[0].card.account, 'ChatGPT');
   assert.deepEqual([...entries[0].models], ['gpt-6.3-astra']);
-  assert.equal(entries[0].key, JSON.stringify(['codex', 'ChatGPT']));
+  assert.equal(entries[0].key, JSON.stringify(['codex', 'ChatGPT', '']));
 }
 
 // 2) Codex CLI + ChatGPT Desktop + Codex VS Code merge into one local quota entry with all models.

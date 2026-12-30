@@ -714,7 +714,7 @@ impl UsageLedger {
                     .as_finite_f64()
                     .zip(raw.cache_read.as_finite_f64())
                     .and_then(|(input, cache)| {
-                        (input + cache > 0.0).then(|| cache / (input + cache) * 100.0)
+                        (input + cache > 0.0).then_some(cache / (input + cache) * 100.0)
                     })
             },
             generation_ms: generation,
@@ -856,7 +856,10 @@ impl UsageLedger {
                         .copied()
                         .filter(|item| item.subagent.is_empty())
                         .collect();
-                    routes.push((record.recency_key(), card_for(record, current, &history_refs)));
+                    routes.push((
+                        record.recency_key(),
+                        card_for(record, current, &history_refs),
+                    ));
                 }
             }
             routes.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -875,8 +878,9 @@ impl UsageLedger {
                 .into_iter()
                 .map(|(_, card)| card)
                 .collect();
-            let mut quota_by_account: HashMap<(String, String, Option<String>), ((i64, u64), RouteCard)> =
-                HashMap::new();
+            type QuotaAccountKey = (String, String, Option<String>);
+            type QuotaAccountEntry = ((i64, u64), RouteCard);
+            let mut quota_by_account: HashMap<QuotaAccountKey, QuotaAccountEntry> = HashMap::new();
             for record in &records {
                 let key = (
                     record.provider.to_ascii_lowercase(),
@@ -900,10 +904,7 @@ impl UsageLedger {
                     .copied()
                     .filter(|item| item.subagent.is_empty() == record.subagent.is_empty())
                     .collect();
-                quota_by_account.insert(
-                    key,
-                    (recency, card_for(record, false, &history_refs)),
-                );
+                quota_by_account.insert(key, (recency, card_for(record, false, &history_refs)));
             }
             let mut quota_routes: Vec<_> = quota_by_account.into_values().collect();
             quota_routes.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -2243,7 +2244,7 @@ fn iqr_stats_u32(
         }
     }
     let mean = sum / count as f64;
-    let paired_mean = (paired_count > 0).then(|| paired_sum / paired_count as f64);
+    let paired_mean = (paired_count > 0).then_some(paired_sum / paired_count as f64);
     Some((mean, paired_mean))
 }
 

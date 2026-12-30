@@ -340,10 +340,10 @@ impl Acc {
             None
         };
         let speed =
-            (self.generation > 0.0).then(|| self.speed_output as f64 * 1000.0 / self.generation);
+            (self.generation > 0.0).then_some(self.speed_output as f64 * 1000.0 / self.generation);
         let denom = self.input.saturating_add(self.cache_read);
-        let cache = (denom > 0).then(|| 100.0 * self.cache_read as f64 / denom as f64);
-        let average = (self.priced > 0).then(|| self.cost / self.priced as f64);
+        let cache = (denom > 0).then_some(100.0 * self.cache_read as f64 / denom as f64);
+        let average = (self.priced > 0).then_some(self.cost / self.priced as f64);
         Stats {
             calls: self.calls,
             tokens: self.tokens,
@@ -1464,12 +1464,12 @@ fn request_metric(ds: &Dataset, idx: u32, row: &UsageDetailRow, metric: &str) ->
         ),
         "cache" => {
             let denom = row.input.saturating_add(row.cache_read);
-            Value::Maybe((denom > 0).then(|| 100.0 * row.cache_read as f64 / denom as f64))
+            Value::Maybe((denom > 0).then_some(100.0 * row.cache_read as f64 / denom as f64))
         }
         "cost" => Value::Maybe(singleton_cost(ds, idx).map(|(cost, _)| cost)),
         "average" => Value::Maybe(
             singleton_cost(ds, idx)
-                .and_then(|(cost, priced)| (priced > 0).then(|| cost / priced as f64)),
+                .and_then(|(cost, priced)| (priced > 0).then_some(cost / priced as f64)),
         ),
         _ => Value::Num(row.tokens),
     }

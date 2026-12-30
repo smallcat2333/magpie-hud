@@ -23,7 +23,11 @@ pub fn get(raw_path: &str) -> Option<Asset> {
     } else {
         trimmed
     };
-    if rel.contains('\\') || rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+    if rel.contains('\\')
+        || rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
         return None;
     }
     let file = UiAssets::get(rel)?;

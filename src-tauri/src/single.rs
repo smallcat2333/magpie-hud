@@ -178,10 +178,8 @@ mod unix_impl {
         {
             Ok(f) => f,
             Err(_) => {
-                let fallback_path = PathBuf::from("/tmp").join(format!(
-                    "magpie-hud-{}-fallback.lock",
-                    current_uid()
-                ));
+                let fallback_path = PathBuf::from("/tmp")
+                    .join(format!("magpie-hud-{}-fallback.lock", current_uid()));
                 match OpenOptions::new()
                     .create(true)
                     .read(true)
@@ -301,10 +299,8 @@ mod unix_impl {
         use std::sync::atomic::AtomicUsize;
 
         fn test_dir(name: &str) -> PathBuf {
-            let dir = std::env::temp_dir().join(format!(
-                "magpie-hud-single-{}-{name}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("magpie-hud-single-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             dir
@@ -422,7 +418,11 @@ mod unix_impl {
             for h in handles {
                 h.join().unwrap();
             }
-            assert_eq!(primaries.load(Ordering::Acquire), 1, "并发启动仅应有唯一主实例");
+            assert_eq!(
+                primaries.load(Ordering::Acquire),
+                1,
+                "并发启动仅应有唯一主实例"
+            );
             assert_eq!(
                 secondaries.load(Ordering::Acquire),
                 CONTENDERS - 1,
@@ -465,7 +465,11 @@ mod unix_impl {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert_eq!(woken.load(Ordering::Acquire), WAKERS, "主实例应收到全部并发唤醒");
+            assert_eq!(
+                woken.load(Ordering::Acquire),
+                WAKERS,
+                "主实例应收到全部并发唤醒"
+            );
 
             listener.stop_and_join();
             assert!(!sock_path.exists(), "停止监听后应删除 socket 文件");
